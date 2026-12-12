@@ -1,0 +1,36 @@
+{
+    "name": "remelt",
+    "version": "0.1.0",
+    "description": "High-density static architecture profiler & death-iteration verifier for TypeScript repositories.",
+    "type": "module",
+    "bin": {
+        "remelt": "./src/cli.ts"
+    },
+    "exports": {
+        ".": "./src/index.ts",
+        "./cli": "./src/cli.ts",
+        "./config": "./src/config.ts"
+    },
+    "scripts": {
+        "dev": "bun src/cli.ts",
+        "test": "vitest run",
+        "typecheck": "tsc --noEmit"
+    },
+    "dependencies": {
+        "typescript": "^5.8.0 || ^6.0.0"
+    },
+    "devDependencies": {
+        "@types/node": "^22.0.0",
+        "vitest": "^3.1.3"
+    },
+    "keywords": [
+        "architecture",
+        "static-analysis",
+        "dependency-graph",
+        "dead-code",
+        "mutation-testing",
+        "typescript",
+        "refactoring"
+    ],
+    "license": "MIT"
+}

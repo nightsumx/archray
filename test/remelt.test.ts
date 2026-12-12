@@ -1,0 +1,1688 @@
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { describe, expect, it } from 'vitest'
+import {
+    analyzeRepo,
+    analyzeSources,
+    analyzeTestFileLowSignal,
+    analyzeTestPortabilitySources,
+    applyMutantToSource,
+    auditDiff,
+    buildDirTree,
+    buildFileGuard,
+    buildGitHistoryReport,
+    classifyFile,
+    COGNITIVE_LIMIT,
+    compareBaselines,
+    compareSideBySideGenerations,
+    computeCrapScore,
+    computeDelta,
+    computeInternalSccMinCut,
+    computeRootCauseHubs,
+    defaultClassifyFile,
+    defineConfig,
+    detectKillSignals,
+    detectLogicClones,
+    detectShallowDirectories,
+    detectSourceRoots,
+    detectTestOnlyExports,
+    detectUntestedHotspots,
+    distillModule,
+    EMPTY_LOW_SIGNAL_REPORT,
+    expandDirTreeByBudget,
+    extractCycleEdges,
+    extractExportSignaturesFromSource,
+    extractInternalCycleAnatomy,
+    extractSideEffectsFromSource,
+    extractWeightedRuntimeDeps,
+    formatDeltaReceipt,
+    generateMutantsForSource,
+    inspectSymbol,
+    loadConfig,
+    normalizeRuleArg,
+    parseCacheFilePath,
+    parseGitLogToRawData,
+    parseKnipJson,
+    parseUnifiedDiff,
+    readTsconfigAliases,
+    resolveConfig,
+    resolveScope,
+    resolveTarget,
+    scopeReport,
+    selectMutantsWithBudget,
+    shouldUpdateSnapshot,
+    traceDependencyUsage,
+    traceImportPath,
+} from '../src'
+
+const REPO = path.resolve(import.meta.dirname, '..')
+
+const SAMPLE_CONFIG = resolveConfig(undefined, defineConfig({
+    roots: ['shared', 'src', 'electron', 'packages/editor/src', 'packages/capabilities'],
+    aliases: {
+        '@/': 'src/',
+        '@shared/': 'shared/',
+    },
+    entrypoints: ['src/main.tsx', 'src/App.tsx', 'electron/main.ts', 'electron/preload.ts'],
+    compositionRoots: ['src/App.tsx', 'src/main.tsx', 'electron/main.ts', 'electron/host/host.ts'],
+    exportSplitExemptPrefixes: ['shared/', 'src/lib/', 'src/components/ui/'],
+    boundaries: [
+        { from: 'shared', allow: [] },
+        { from: 'pkg:editor', allow: ['shared'] },
+        { from: 'pkg:capabilities', allow: ['shared'] },
+        { from: 'renderer', deny: ['main'] },
+        { from: 'main', deny: ['renderer'] },
+    ],
+    forbiddenExternalImports: [
+        {
+            fromPrefix: 'electron/host/',
+            packages: ['electron'],
+            detail: spec => `electron/host/** must run headless without importing '${spec}'`,
+        },
+    ],
+    classifyFile(relFile) {
+        const f = relFile.split(path.sep).join('/')
+        if (f.startsWith('shared/')) return { process: 'shared', layer: 0, layerName: 'shared', module: 'shared' }
+        if (f.startsWith('packages/editor/')) return { process: 'pkg:editor', layer: 1, layerName: 'pkg:editor', module: 'pkg:editor' }
+        if (f.startsWith('packages/capabilities/')) return { process: 'pkg:capabilities', layer: 1, layerName: 'pkg:capabilities', module: 'pkg:capabilities' }
+        if (f.startsWith('src/')) {
+            if (f === 'src/App.tsx' || f === 'src/main.tsx') return { process: 'renderer', layer: 5, layerName: 'src:app', module: 'src/app' }
+            if (f.startsWith('src/features/')) {
+                const feature = f.split('/')[2] ?? 'unknown'
+                return { process: 'renderer', layer: 4, layerName: 'src:features', module: `feature:${feature}`, feature }
+            }
+            if (f.startsWith('src/components/')) return { process: 'renderer', layer: 3, layerName: 'src:components', module: 'src/components' }
+            if (f.startsWith('src/store/') || f === 'src/actions.ts') {
+                return { process: 'renderer', layer: 2, layerName: 'src:store', module: f === 'src/actions.ts' ? 'src/actions' : 'src/store' }
+            }
+            return { process: 'renderer', layer: 1, layerName: 'src:lib', module: 'src/lib' }
+        }
+        if (f.startsWith('electron/')) {
+            if (f === 'electron/main.ts' || f === 'electron/preload.ts') return { process: 'main', layer: 5, layerName: 'electron:entry', module: 'electron/entry' }
+            const parts = f.split('/')
+            if (parts.length === 2) return { process: 'main', layer: 2, layerName: 'electron:domain', module: `electron/${parts[1].replace(/\.[cm]?tsx?$/, '')}` }
+            const dir = parts[1]
+            if (dir === 'platform') return { process: 'main', layer: 1, layerName: 'electron:platform', module: 'electron/platform' }
+            if (dir === 'host') return { process: 'main', layer: 3, layerName: 'electron:host', module: `electron/${dir}` }
+            if (dir === 'ipc') return { process: 'main', layer: 4, layerName: 'electron:ipc', module: 'electron/ipc' }
+            return { process: 'main', layer: 2, layerName: 'electron:domain', module: `electron/${dir}` }
+        }
+        return { process: 'shared', layer: 0, layerName: 'other', module: 'other' }
+    },
+}))
+
+const graph = (files: Record<string, string>) =>
+    analyzeSources(new Map(Object.entries(files)), undefined, new Map(), undefined, SAMPLE_CONFIG)
+
+describe('arch classification', () => {
+    it('assigns renderer, main, shared, and package layers cleanly', () => {
+        expect(classifyFile('shared/agents.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'shared', layer: 0 })
+        expect(classifyFile('packages/editor/src/index.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'pkg:editor', layer: 1 })
+        expect(classifyFile('src/lib/utils.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'renderer', layer: 1, module: 'src/lib' })
+        expect(classifyFile('src/store/app.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'renderer', layer: 2, module: 'src/store' })
+        expect(classifyFile('src/components/Button.tsx', SAMPLE_CONFIG)).toMatchObject({ process: 'renderer', layer: 3, module: 'src/components' })
+        expect(classifyFile('src/features/Sidebar/index.tsx', SAMPLE_CONFIG)).toMatchObject({ process: 'renderer', layer: 4, module: 'feature:Sidebar', feature: 'Sidebar' })
+        expect(classifyFile('src/App.tsx', SAMPLE_CONFIG)).toMatchObject({ process: 'renderer', layer: 5, module: 'src/app' })
+
+        expect(classifyFile('electron/platform/index.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'main', layer: 1 })
+        expect(classifyFile('electron/acp/service.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'main', layer: 2, module: 'electron/acp' })
+        expect(classifyFile('electron/host/host.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'main', layer: 3, module: 'electron/host' })
+        expect(classifyFile('electron/ipc/agents.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'main', layer: 4, module: 'electron/ipc' })
+        expect(classifyFile('electron/main.ts', SAMPLE_CONFIG)).toMatchObject({ process: 'main', layer: 5, module: 'electron/entry' })
+    })
+})
+
+describe('macro architecture rules & anti-gaming', () => {
+    it('flags cross-process, package, and headless host electron imports (static and dynamic)', () => {
+        const r = graph({
+            'shared/a.ts': `import { x } from '../src/lib/u'`,
+            'src/lib/u.ts': `import { y } from '../../electron/git'`,
+            'electron/git.ts': `export const y = 1`,
+            'electron/host/runner.ts': `const e = () => import('electron')`,
+        })
+        expect(r.summary.boundaryViolation).toBe(3)
+        expect(r.violations.map(v => v.from).sort()).toEqual([
+            'electron/host/runner.ts',
+            'shared/a.ts',
+            'src/lib/u.ts',
+        ])
+    })
+
+    it('flags upward layer imports including type-only and dynamic import() evasion', () => {
+        const r = graph({
+            'src/lib/a.ts': `import type { S } from '@/store/s'\nexport const load = () => import('@/features/Foo/bar')`,
+            'src/store/s.ts': `export type S = { ok: boolean }`,
+            'src/features/Foo/bar.ts': `export const bar = 1`,
+        })
+        expect(r.summary.layerViolation).toBe(2)
+        expect(r.violations.every(v => v.rule === 'layerViolation')).toBe(true)
+    })
+
+    it('flags sibling feature-to-feature imports but allows intra-feature and downward imports', () => {
+        const r = graph({
+            'shared/t.ts': `export const t = 1`,
+            'src/components/C.tsx': `export const C = 1`,
+            'src/features/A/helper.ts': `import { t } from '@shared/t'\nexport const h = t`,
+            'src/features/A/index.tsx': `import { h } from './helper'\nimport { C } from '@/components/C'\nimport { b } from '@/features/B/internal'\nexport const A = [h, C, b]`,
+            'src/features/B/internal.ts': `export const b = 2`,
+        })
+        expect(r.summary.crossFeatureImport).toBe(1)
+        expect(r.violations[0]).toMatchObject({
+            rule: 'crossFeatureImport',
+            from: 'src/features/A/index.tsx',
+            to: 'src/features/B/internal.ts',
+        })
+    })
+
+    it('distinguishes pure placement module cycles (0 function cycles) from real cross-file function cycles', () => {
+        // Pure placement cycle: A/x::x -> B/y::y and B/z::z -> A/w::w (0 function cycles!)
+        const placement = graph({
+            'src/features/A/x.ts': `import { y } from '../B/y'\nexport function x() { return y() }`,
+            'src/features/A/w.ts': `export function w() { return 1 }`,
+            'src/features/B/y.ts': `export function y() { return 2 }`,
+            'src/features/B/z.ts': `import { w } from '../A/w'\nexport function z() { return w() }`,
+        })
+        expect(placement.summary.staticFileCycle).toBe(0)
+        expect(placement.summary.crossFileSymbolCycle).toBe(0)
+        expect(placement.summary.moduleCycleCount).toBe(1)
+        expect(placement.moduleCycles[0].hasRealFunctionCycle).toBe(false)
+
+        // Real cross-file function cycle: A/x::f -> B/y::g -> A/x::f
+        const real = graph({
+            'src/features/A/x.ts': `import { g } from '../B/y'\nexport function f() { return g() }`,
+            'src/features/B/y.ts': `import { f } from '../A/x'\nexport function g() { return f() }`,
+        })
+        expect(real.summary.crossFileSymbolCycle).toBe(1)
+        expect(real.moduleCycles[0].hasRealFunctionCycle).toBe(true)
+    })
+
+    it('detects dynamic import file cycles separately from static file cycles', () => {
+        const r = graph({
+            'src/store/a.ts': `export const go = () => import('./b')`,
+            'src/store/b.ts': `import { go } from './a'\nexport const b = go`,
+        })
+        expect(r.summary.staticFileCycle).toBe(0)
+        expect(r.summary.dynamicFileCycle).toBe(1)
+    })
+
+    it('flags cross-module barrel re-exports to prevent barrel laundering', () => {
+        const r = graph({
+            'shared/core.ts': `export const core = 1`,
+            'src/lib/reexport.ts': `export { core } from '@shared/core'`,
+            'src/lib/local.ts': `export const local = 2`,
+            'src/lib/index.ts': `export { local } from './local'`,
+        })
+        expect(r.summary.crossModuleReexport).toBe(1)
+        expect(r.violations[0].from).toBe('src/lib/reexport.ts')
+    })
+})
+
+describe('micro Function–State cohesion rules (anti-spaghetti, zero line caps)', () => {
+    it('flags >=3-node internal symbol hairballs while allowing 2-node mutual recursion', () => {
+        const pair = graph({
+            'src/lib/tree.ts': `function a(n: number): number { return n > 0 ? b(n - 1) : 0 }\nfunction b(n: number): number { return n > 0 ? a(n - 1) : 0 }\nexport { a }`,
+        })
+        expect(pair.summary.internalSymbolCycle).toBe(0)
+
+        const hairball = graph({
+            'src/lib/soup.ts': `function a() { return b() }\nfunction b() { return c() }\nfunction c() { return a() }\nexport { a }`,
+        })
+        expect(hairball.summary.internalSymbolCycle).toBe(1)
+        expect(hairball.internalSymbolCycles[0].symbols).toEqual(['a', 'b', 'c'])
+    })
+
+    it('measures own-function cognitive complexity immune to line minification and ignores clean declarative tables', () => {
+        // Large declarative table = 0 cognitive complexity
+        const tableLines = Array.from({ length: 200 }, (_, i) => `  k${i}: 'val-${i}',`).join('\n')
+        const cleanTable = graph({
+            'shared/table.ts': `export const TABLE = {\n${tableLines}\n}`,
+        })
+        expect(cleanTable.summary.cognitiveExcess).toBe(0)
+
+        // Deeply nested minified single-line spaghetti function MUST still exceed cognitive budget
+        const nested = 'if(a){if(b){if(c){if(d){if(e){if(f){if(g){if(h){if(i){if(j){return 1}}}}}}}}}}'
+        const spaghetti = graph({
+            'src/lib/tangle.ts': `export function ugly(a:any,b:any,c:any,d:any,e:any,f:any,g:any,h:any,i:any,j:any){${nested};return 0}`,
+        })
+        expect(spaghetti.hotFunctions).toHaveLength(1)
+        expect(spaghetti.hotFunctions[0].cognitive).toBeGreaterThan(COGNITIVE_LIMIT)
+        expect(spaghetti.summary.cognitiveExcess).toBeGreaterThan(0)
+    })
+
+    it('detects multi-writer mutable module state and class fields (Single Writer Principle)', () => {
+        const r = graph({
+            'src/lib/state.ts': `
+                let shared = 0
+                const cache = new Map<string, number>()
+                export function w1() { shared = 1; cache.set('a', 1) }
+                export function w2() { shared += 2; cache.set('b', 2) }
+                export function w3() { shared++; cache.delete('a') }
+                export function w4() { shared = 0; cache.clear() }
+            `,
+        })
+        expect(r.summary.multiWriterState).toBe(2)
+        expect(r.multiWriters.map(m => m.stateName).sort()).toEqual(['cache', 'shared'])
+    })
+
+    it('detects low-cohesion classes with LCOM4 > 2 disconnected field/method clusters', () => {
+        const r = graph({
+            'electron/god.ts': `
+                export class God {
+                    a = 1; b = 2; c = 3; d = 4
+                    m1() { this.a = 10 }
+                    m2() { this.b = 20 }
+                    m3() { this.c = 30 }
+                    m4() { this.d = 40 }
+                }
+            `,
+        })
+        expect(r.summary.containerSplit).toBe(1)
+        expect(r.splitContainers[0].lcom4).toBe(4)
+    })
+
+    it('detects domain junk-drawer files whose external callers split into >= 4 disjoint APIs', () => {
+        const r = graph({
+            'electron/drawer.ts': `export const a = 1; export const b = 2; export const c = 3; export const d = 4`,
+            'electron/u1.ts': `import { a } from './drawer'; export const x = a`,
+            'electron/u2.ts': `import { b } from './drawer'; export const x = b`,
+            'electron/u3.ts': `import { c } from './drawer'; export const x = c`,
+            'electron/u4.ts': `import { d } from './drawer'; export const x = d`,
+        })
+        expect(r.summary.exportSplit).toBe(1)
+        expect(r.splitExports[0].clusterCount).toBe(4)
+    })
+
+    it('aggregates root-cause leverage hubs across multiple callers for global design refactors', () => {
+        const r = graph({
+            'src/features/Toolbar/Badge.tsx': `export const Badge = 1`,
+            'src/features/A/index.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const A = Badge`,
+            'src/features/B/index.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const B = Badge`,
+            'src/features/C/index.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const C = Badge`,
+        })
+        const hubs = computeRootCauseHubs(r)
+        expect(hubs[0]).toMatchObject({
+            file: 'src/features/Toolbar/Badge.tsx',
+            role: 'target',
+            impactCount: 3,
+        })
+        expect(hubs[0].sampleCallers).toEqual([
+            'src/features/A/index.tsx',
+            'src/features/B/index.tsx',
+            'src/features/C/index.tsx',
+        ])
+    })
+})
+
+describe('arch ratchet compare', () => {
+    const emptySummary = {
+        boundaryViolation: 0,
+        staticFileCycle: 0,
+        dynamicFileCycle: 0,
+        crossFileSymbolCycle: 0,
+        internalSymbolCycle: 0,
+        layerViolation: 0,
+        crossFeatureImport: 0,
+        crossModuleReexport: 0,
+        moduleCycleCount: 0,
+        moduleCycleNodes: 0,
+        fanOutExcess: 0,
+        cognitiveExcess: 0,
+        multiWriterState: 0,
+        containerSplit: 0,
+        exportSplit: 0,
+        deadFiles: 0,
+        deadDeps: 0,
+        deadExports: 0,
+        deadTypes: 0,
+        duplicateExports: 0,
+    }
+
+    it('parses knip v6 JSON issues into dead-code counts and per-file ratchet map', () => {
+        const parsed = parseKnipJson(JSON.stringify({
+            issues: [
+                { file: 'src/orphan.ts', files: [{ name: 'src/orphan.ts' }] },
+                { file: 'package.json', dependencies: [{ name: 'dayjs', line: 10 }] },
+                {
+                    file: 'shared/x.ts',
+                    exports: [{ name: 'unusedFn', line: 5 }],
+                    types: [{ name: 'UnusedType', line: 8 }],
+                    duplicates: [[{ name: 'A', line: 1 }, { name: 'B', line: 2 }]],
+                },
+            ],
+        }))
+        expect(parsed.unusedFiles).toEqual(['src/orphan.ts'])
+        expect(parsed.unusedDeps).toHaveLength(1)
+        expect(parsed.unusedExports).toHaveLength(1)
+        expect(parsed.unusedTypes).toHaveLength(1)
+        expect(parsed.duplicateExports).toHaveLength(1)
+        expect(parsed.perFile).toEqual({ 'package.json': 1, 'shared/x.ts': 3, 'src/orphan.ts': 1 })
+    })
+
+    it('fails on regressions (including trading files) and reports improvements separately', () => {
+        const base = {
+            summary: { ...emptySummary, layerViolation: 2, cognitiveExcess: 20 },
+            files: { 'src/lib/a.ts': { layerViolation: 2 } },
+            fanOut: {},
+            cognitive: { 'src/lib/a.ts': 20 },
+            multiWriter: {},
+            containerSplit: {},
+            exportSplit: {},
+            dead: {},
+        }
+        const worse = {
+            ...base,
+            files: { 'src/lib/a.ts': { layerViolation: 1 }, 'src/lib/b.ts': { layerViolation: 1 } },
+            cognitive: { 'src/lib/a.ts': 10, 'src/lib/b.ts': 10 },
+        }
+        const better = {
+            ...base,
+            summary: { ...emptySummary, layerViolation: 1, cognitiveExcess: 10 },
+            files: { 'src/lib/a.ts': { layerViolation: 1 } },
+            cognitive: { 'src/lib/a.ts': 10 },
+        }
+
+        const reg = compareBaselines(base, worse).regressions
+        expect(reg).toContain('src/lib/b.ts: layerViolation rose 0 -> 1')
+        expect(reg).toContain('src/lib/b.ts: cognitiveExcess rose ok -> 10')
+        expect(compareBaselines(base, better).regressions).toEqual([])
+        expect(compareBaselines(base, better).improvements.length).toBeGreaterThan(0)
+    })
+})
+
+describe('hierarchical drill-down & progressive disclosure', () => {
+    it('builds a directory health tree that aggregates violations bottom-up and prunes clean subtrees', () => {
+        const r = graph({
+            'shared/clean.ts': `export const clean = 1`,
+            'src/features/Toolbar/Badge.tsx': `export const Badge = 1`,
+            'src/features/Sidebar/index.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const S = Badge`,
+            'src/features/Issues/index.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const I = Badge`,
+        })
+        const rootTree = buildDirTree(r, '', 2)
+        expect(rootTree.map(n => n.path)).toEqual(['src'])
+        expect(rootTree[0].metrics.xfeat).toBe(2)
+        expect(rootTree[0].metrics.xfeatIn).toBe(2)
+
+        const featTree = buildDirTree(r, 'src/features', 2)
+        const toolbar = featTree.find(n => n.path === 'src/features/Toolbar')
+        expect(toolbar?.metrics.xfeatIn).toBe(2)
+    })
+
+    it('resolves directory/file scopes, rejects unknown targets, and separates outgoing vs incoming violations', () => {
+        const r = graph({
+            'src/features/Toolbar/Badge.tsx': `export const Badge = 1`,
+            'src/features/Sidebar/index.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const S = Badge`,
+            'shared/ok.ts': `export const ok = 1`,
+        })
+        expect(resolveScope(r, 'src/nope')).toBeNull()
+
+        const toolbarScope = resolveScope(r, './src/features/Toolbar/')!
+        expect(toolbarScope.kind).toBe('dir')
+        const toolbarView = scopeReport(r, toolbarScope)
+        expect(toolbarView.hasIssues).toBe(true)
+        expect(toolbarView.violationsIn).toHaveLength(1)
+        expect(toolbarView.violationsOut).toHaveLength(0)
+
+        const cleanScope = resolveScope(r, 'shared/ok.ts')!
+        expect(cleanScope.kind).toBe('file')
+        expect(scopeReport(r, cleanScope).hasIssues).toBe(false)
+    })
+
+    it('extracts internal symbol hairball glue hubs sorted by degree and dynamic cycle edges with line numbers', () => {
+        const r = graph({
+            'electron/hub.ts': `
+                const hub = { go: () => a() }
+                function a() { return b() + (hub ? 1 : 0) }
+                function b() { return c() + (hub ? 1 : 0) }
+                function c() { return a() + (hub ? 1 : 0) }
+                export { hub, a }
+            `,
+            'src/store/a.ts': `export const loadB = () => import('./b')`,
+            'src/store/b.ts': `import { loadB } from './a'\nexport const b = loadB`,
+        })
+        expect(r.internalSymbolCycles).toHaveLength(1)
+        const anatomy = extractInternalCycleAnatomy(r, r.internalSymbolCycles[0])
+        expect(anatomy[0].name).toBe('hub')
+        expect(anatomy[0].inCount).toBe(3)
+        expect(anatomy[0].outTargets).toEqual(['a'])
+
+        expect(r.dynamicFileCycles).toHaveLength(1)
+        const edges = extractCycleEdges(r, r.dynamicFileCycles[0])
+        expect(edges).toHaveLength(2)
+        expect(edges.map(e => `${e.from}:${e.line}->${e.to}[${e.kind}]`)).toEqual([
+            'src/store/a.ts:1->src/store/b.ts[dynamic]',
+            'src/store/b.ts:1->src/store/a.ts[value]',
+        ])
+    })
+
+    it('normalizes canonical rule names and short aliases', () => {
+        expect(normalizeRuleArg('xfeat')).toBe('crossFeatureImport')
+        expect(normalizeRuleArg('moduleCycle')).toBe('moduleCycle')
+        expect(normalizeRuleArg('LCOM4')).toBe('containerSplit')
+        expect(normalizeRuleArg('dead')).toBe('dead')
+        expect(normalizeRuleArg('nonexistent')).toBeNull()
+    })
+
+    it('expands directory tree strictly within line budget, collapses Fold A chains, and marks hubs', () => {
+        const r = graph({
+            'src/features/Toolbar/Badge.tsx': `export const Badge = 1`,
+            'src/features/A/deep/Panel.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const A = Badge`,
+            'src/features/B/index.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const B = Badge`,
+            'src/features/C/index.tsx': `import { Badge } from '@/features/Toolbar/Badge'\nexport const C = Badge`,
+        })
+        const hubFiles = new Set(['src/features/Toolbar/Badge.tsx'])
+        const tree = expandDirTreeByBudget(r, 'src/features', { maxLines: 6, hubFiles })
+        const countLines = (nodes: typeof tree): number =>
+            nodes.reduce((sum, n) => sum + 1 + countLines(n.children), 0)
+
+        expect(countLines(tree)).toBeLessThanOrEqual(6)
+        // Fold A collapses single-child chains (e.g. Toolbar/Badge.tsx, A/deep/Panel.tsx)
+        const toolbarNode = tree.find(n => n.path === 'src/features/Toolbar/Badge.tsx')
+        expect(toolbarNode?.name).toBe('Toolbar/Badge.tsx')
+        expect(toolbarNode?.isHub).toBe(true)
+        expect(tree.some(n => n.name === 'A/deep/Panel.tsx')).toBe(true)
+    })
+
+    it('supports L3 symbol scalpel via <file>:<line> and <file>::<symbol> with callers, callees, writers, readers & hot lines', () => {
+        const r = graph({
+            'src/lib/state.ts': [
+                'let counter = 0',
+                'export function inc() { counter += 1; return read() }',
+                'export function dec() { counter -= 1 }',
+                'export function read() { return counter }',
+            ].join('\n'),
+            'src/store/use.ts': `import { inc } from '@/lib/state'\nexport function run() { return inc() }`,
+        })
+
+        const byName = resolveTarget(r, 'src/lib/state.ts::counter')!
+        expect(byName.kind).toBe('symbol')
+        if (byName.kind === 'symbol') {
+            const info = inspectSymbol(r, byName)!
+            expect(info.name).toBe('counter')
+            expect(info.mutable).toBe(true)
+            expect(info.writers.map(w => w.name)).toEqual(['dec', 'inc'])
+            expect(info.writers[0].lines).toEqual([3])
+            expect(info.readers.map(rd => rd.name)).toEqual(['read'])
+            expect(info.readers[0].lines).toEqual([4])
+        }
+
+        const byLine = resolveTarget(r, 'src/lib/state.ts:2')!
+        expect(byLine.kind).toBe('symbol')
+        if (byLine.kind === 'symbol') {
+            const info = inspectSymbol(r, byLine)!
+            expect(info.name).toBe('inc')
+            expect(info.resolvedBy).toBe('enclosing-line')
+            expect(info.callers.map(c => `${c.file}::${c.name}`)).toEqual(['src/store/use.ts::run'])
+            expect(info.callees.map(c => c.name).sort()).toEqual(['counter', 'read'])
+        }
+    })
+
+    it('unpacks plainStore(this, {...}) virtual state keys into emergent sub-domains and bridge methods', () => {
+        const r = graph({
+            'src/store/big.ts': `
+                declare function plainStore<T>(target: object, init: T): { store: T }
+                class BigStore {
+                    constructor() {
+                        plainStore(this, {
+                            a1: 0, a2: 0, a3: 0, a4: 0,
+                            b1: 0, b2: 0, b3: 0, b4: 0,
+                        })
+                    }
+                    resetAll() {
+                        this.a1 = 0; this.a2 = 0; this.a3 = 0; this.a4 = 0
+                        this.b1 = 0; this.b2 = 0; this.b3 = 0; this.b4 = 0
+                    }
+                    touchA1() { this.a1 = this.a2 + 1 }
+                    touchA2() { this.a3 = this.a4 + this.a1 }
+                    touchB1() { this.b1 = this.b2 + 1 }
+                    touchB2() { this.b3 = this.b4 + this.b1 }
+                    extra() { return this.b1 }
+                }
+                export { BigStore }
+            `,
+        })
+        expect(r.graph.storeInsights).toHaveLength(1)
+        const si = r.graph.storeInsights[0]
+        expect(si.name).toBe('BigStore')
+        expect(si.bridgeMethods.map(b => b.name)).toEqual(['resetAll'])
+        expect(si.clusters).toHaveLength(2)
+        expect(si.clusters.map(c => c.fields).sort()).toEqual([
+            ['a1', 'a2', 'a3', 'a4'],
+            ['b1', 'b2', 'b3', 'b4'],
+        ])
+    })
+
+    it('computes run-to-run delta receipts without false dead-code drops on --fast runs', () => {
+        const empty = {
+            boundaryViolation: 0, staticFileCycle: 0, dynamicFileCycle: 0,
+            crossFileSymbolCycle: 0, internalSymbolCycle: 0, layerViolation: 0,
+            crossFeatureImport: 10, crossModuleReexport: 0, moduleCycleCount: 0,
+            moduleCycleNodes: 0, fanOutExcess: 0, cognitiveExcess: 0,
+            multiWriterState: 0, containerSplit: 0, exportSplit: 0,
+            deadFiles: 5, deadDeps: 0, deadExports: 20, deadTypes: 0, duplicateExports: 0,
+        }
+        const prevSnap = {
+            updatedAt: 1000,
+            lastFast: false,
+            last: { summary: empty, files: {}, fanOut: {}, cognitive: {}, multiWriter: {}, containerSplit: {}, exportSplit: {}, dead: {} },
+            lastFull: { summary: empty, files: {}, fanOut: {}, cognitive: {}, multiWriter: {}, containerSplit: {}, exportSplit: {}, dead: {} },
+        }
+        const fastCurr = {
+            ...prevSnap.last,
+            summary: { ...empty, crossFeatureImport: 6, deadFiles: 0, deadExports: 0 },
+        }
+        const delta = computeDelta(prevSnap, fastCurr, true, 31_000)!
+        expect(delta.improved.map(i => i.metric)).toEqual(['crossFeatureImport'])
+        expect(delta.regressed).toEqual([])
+        expect(formatDeltaReceipt(delta)[0]).toContain('crossFeatureImport 10->6 (-4)')
+        expect(formatDeltaReceipt(delta)[0]).not.toContain('deadFiles')
+    })
+
+    it('names HOC-wrapped components and nested hooks instead of <anon> and matches L3 complexity by span', () => {
+        const deep = 'if(a){if(b){if(c){if(d){if(e){if(f){if(g){if(h){if(i){if(j){return 1}}}}}}}}}}'
+        const r = graph({
+            'src/features/Editor/View.tsx': [
+                'declare function observer<T>(fn: T): T',
+                'declare function useEffect(fn: () => void): void',
+                `export const EditorPane = observer((a:any,b:any,c:any,d:any,e:any,f:any,g:any,h:any,i:any,j:any) => {`,
+                `    useEffect(() => { if(a){if(b){return}} })`,
+                `    ${deep}`,
+                `    return 0`,
+                `})`,
+            ].join('\n'),
+        })
+        expect(r.hotFunctions).toHaveLength(1)
+        expect(r.hotFunctions[0].name).toBe('EditorPane')
+        const hookFn = r.graph.functionComplexities.find(fn => fn.line === 4)
+        expect(hookFn?.name).toBe('EditorPane > useEffect')
+
+        const target = resolveTarget(r, 'src/features/Editor/View.tsx:3')!
+        expect(target.kind).toBe('symbol')
+        if (target.kind === 'symbol') {
+            const info = inspectSymbol(r, target)!
+            expect(info.name).toBe('EditorPane')
+            expect(info.complexity?.cognitive).toBeGreaterThan(COGNITIVE_LIMIT)
+        }
+    })
+
+    it('attributes real class method callers (this, direct import, unique prop) and computes SCC min-cut & weighted deps', () => {
+        const r = graph({
+            'electron/svc.ts': [
+                'export class Svc {',
+                '    restoreUniqueFlow() { return 1 }',
+                '    helper() { return this.restoreUniqueFlow() }',
+                '}',
+            ].join('\n'),
+            'electron/host/runner.ts': [
+                `import { Svc } from '../svc'`,
+                'export function boot(s: Svc) { return s.restoreUniqueFlow() }',
+            ].join('\n'),
+            'electron/ipc/bridge.ts': [
+                'export function relay(api: any) { return api.restoreUniqueFlow() }',
+            ].join('\n'),
+            'electron/tangle.ts': [
+                'const hub = { go: () => a() }',
+                'function a() { return b() + (hub ? 1 : 0) }',
+                'function b() { return c() + (hub ? 1 : 0) }',
+                'function c() { return hub ? 1 : 0 }',
+                'export { hub, a }',
+            ].join('\n'),
+            'src/lib/a.ts': 'export const a1 = 1',
+            'src/lib/b.ts': 'export const b1 = 1; export const b2 = 2; export const b3 = 3',
+            'src/store/consumer.ts': `import { a1 } from '@/lib/a'\nimport { b1, b2, b3 } from '@/lib/b'\nexport const x = a1 + b1 + b2 + b3`,
+        })
+
+        // 1. Class method callers via `this`, `import`, and unique `prop`
+        const mTarget = resolveTarget(r, 'electron/svc.ts::restoreUniqueFlow')!
+        expect(mTarget.kind).toBe('symbol')
+        if (mTarget.kind === 'symbol') {
+            const info = inspectSymbol(r, mTarget)!
+            expect(info.callers.map(c => `${c.name}[${c.via}]`)).toEqual([
+                'Svc.helper[this]',
+                'boot[import]',
+                'relay[prop]',
+            ])
+        }
+
+        // 2. SCC min-cut collapses 4-symbol cycle to 0 by cutting 1 edge (`hub -> a`)
+        expect(r.internalSymbolCycles).toHaveLength(1)
+        const cut = computeInternalSccMinCut(r, r.internalSymbolCycles[0])!
+        expect(cut.afterMaxScc).toBe(0)
+        expect(cut.cutCount).toBe(1)
+
+        // 3. Weighted runtime deps rank thinnest (1-symbol) dependency first
+        const deps = extractWeightedRuntimeDeps(r, 'src/store/consumer.ts')
+        expect(deps.map(d => `${d.to}(${d.symbolCount})`)).toEqual([
+            'src/lib/a.ts(1)',
+            'src/lib/b.ts(3)',
+        ])
+    })
+
+    it('unpacks plainStore(this, varInit) across conditional/spread expressions and reports L3 method fieldWrites/fieldReads', () => {
+        const r = graph({
+            'src/store/threadLike.ts': [
+                'declare function plainStore<T>(target: object, init: T): { store: T }',
+                'const BASE = { a1: 0, a2: 0 }',
+                'export class ThreadLike {',
+                '    declare a1: number; declare a2: number; declare b1: number; declare b2: number',
+                '    declare c1: number; declare c2: number; declare d1: number; declare d2: number',
+                '    localFlag = false',
+                '    constructor(restored?: Record<string, number>) {',
+                '        const initial = restored',
+                '            ? { ...restored, a1: 1 }',
+                '            : { ...BASE, b1: 0, b2: 0, c1: 0, c2: 0, d1: 0, d2: 0 }',
+                '        plainStore(this, initial)',
+                '    }',
+                '    m1() { this.a1 = this.a2 + 1; this.localFlag = true }',
+                '    m2() { return this.b1 + this.b2 }',
+                '    m3() { this.b1 = 2 }',
+                '    m4() { return this.c1 + this.c2 }',
+                '    m5() { this.c1 = 3 }',
+                '    m6() { return this.d1 + this.d2 }',
+                '}',
+            ].join('\n'),
+        })
+        expect(r.graph.storeInsights).toHaveLength(1)
+        expect(r.graph.storeInsights[0].name).toBe('ThreadLike')
+        expect(r.graph.storeInsights[0].totalFields).toBe(8)
+
+        const target = resolveTarget(r, 'src/store/threadLike.ts::m1')!
+        expect(target.kind).toBe('symbol')
+        if (target.kind === 'symbol') {
+            const info = inspectSymbol(r, target)!
+            expect(info.fieldWrites.map(f => f.name)).toEqual(['a1', 'localFlag'])
+            expect(info.fieldReads.map(f => f.name)).toEqual(['a2'])
+        }
+    })
+
+    it('filters external, builtin, and cross-file imported receivers from L3 method callers', () => {
+        const r = graph({
+            'electron/api.ts': [
+                'export class FiloApi {',
+                '    handle(cmd: string) { return cmd }',
+                '}',
+            ].join('\n'),
+            'electron/other.ts': [
+                'export const other = { handle: (x: string) => x }',
+            ].join('\n'),
+            'electron/ipc/common.ts': [
+                `import { ipcMain } from 'electron'`,
+                `import type { FiloApi } from '../api'`,
+                `import { other } from '../other'`,
+                'export type ApiRef = FiloApi',
+                'export function register() {',
+                '    ipcMain.handle("x", () => 1)',
+                '    other.handle("y")',
+                '}',
+            ].join('\n'),
+            'electron/headless.ts': [
+                `import { FiloApi } from './api'`,
+                'export function start(api: FiloApi) { return api.handle("ping") }',
+            ].join('\n'),
+        })
+        const target = resolveTarget(r, 'electron/api.ts::handle')!
+        expect(target.kind).toBe('symbol')
+        if (target.kind === 'symbol') {
+            const info = inspectSymbol(r, target)!
+            expect(info.callers.map(c => `${c.file}::${c.name}`)).toEqual([
+                'electron/headless.ts::start',
+            ])
+        }
+    })
+
+    it('preserves delta snapshot across L1/L2/L3 zooms and unchanged runs, and marks --fast deadIncluded=false', () => {
+        const r = graph({ 'src/lib/a.ts': 'export const a = 1' })
+        const prev = { updatedAt: 1000, lastFast: true, last: r.baseline }
+        const same = computeDelta(prev, r.baseline, true, 5000)
+        expect(shouldUpdateSnapshot(null, null, { isGlobalView: false, fast: true })).toBe(true)
+        expect(shouldUpdateSnapshot(prev, same, { isGlobalView: false, fast: true })).toBe(false)
+        expect(shouldUpdateSnapshot(prev, same, { isGlobalView: true, fast: true })).toBe(false)
+        // Full run upgrading a fast-only snapshot (no lastFull yet) should persist
+        expect(shouldUpdateSnapshot(prev, same, { isGlobalView: true, fast: false })).toBe(true)
+        // Real change on L0 should persist, but not on L2/L3
+        const changed = { ...same!, unchanged: false }
+        expect(shouldUpdateSnapshot(prev, changed, { isGlobalView: true, fast: true })).toBe(true)
+        expect(shouldUpdateSnapshot(prev, changed, { isGlobalView: false, fast: true })).toBe(false)
+    })
+})
+
+describe('fallow-inspired diagnostics (React, expandedCognitive, clones, git co-change)', () => {
+    it('flags React hook-density & JSX-gated prop-count without perturbing raw cognitive gate', () => {
+        const hooks = Array.from({ length: 14 }, (_, i) => `    const [s${i}, setS${i}] = useState(${i})`).join('\n')
+        const r = graph({
+            'src/features/Demo/GodPanel.tsx': [
+                'declare function useState<T>(v: T): [T, (x: T) => void]',
+                'export function GodPanel({ a, b, c, d, e, f, g, h, i, j }: Record<string, any>) {',
+                hooks,
+                '    return <div>{a}{b}{c}{d}{e}{f}{g}{h}{i}{j}{s0}</div>',
+                '}',
+                'export function nonJsxHelper(a: number, b: number, c: number, d: number, e: number, f: number) {',
+                '    return a + b + c + d + e + f',
+                '}',
+            ].join('\n'),
+        })
+
+        // Raw cognitive remains 0 (does not shift cognitiveExcess gate)
+        expect(r.summary.cognitiveExcess).toBe(0)
+        // React diagnostic captures hooks=14, props=10 (propPenalty=6 -> reactCog=20)
+        expect(r.reactHotComponents).toHaveLength(1)
+        const god = r.reactHotComponents[0]
+        expect(god.name).toBe('GodPanel')
+        expect(god.cognitive).toBe(0)
+        expect(god.react).toMatchObject({ hooks: 14, props: 10, reactCognitive: 20 })
+        expect(god.react!.jsxDepth).toBeGreaterThan(0)
+        // Non-JSX helper with 6 params is not misclassified as a React component
+        expect(r.reactHotComponents.find(f => f.name === 'nonJsxHelper')).toBeUndefined()
+    })
+
+    it('computes expandedCognitive for single-use helpers with factual coupling indicators and skips multi-use/exported helpers', () => {
+        const deepBlock = (v: string) => [
+            `    if (${v} > 1) {`,
+            `        for (let i = 0; i < ${v}; i++) {`,
+            `            if (i % 2 === 0) {`,
+            `                if (i > 3) return 'hi'`,
+            `            }`,
+            `        }`,
+            `    }`,
+            `    return 'lo'`,
+        ].join('\n')
+
+        const r = graph({
+            'electron/splitGame.ts': [
+                'let sharedCounter = 0',
+                'function singleHelperA(a: number, b: number, c: number, ctx: { count: number }) {',
+                '    ctx.count++',
+                '    sharedCounter++',
+                deepBlock('a'),
+                '}',
+                'function singleHelperB(x: number) {',
+                deepBlock('x'),
+                '}',
+                'function multiUseHelper(x: number) {',
+                deepBlock('x'),
+                '}',
+                'export function exportedHelper(x: number) {',
+                deepBlock('x'),
+                '}',
+                'export function orchestrator(n: number, ctx: { count: number }) {',
+                '    let out = ""',
+                '    if (n > 0) {',
+                '        for (let k = 0; k < n; k++) {',
+                '            if (k > 1) {',
+                '                out += singleHelperA(k, 1, 2, ctx)',
+                '                out += singleHelperB(k)',
+                '                out += multiUseHelper(k)',
+                '                out += exportedHelper(k)',
+                '            }',
+                '        }',
+                '    }',
+                '    return out + multiUseHelper(n)',
+                '}',
+            ].join('\n'),
+        })
+
+        expect(r.summary.cognitiveExcess).toBe(0)
+        expect(r.expandedHotFunctions).toHaveLength(1)
+        const entry = r.expandedHotFunctions[0]
+        expect(entry.name).toBe('orchestrator')
+        expect(entry.cognitive).toBeLessThanOrEqual(COGNITIVE_LIMIT)
+        expect(entry.expandedCognitive).toBeGreaterThan(COGNITIVE_LIMIT)
+
+        const helpers = entry.singleUseHelpers ?? []
+        expect(helpers.map(h => h.name).sort()).toEqual(['singleHelperA', 'singleHelperB'])
+        // Conservation law: sum of direct helper deltas === expandedCognitive - cognitive
+        const sumDeltas = helpers.reduce((s, h) => s + h.addedCognitive, 0)
+        expect(sumDeltas).toBe(entry.expandedCognitive! - entry.cognitive)
+
+        const helperA = helpers.find(h => h.name === 'singleHelperA')!
+        expect(helperA.facts).toEqual(expect.arrayContaining(['params=4', 'writes-arg', 'writes-outer', 'status-return']))
+
+        // Wording discipline: helper facts must never contain judgmental/prescriptive words
+        const banned = /\b(should|must|bad|undo|revert|inline|only)\b/i
+        for (const h of helpers) {
+            for (const f of h.facts) expect(f).not.toMatch(banned)
+        }
+    })
+
+    it('detects mild token-level logic clones while ignoring imports and TS type/interface declarations', () => {
+        const makeLogic = (label: string, limit: number) => [
+            `import { something } from './dep'`,
+            `export interface HugeShape { a: string; b: number; c: boolean; d: string; e: number; f: boolean; g: string; h: number }`,
+            `export function processQueue(items: number[], target: string[]) {`,
+            `    let total = 0`,
+            `    for (const item of items) {`,
+            `        if (item > ${limit}) {`,
+            `            const formatted = \`${label}: \${item}\``,
+            `            target.push(formatted)`,
+            `            total += item * 2`,
+            `        }`,
+            `        else if (item > 0) {`,
+            `            target.push('${label}-small')`,
+            `            total += item`,
+            `        }`,
+            `    }`,
+            `    return { total, count: target.length }`,
+            `}`,
+        ].join('\n')
+
+        const typeOnly = Array.from({ length: 20 }, (_, i) => `    field${i}: string | number | null`).join('\n')
+        const r = detectLogicClones(new Map([
+            ['src/lib/a.ts', makeLogic('alpha', 10)],
+            ['src/lib/b.ts', makeLogic('beta', 99)],
+            ['src/lib/t1.ts', `export interface SameA {\n${typeOnly}\n}`],
+            ['src/lib/t2.ts', `export interface SameB {\n${typeOnly}\n}`],
+        ]), { minTokens: 40, minLines: 10 })
+
+        expect(r.groups).toHaveLength(1)
+        expect(r.groups[0].crossFile).toBe(true)
+        expect(r.groups[0].instances.map(i => i.file).sort()).toEqual(['src/lib/a.ts', 'src/lib/b.ts'])
+    })
+
+    it('computes hidden git co-change coupling after skipping bulk commits and subtracting static import edges', () => {
+        const now = 1_750_000_000
+        const lines: string[] = []
+        // 6 normal commits touching (a, b) [hidden] and (a, c) [linked by static import]
+        for (let i = 0; i < 6; i++) {
+            lines.push(`___C ${now - i * 86400}`)
+            lines.push('electron/issues.ts')
+            lines.push('src/store/issues.ts')
+            lines.push('shared/issues.ts')
+        }
+        // 1 bulk commit touching 35 files — must be skipped from co-change pairs
+        lines.push(`___C ${now - 10 * 86400}`)
+        for (let i = 0; i < 35; i++) lines.push(`src/lib/bulk${i}.ts`)
+
+        const raw = parseGitLogToRawData(lines.join('\n'), now, 'deadbeef')
+        expect(raw.commitsAnalyzed).toBe(6)
+        expect(raw.commitsSkipped).toBe(1)
+
+        const live = new Set(['electron/issues.ts', 'src/store/issues.ts', 'shared/issues.ts'])
+        const report = buildGitHistoryReport(raw, live, [
+            { from: 'electron/issues.ts', to: 'shared/issues.ts', spec: '@shared/issues', kind: 'value', line: 1 },
+            { from: 'src/store/issues.ts', to: 'shared/issues.ts', spec: '@shared/issues', kind: 'value', line: 1 },
+        ])
+
+        // Static-import pairs with shared/issues.ts are subtracted; only the cross-IPC hidden pair remains
+        expect(report.hiddenCoChanges).toHaveLength(1)
+        expect(report.hiddenCoChanges[0]).toMatchObject({
+            fileA: 'electron/issues.ts',
+            fileB: 'src/store/issues.ts',
+            sharedRevisions: 6,
+            degree: 1,
+            strong: true,
+        })
+    })
+
+    it('routes new advisory rule slices and surfaces overlapping clones in L2/L3 views', () => {
+        expect(normalizeRuleArg('react')).toBe('react')
+        expect(normalizeRuleArg('hooks')).toBe('react')
+        expect(normalizeRuleArg('expanded')).toBe('expanded')
+        expect(normalizeRuleArg('splitfacts')).toBe('expanded')
+        expect(normalizeRuleArg('dupes')).toBe('dupes')
+        expect(normalizeRuleArg('clones')).toBe('dupes')
+        expect(normalizeRuleArg('cochange')).toBe('cochange')
+        expect(normalizeRuleArg('hotspots')).toBe('cochange')
+
+        const body = Array.from({ length: 14 }, (_, i) => `    acc += items[${i}] ? items[${i}] * ${i + 2} : 0`).join('\n')
+        const r = graph({
+            'src/lib/dupA.ts': `export function computeA(items: number[]) {\n    let acc = 0\n${body}\n    return acc\n}`,
+            'src/lib/dupB.ts': `export function computeB(items: number[]) {\n    let acc = 0\n${body}\n    return acc\n}`,
+        })
+
+        const scope = resolveScope(r, 'src/lib/dupA.ts')!
+        const view = scopeReport(r, scope)
+        expect(view.clones.length).toBeGreaterThanOrEqual(1)
+        // Advisory clones do not turn a clean file into a gate failure
+        expect(view.hasIssues).toBe(false)
+
+        const target = resolveTarget(r, 'src/lib/dupA.ts::computeA')!
+        expect(target.kind).toBe('symbol')
+        if (target.kind === 'symbol') {
+            const info = inspectSymbol(r, target)!
+            expect(info.clones.length).toBeGreaterThanOrEqual(1)
+        }
+    })
+
+    it('audits unified diffs with 4-tier weakened-test rules, suppressions, clone divergence, and co-change gaps', () => {
+        const body = Array.from({ length: 14 }, (_, i) => `    acc += items[${i}] ? items[${i}] * ${i + 2} : 0`).join('\n')
+        const r = graph({
+            'src/lib/dupA.ts': `export function computeA(items: number[]) {\n    let acc = 0\n${body}\n    return acc\n}`,
+            'src/lib/dupB.ts': `export function computeB(items: number[]) {\n    let acc = 0\n${body}\n    return acc\n}`,
+            'src/lib/calc.ts': `export function keepFn(x: number) { return x + 1 }`,
+            'src/lib/obsolete.ts': `export function oldFn(x: number) { return x }`,
+        })
+        r.git = {
+            available: true,
+            headSha: 'abc123',
+            commitsAnalyzed: 20,
+            commitsSkipped: 0,
+            hotspots: new Map(),
+            topHotspots: [],
+            hiddenCoChanges: [{
+                fileA: 'src/lib/calc.ts',
+                fileB: 'src/lib/partner.ts',
+                sharedRevisions: 8,
+                revisionsA: 10,
+                revisionsB: 10,
+                degree: 0.8,
+                strong: true,
+            }],
+        }
+
+        const diffText = [
+            // 1. High-confidence focus/skip addition
+            'diff --git a/test/focus.test.ts b/test/focus.test.ts',
+            '@@ -1,2 +1,2 @@',
+            "-it('works', () => { expect(1).toBe(1) })",
+            "+it.skip('works', () => { expect(1).toBe(1) })",
+            // 2. High-confidence hollow test (expect stripped while keeping it())
+            'diff --git a/test/hollow.test.ts b/test/hollow.test.ts',
+            '@@ -1,3 +1,2 @@',
+            " it('keeps shell', () => {",
+            '-  expect(1).toBe(1)',
+            ' })',
+            // 3. Auto-exempt: parameterized refactor (it.each replaces 2 it()s)
+            'diff --git a/test/param.test.ts b/test/param.test.ts',
+            '@@ -1,2 +1,1 @@',
+            "-it('a', () => expect(1).toBe(1))",
+            "-it('b', () => expect(2).toBe(2))",
+            "+it.each([1, 2])('case %i', n => expect(n).toBe(n))",
+            // 4. Auto-exempt: co-deleted source file
+            'diff --git a/src/lib/obsolete.ts b/src/lib/obsolete.ts',
+            'deleted file mode 100644',
+            '@@ -1,1 +0,0 @@',
+            '-export function oldFn(x: number) { return x }',
+            'diff --git a/test/obsolete.test.ts b/test/obsolete.test.ts',
+            '@@ -1,3 +1,1 @@',
+            "-import { oldFn } from '../src/lib/obsolete'",
+            "-it('old', () => expect(oldFn(1)).toBe(1))",
+            // 5. Advisory gray zone: imported calc.ts modified (0 deleted exports) while test drops case & expect
+            'diff --git a/src/lib/calc.ts b/src/lib/calc.ts',
+            '@@ -1,1 +1,3 @@',
+            '+// @ts-ignore quick bypass',
+            '+const x = (1 as any) + 1',
+            '+const safeNote = "@ts-ignore inside string literal"',
+            'diff --git a/test/calc.test.ts b/test/calc.test.ts',
+            '@@ -1,2 +1,1 @@',
+            "-it('edge', () => expect(keepFn(1)).toBe(2))",
+            // 6. Diverged clone sibling: dupA.ts touched at line 5, dupB.ts untouched
+            'diff --git a/src/lib/dupA.ts b/src/lib/dupA.ts',
+            '@@ -5,1 +5,1 @@',
+            '-    acc += items[2] ? items[2] * 4 : 0',
+            '+    acc += items[2] ? items[2] * 5 : 0',
+        ].join('\n')
+
+        const parsed = parseUnifiedDiff(diffText)
+        const testSources = new Map<string, string>([
+            ['test/calc.test.ts', `import { keepFn } from '../src/lib/calc'\nit('base', () => expect(keepFn(0)).toBe(1))\n`],
+            ['test/hollow.test.ts', `import { keepFn } from '../src/lib/calc'\n`],
+            ['test/param.test.ts', `import { keepFn } from '../src/lib/calc'\n`],
+        ])
+        const audit = auditDiff(parsed, r, { base: 'HEAD', testSources })
+
+        // Weakened tests 4-tier assertions
+        const focus = audit.weakenedTests.find(w => w.file === 'test/focus.test.ts')
+        expect(focus?.severity).toBe('high')
+        expect(focus?.kind).toBe('focus-or-skip')
+
+        const hollow = audit.weakenedTests.find(w => w.file === 'test/hollow.test.ts')
+        expect(hollow?.severity).toBe('high')
+        expect(hollow?.kind).toBe('hollow-assertions')
+
+        const advisory = audit.weakenedTests.find(w => w.file === 'test/calc.test.ts')
+        expect(advisory?.severity).toBe('advisory')
+        expect(advisory?.modifiedImports).toEqual(['src/lib/calc.ts'])
+
+        // Auto-exempt files must not appear in weakenedTests
+        expect(audit.weakenedTests.some(w => w.file === 'test/param.test.ts')).toBe(false)
+        expect(audit.weakenedTests.some(w => w.file === 'test/obsolete.test.ts')).toBe(false)
+        expect(audit.exemptTestFiles).toContain('test/param.test.ts')
+        expect(audit.exemptTestFiles).toContain('test/obsolete.test.ts')
+
+        // Strictly factual wording guard: no prescriptive/judgmental words in diff findings
+        const banned = /\b(should|must|bad|undo|revert|inline|only)\b/i
+        for (const w of audit.weakenedTests) {
+            expect(w.fact).not.toMatch(banned)
+        }
+
+        // Suppressions: catches @ts-ignore and `as any`, ignores string literal
+        expect(audit.addedSuppressions.map(s => s.kind)).toEqual(['ts-ignore', 'as-any'])
+
+        // Diverged clone sibling: dupA touched, dupB untouched
+        expect(audit.divergedClones.length).toBe(1)
+        expect(audit.divergedClones[0].touched[0].file).toBe('src/lib/dupA.ts')
+        expect(audit.divergedClones[0].untouched[0].file).toBe('src/lib/dupB.ts')
+
+        // Co-change gap: calc.ts modified while strong partner partner.ts untouched
+        expect(audit.coChangeGaps.length).toBe(1)
+        expect(audit.coChangeGaps[0].modifiedFile).toBe('src/lib/calc.ts')
+        expect(audit.coChangeGaps[0].untouchedPartner).toBe('src/lib/partner.ts')
+    })
+
+    it('detects shallow directories while filtering catalog, family, and low-reuse directories', () => {
+        const r = graph({
+            // True shallow directory: 3 files, 6 exported symbols (0 hidden), each called by 2 external files
+            'src/lib/shallow/a.ts': `export function a1(x: number) { return x }\nexport function a2(x: number, y: number) { return x + y }`,
+            'src/lib/shallow/b.ts': `export function b1(x: number) { return x }\nexport function b2(x: number, y: number, z: number) { return x + y + z }`,
+            'src/lib/shallow/c.ts': `export function c1() { return 1 }\nexport function c2(x: number) { return x * 2 }`,
+            // Family directory: 3 platform files sharing identical export names (exempt by family filter)
+            'electron/platform/darwin.ts': `export function openApp() { return 1 }\nexport function getShell() { return 'zsh' }`,
+            'electron/platform/linux.ts': `export function openApp() { return 2 }\nexport function getShell() { return 'bash' }`,
+            'electron/platform/win32.ts': `export function openApp() { return 3 }\nexport function getShell() { return 'pwsh' }`,
+            // Low-reuse directory: 3 files, 6 exports, each called by only 1 external file (exempt by low-reuse filter)
+            'src/lib/lowreuse/a.ts': `export function l1() { return 1 }\nexport function l2() { return 2 }`,
+            'src/lib/lowreuse/b.ts': `export function l3() { return 3 }\nexport function l4() { return 4 }`,
+            'src/lib/lowreuse/c.ts': `export function l5() { return 5 }\nexport function l6() { return 6 }`,
+            // External callers
+            'src/store/c1.ts': [
+                `import { a1, a2 } from '../lib/shallow/a'`,
+                `import { b1, b2 } from '../lib/shallow/b'`,
+                `import { c1, c2 } from '../lib/shallow/c'`,
+                `import { l1, l2 } from '../lib/lowreuse/a'`,
+                `import { l3, l4 } from '../lib/lowreuse/b'`,
+                `import { l5, l6 } from '../lib/lowreuse/c'`,
+                `export function use1() { return a1(1) + a2(1, 2) + b1(1) + b2(1, 2, 3) + c1() + c2(2) + l1() + l2() + l3() + l4() + l5() + l6() }`,
+            ].join('\n'),
+            'src/store/c2.ts': [
+                `import { a1, a2 } from '../lib/shallow/a'`,
+                `import { b1, b2 } from '../lib/shallow/b'`,
+                `import { c1, c2 } from '../lib/shallow/c'`,
+                `export function use2() { return a1(2) + a2(2, 3) + b1(2) + b2(2, 3, 4) + c1() + c2(3) }`,
+            ].join('\n'),
+            'electron/domain/u1.ts': `import { openApp as d1, getShell as s1 } from '../platform/darwin'\nimport { openApp as d2, getShell as s2 } from '../platform/linux'\nimport { openApp as d3, getShell as s3 } from '../platform/win32'\nexport function run1() { return [d1(), s1(), d2(), s2(), d3(), s3()] }`,
+            'electron/domain/u2.ts': `import { openApp as d1, getShell as s1 } from '../platform/darwin'\nimport { openApp as d2, getShell as s2 } from '../platform/linux'\nimport { openApp as d3, getShell as s3 } from '../platform/win32'\nexport function run2() { return [d1(), s1(), d2(), s2(), d3(), s3()] }`,
+        })
+
+        const shallow = detectShallowDirectories(r.graph)
+        expect(shallow.map(s => s.dir)).toEqual(['src/lib/shallow'])
+        expect(shallow[0].shown).toBe(6)
+        expect(shallow[0].hidden).toBe(0)
+        expect(shallow[0].interfaceRatio).toBe(1)
+        expect(shallow[0].avgExternalCallers).toBe(2)
+    })
+
+    it('detects untested complex hotspots with CRAP risk and builds compact pre-edit file guards', () => {
+        const branches = Array.from({ length: 12 }, (_, i) => `    if (n === ${i}) acc += ${i + 1}`).join('\n')
+        const complexFn = `export function heavyLogic(n: number) {\n    let acc = 0\n${branches}\n    return acc\n}`
+        const r = analyzeSources(
+            new Map([
+                ['electron/host/runner.ts', complexFn],
+                ['src/features/Chat/View.tsx', complexFn],
+            ]),
+            undefined,
+            new Map([
+                ['src/features/Chat/View.tsx', { direct: ['test/chat.test.ts'], transitive: [] }],
+            ]),
+            undefined,
+            SAMPLE_CONFIG,
+        )
+
+        const untested = detectUntestedHotspots(r.graph.functionComplexities, r.testImpact)
+        expect(untested.map(u => u.file)).toEqual(['electron/host/runner.ts'])
+        expect(untested[0].crap).toBe(computeCrapScore(untested[0].cyclomatic, 0))
+        expect(untested[0].crap).toBeGreaterThan(100)
+
+        // L3 symbol scalpel surfaces testReachability & CRAP
+        const target = resolveTarget(r, 'electron/host/runner.ts::heavyLogic')!
+        expect(target.kind).toBe('symbol')
+        if (target.kind === 'symbol') {
+            const info = inspectSymbol(r, target)!
+            expect(info.testReachability).toBe('none')
+            expect(info.crapScore).toBe(untested[0].crap)
+        }
+
+        // Pre-edit contract guard
+        const hostGuard = buildFileGuard(r, 'electron/host/runner.ts')
+        expect(hostGuard.forbiddenImports).toContain("external 'electron'")
+        expect(hostGuard.untestedComplexCount).toBe(1)
+        expect(hostGuard.verifyCmd).toBeNull()
+
+        const chatGuard = buildFileGuard(r, 'src/features/Chat/View.tsx')
+        expect(chatGuard.forbiddenImports).toContain('other sibling features (except Chat)')
+        expect(chatGuard.verifyCmd).toBe('bunx vitest run test/chat.test.ts')
+
+        // Rule aliases
+        expect(normalizeRuleArg('shallow')).toBe('shallow')
+        expect(normalizeRuleArg('deep-modules')).toBe('shallow')
+        expect(normalizeRuleArg('untested')).toBe('untested')
+        expect(normalizeRuleArg('crap')).toBe('untested')
+        expect(normalizeRuleArg('diff')).toBe('diff')
+        expect(normalizeRuleArg('audit')).toBe('diff')
+    })
+
+    it('produces identical graphs across uncached, cold-cache, warm-cache, and incremental-edit runs', () => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'filo-arch-cache-test-'))
+        try {
+            const sources = new Map<string, string>([
+                ['src/lib/a.ts', `export function helperA(x: number) { return x > 0 ? x : -x }\nexport const shared = new Map<string, number>()`],
+                ['src/lib/b.ts', `import { helperA, shared } from './a'\nexport function runB(k: string, v: number) { shared.set(k, helperA(v)); return shared.get(k) }\nexport function runC(k: string) { shared.delete(k) }`],
+            ])
+            const uncached = analyzeSources(sources)
+            const cold = analyzeSources(sources, undefined, new Map(), { cacheRoot: tmpRoot })
+            const warm = analyzeSources(sources, undefined, new Map(), { cacheRoot: tmpRoot })
+
+            expect(fs.existsSync(parseCacheFilePath(tmpRoot))).toBe(true)
+            expect(cold.summary).toEqual(uncached.summary)
+            expect(warm.summary).toEqual(uncached.summary)
+            expect(warm.baseline).toEqual(uncached.baseline)
+            expect([...warm.graph.symbols.keys()].sort()).toEqual([...uncached.graph.symbols.keys()].sort())
+            expect([...warm.graph.symAdj.get('src/lib/b.ts::runB') ?? []].sort()).toEqual(
+                [...uncached.graph.symAdj.get('src/lib/b.ts::runB') ?? []].sort(),
+            )
+
+            // Mutate one file and confirm incremental cache invalidation updates only that file
+            const mutated = new Map(sources)
+            mutated.set('src/lib/a.ts', `export function helperA(x: number) { if (x > 10) return x * 2; return x }\nexport const shared = new Map<string, number>()`)
+            const afterEdit = analyzeSources(mutated, undefined, new Map(), { cacheRoot: tmpRoot })
+            const uncachedAfterEdit = analyzeSources(mutated)
+            expect(afterEdit.baseline).toEqual(uncachedAfterEdit.baseline)
+            expect(afterEdit.graph.functionComplexities).toEqual(uncachedAfterEdit.graph.functionComplexities)
+        }
+        finally {
+            try {
+                fs.rmSync(parseCacheFilePath(tmpRoot), { force: true })
+            }
+            catch {
+                // ignore
+            }
+            fs.rmSync(tmpRoot, { recursive: true, force: true })
+        }
+    })
+
+    it('detects all 6 low-signal test categories while respecting callback doubles, fake timers, and assertion helpers', () => {
+        const testSrc = [
+            `import { describe, expect, it, vi } from 'vitest'`,
+            `function checkResult(v: number) { expect(v).toBe(42) }`,
+            `async function until(pred: () => boolean) { if (!pred()) throw new Error('timeout') }`,
+            `describe('suite', () => {`,
+            `  it('zero assertions', () => { const x = 1 + 1; void x })`,
+            `  it('weak smoke only', () => { expect(1).toBeDefined(); expect(() => {}).not.toThrow() })`,
+            `  it('tautology', () => { const v = 1; expect(v).toBe(v) })`,
+            `  it('mock call mirror on spy', () => {`,
+            `    const s = vi.spyOn(console, 'log').mockImplementation(() => {})`,
+            `    console.log('hi')`,
+            `    expect(s).toHaveBeenCalledTimes(1)`,
+            `  })`,
+            `  it('callback double handed to SUT is valid', () => {`,
+            `    const onSave = vi.fn()`,
+            `    runWithCallback({ onSave })`,
+            `    expect(onSave).toHaveBeenCalledWith('ok')`,
+            `  })`,
+            `  it('awaits real timer', async () => {`,
+            `    await new Promise(r => setTimeout(r, 20))`,
+            `    expect(1 + 1).toBe(2)`,
+            `  })`,
+            `  it('wall clock perf', () => {`,
+            `    const t0 = performance.now()`,
+            `    const elapsed = performance.now() - t0`,
+            `    expect(elapsed).toBeLessThan(500)`,
+            `  })`,
+            `  it.each([[1, 2], [3, 4], [1, 2]])('dup row %i', (a, b) => { expect(a + b).toBeGreaterThan(0) })`,
+            `  it('helper assertion is valid', async () => { checkResult(42); await until(() => true) })`,
+            `  it('type test is valid', () => {`,
+            `    // @ts-expect-error intentional type check`,
+            `    const bad: number = 'x'`,
+            `    void bad`,
+            `  })`,
+            `  it.skip('skipped is ignored', () => {})`,
+            `})`,
+        ].join('\n')
+
+        const findings = analyzeTestFileLowSignal('test/sample.test.ts', testSrc)
+        const byTitle = new Map(findings.map(f => [f.testTitle, f.category]))
+
+        expect(byTitle.get('suite > zero assertions')).toBe('smoke')
+        expect(byTitle.get('suite > weak smoke only')).toBe('smoke')
+        expect(byTitle.get('suite > tautology')).toBe('tautology')
+        expect(byTitle.get('suite > mock call mirror on spy')).toBe('mock-call-mirror')
+        expect(byTitle.get('suite > awaits real timer')).toBe('real-timer-wait')
+        expect(byTitle.get('suite > wall clock perf')).toBe('wall-clock-perf')
+        expect(findings.some(f => f.category === 'duplicate-table-case' && f.evidence === 'row 3 repeats row 1')).toBe(true)
+
+        // Anti-FP checks
+        expect(byTitle.has('suite > callback double handed to SUT is valid')).toBe(false)
+        expect(byTitle.has('suite > helper assertion is valid')).toBe(false)
+        expect(byTitle.has('suite > type test is valid')).toBe(false)
+        expect(byTitle.has('suite > skipped is ignored')).toBe(false)
+
+        // Fake timers exempt real-timer-wait and wall-clock-perf
+        const fakeTimerSrc = [
+            `import { expect, it, vi } from 'vitest'`,
+            `vi.useFakeTimers()`,
+            `it('with fake timers', async () => {`,
+            `  const t0 = Date.now()`,
+            `  await sleep(10)`,
+            `  expect(Date.now() - t0).toBeLessThan(100)`,
+            `})`,
+        ].join('\n')
+        expect(analyzeTestFileLowSignal('test/fake.test.ts', fakeTimerSrc)).toEqual([])
+    })
+
+    it('detects React prop drilling, thin wrappers, unused props, and unrendered components with abstain guards', () => {
+        const r = graph({
+            'src/components/Leaf.tsx': [
+                `export function Leaf({ theme, unusedFlag }: { theme: string, unusedFlag?: boolean }) {`,
+                `  return <div>{theme}{unusedFlag ? '!' : ''}</div>`,
+                `}`,
+            ].join('\n'),
+            'src/components/Mid2.tsx': [
+                `import { Leaf } from './Leaf'`,
+                `export function Mid2({ theme }: { theme: string }) {`,
+                `  return <Leaf theme={theme} />`,
+                `}`,
+            ].join('\n'),
+            'src/components/Mid1.tsx': [
+                `import { Mid2 } from './Mid2'`,
+                `function ThinBox(props: { theme: string }) { return <Mid2 {...props} /> }`,
+                `function DeadLocal() { return <span /> }`,
+                `export function Mid1({ theme }: { theme: string }) {`,
+                `  return <Mid2 theme={theme} />`,
+                `}`,
+                `export function UseThin({ theme }: { theme: string }) { return <ThinBox theme={theme} /> }`,
+            ].join('\n'),
+            // Spread caller abstains unused-prop on SpreadTarget
+            'src/components/SpreadTarget.tsx': [
+                `export function SpreadTarget({ a, b }: { a: number, b?: number }) { return <div>{a}{b}</div> }`,
+                `export function Caller(p: { a: number }) { return <SpreadTarget {...p} /> }`,
+            ].join('\n'),
+        })
+
+        expect(r.reactHealth.propDrilling.length).toBe(1)
+        expect(r.reactHealth.propDrilling[0].propName).toBe('theme')
+        expect(r.reactHealth.propDrilling[0].hops.map(h => h.component)).toEqual(['Mid1', 'Mid2', 'Leaf'])
+
+        expect(r.reactHealth.thinWrappers.map(w => `${w.component}->${w.targetComponent}`)).toEqual(['ThinBox->Mid2'])
+        expect(r.reactHealth.unusedProps.map(u => `${u.component}.${u.propName}`)).toEqual(['Leaf.unusedFlag'])
+        expect(r.reactHealth.unrenderedComponents.map(u => u.component)).toEqual(['DeadLocal'])
+    })
+
+    it('detects closed-world constant parameters and test-only exports with abstain guards', () => {
+        const r = graph({
+            'src/lib/util.ts': [
+                `export function formatVal(x: number, strict: boolean) { return strict ? String(x) : '' }`,
+                `export function escapedFn(x: number, flag: boolean) { return flag ? x : 0 }`,
+                `export function onlyForTests(x: number) { return x * 2 }`,
+                `export const refList = [escapedFn]`,
+                `export function callInternal() { return escapedFn(1, true) + escapedFn(2, true) }`,
+            ].join('\n'),
+            'src/store/use.ts': [
+                `import { formatVal } from '../lib/util'`,
+                `export function a() { return formatVal(1, true) }`,
+                `export function b() { return formatVal(2, true) }`,
+            ].join('\n'),
+        })
+
+        // formatVal always receives `true` for `strict`; escapedFn abstains because it escapes as a value in refList
+        expect(r.apiHygiene.constantParams.map(c => `${c.fnName}.${c.paramName}=${c.constantValue}`)).toEqual([
+            'formatVal.strict=true',
+        ])
+
+        const testOnly = detectTestOnlyExports(r.graph, {
+            bySymId: new Map([
+                ['src/lib/util.ts::onlyForTests', new Set(['test/util.test.ts'])],
+                ['src/lib/util.ts::formatVal', new Set(['test/util.test.ts'])],
+            ]),
+            starByFile: new Map(),
+        })
+        expect(testOnly.map(t => `${t.file}::${t.symbol}`)).toEqual(['src/lib/util.ts::onlyForTests'])
+    })
+
+    it('traces import paths, npm dependency usage, and diff cleared-complexity + introduced low-signal tests', () => {
+        const r = graph({
+            'src/lib/leaf.ts': `import { z } from 'zod'\nexport const schema = z.string()\nexport function leaf() { return 1 }`,
+            'src/store/mid.ts': `import { leaf } from '../lib/leaf'\nexport function mid() { return leaf() }`,
+            'src/features/Chat/View.tsx': `import { mid } from '../../store/mid'\nexport function View() { return mid() }`,
+            'src/lib/isolated.ts': `export const alone = 1`,
+        })
+
+        const p = traceImportPath(r.graph, 'src/features/Chat/View.tsx', 'src/lib/leaf.ts')
+        expect(p.reachable).toBe(true)
+        expect(p.runtimeOnlyReachable).toBe(true)
+        expect(p.hops.map(h => `${h.from}->${h.to}`)).toEqual([
+            'src/features/Chat/View.tsx->src/store/mid.ts',
+            'src/store/mid.ts->src/lib/leaf.ts',
+        ])
+        expect(traceImportPath(r.graph, 'src/features/Chat/View.tsx', 'src/lib/isolated.ts').reachable).toBe(false)
+
+        const dep = traceDependencyUsage(
+            new Map([['src/lib/leaf.ts', `import { z } from 'zod'\nimport type { ZodType } from 'zod'\nexport const s = z.string()`]]),
+            'zod',
+        )
+        expect(dep.fileCount).toBe(1)
+        expect(dep.siteCount).toBe(2)
+        expect(dep.symbolCounts.map(s => s.name)).toContain('z')
+
+        // Cleared complexity & introduced low-signal test in diffAudit
+        const hotBody = Array.from({ length: 18 }, (_, i) => `    if (n > ${i}) { if (n % ${i + 2} === 0) acc += ${i} }`).join('\n')
+        const baseHotSrc = `export function orchestrate(n: number) {\n    let acc = 0\n${hotBody}\n    return acc\n}`
+        const splitCurSrc = [
+            `function partA(n: number, a: number, b: number, c: number) {`,
+            `    let acc = a + b + c`,
+            hotBody,
+            `    return acc`,
+            `}`,
+            `export function orchestrate(n: number) {`,
+            `    if (n > 0) return partA(n, 1, 2, 3)`,
+            `    return 0`,
+            `}`,
+        ].join('\n')
+        const rSplit = graph({ 'src/lib/orch.ts': splitCurSrc })
+        const diff = parseUnifiedDiff([
+            'diff --git a/src/lib/orch.ts b/src/lib/orch.ts',
+            '@@ -1,2 +1,9 @@',
+            '+export function orchestrate(n: number) { return 0 }',
+            'diff --git a/test/new.test.ts b/test/new.test.ts',
+            'new file mode 100644',
+            '@@ -0,0 +1,2 @@',
+            "+import { expect, it } from 'vitest'",
+            "+it('empty', () => { expect(true).toBe(true) })",
+        ].join('\n'))
+
+        const audit = auditDiff(diff, rSplit, {
+            base: 'HEAD',
+            baseSources: new Map([['src/lib/orch.ts', baseHotSrc]]),
+            testSources: new Map([['test/new.test.ts', `import { expect, it } from 'vitest'\nit('empty', () => { expect(true).toBe(true) })`]]),
+        })
+
+        expect(audit.clearedComplexity.length).toBe(1)
+        expect(audit.clearedComplexity[0].prevCognitive).toBeGreaterThan(COGNITIVE_LIMIT)
+        expect(audit.clearedComplexity[0].curCognitive).toBeLessThanOrEqual(COGNITIVE_LIMIT)
+        expect(audit.clearedComplexity[0].curExpanded).toBeGreaterThan(COGNITIVE_LIMIT)
+        // Strictly factual wording guard
+        const banned = /\b(should|must|bad|undo|revert|inline|only)\b/i
+        expect(audit.clearedComplexity[0].fact).not.toMatch(banned)
+
+        expect(audit.introducedLowSignalTests.some(f => f.category === 'tautology')).toBe(true)
+
+        // Rule aliases
+        expect(normalizeRuleArg('low-signal-tests')).toBe('lowSignalTests')
+        expect(normalizeRuleArg('weak-tests')).toBe('lowSignalTests')
+        expect(normalizeRuleArg('react-arch')).toBe('reactArch')
+        expect(normalizeRuleArg('prop-drilling')).toBe('reactArch')
+        expect(normalizeRuleArg('api-hygiene')).toBe('apiHygiene')
+        expect(normalizeRuleArg('test-only-export')).toBe('apiHygiene')
+        expect(normalizeRuleArg('test-portability')).toBe('testPortability')
+        expect(normalizeRuleArg('seed-tests')).toBe('testPortability')
+        expect(normalizeRuleArg('kill-signals')).toBe('killSignals')
+        expect(normalizeRuleArg('entropy')).toBe('killSignals')
+    })
+})
+
+describe('death-iteration engine', () => {
+    it('classifies portable black-box seed tests vs mixed and white-box coupled tests', () => {
+        const prodFiles = [
+            'electron/gateway/server.ts',
+            'electron/gateway/policy.ts',
+            'electron/gateway/internal.ts',
+        ]
+        const testSources = new Map<string, string>([
+            [
+                'electron/gateway/server.test.ts',
+                [
+                    `import { expect, it, vi } from 'vitest'`,
+                    `import { createGateway } from './server'`,
+                    `vi.mock('electron', () => ({ app: {} }))`,
+                    `it('handles requests', () => { expect(createGateway()).toBeTruthy() })`,
+                ].join('\n'),
+            ],
+            [
+                'electron/gateway/mixed.test.ts',
+                [
+                    `import { expect, it, vi } from 'vitest'`,
+                    `import { createGateway } from './server'`,
+                    `vi.mock('./policy', () => ({ pick: () => 1 }))`,
+                    `it('uses policy', () => { expect(createGateway()).toBe(1) })`,
+                ].join('\n'),
+            ],
+            [
+                'electron/gateway/whitebox.test.ts',
+                [
+                    `import { expect, it, vi } from 'vitest'`,
+                    `import { secretHelper, secretConst } from './internal'`,
+                    `vi.mock('./server', () => ({}))`,
+                    `vi.mock('./policy', () => ({}))`,
+                    `it('probes internals', () => { expect(secretHelper(secretConst)).toBe(2) })`,
+                ].join('\n'),
+            ],
+        ])
+        const testOnlyExports = [
+            { file: 'electron/gateway/internal.ts', symbol: 'secretHelper', kind: 'fn', line: 1, testFiles: ['electron/gateway/whitebox.test.ts'] },
+            { file: 'electron/gateway/internal.ts', symbol: 'secretConst', kind: 'const', line: 2, testFiles: ['electron/gateway/whitebox.test.ts'] },
+        ]
+        const port = analyzeTestPortabilitySources(testSources, prodFiles, testOnlyExports, EMPTY_LOW_SIGNAL_REPORT)
+        const byFile = new Map(port.entries.map(e => [e.file, e]))
+
+        expect(byFile.get('electron/gateway/server.test.ts')?.classification).toBe('seed')
+        expect(byFile.get('electron/gateway/server.test.ts')?.mockedExternalModules).toEqual(['electron'])
+        expect(byFile.get('electron/gateway/server.test.ts')?.mockedProdModules).toEqual([])
+
+        expect(byFile.get('electron/gateway/mixed.test.ts')?.classification).toBe('mixed')
+        expect(byFile.get('electron/gateway/mixed.test.ts')?.mockedProdModules).toEqual(['electron/gateway/policy.ts'])
+
+        expect(byFile.get('electron/gateway/whitebox.test.ts')?.classification).toBe('white-box')
+        expect(byFile.get('electron/gateway/whitebox.test.ts')?.testOnlyExportsUsed).toEqual([
+            'electron/gateway/internal.ts::secretConst',
+            'electron/gateway/internal.ts::secretHelper',
+        ])
+        expect(port.seedCount).toBe(1)
+        expect(port.mixedCount).toBe(1)
+        expect(port.whiteBoxCount).toBe(1)
+    })
+
+    it('distills external contract signatures without bodies, captures side effects, and separates seed vs white-box tests', () => {
+        const files: Record<string, string> = {
+            'electron/gateway/api.ts': [
+                `import * as fs from 'node:fs'`,
+                `import { spawn } from 'node:child_process'`,
+                `import { ipcMain } from 'electron'`,
+                `import { internalHelper } from './internal'`,
+                `export interface RouteSpec { id: string; url: string }`,
+                `export function startRoute(spec: RouteSpec): number {`,
+                `    const SECRET_BODY_TOKEN = 'MUST_NOT_LEAK_INTO_SIGNATURE'`,
+                `    fs.writeFileSync('routes.json', SECRET_BODY_TOKEN)`,
+                `    spawn('node', ['-v'])`,
+                `    ipcMain.handle('routes:start', () => internalHelper(spec.id))`,
+                `    return 1`,
+                `}`,
+                `export function testOnlyInternal(x: number): number { return x + 1 }`,
+            ].join('\n'),
+            'electron/gateway/internal.ts': `export function internalHelper(id: string): string { return id }`,
+            'electron/routes.ts': `import { startRoute, type RouteSpec } from './gateway/api'\nexport function boot(s: RouteSpec) { return startRoute(s) }`,
+        }
+        const report = graph(files)
+        report.apiHygiene.testOnlyExports = [
+            { file: 'electron/gateway/api.ts', symbol: 'testOnlyInternal', kind: 'fn', line: 13, testFiles: ['electron/gateway/wb.test.ts'] },
+        ]
+        report.testImpact.set('electron/gateway/api.ts', {
+            direct: ['electron/gateway/seed.test.ts', 'electron/gateway/wb.test.ts'],
+            transitive: [],
+        })
+        const port = analyzeTestPortabilitySources(
+            new Map([
+                ['electron/gateway/seed.test.ts', `import { it, expect } from 'vitest'\nimport { startRoute } from './api'\nit('works', () => { expect(startRoute({ id: '1', url: 'x' })).toBe(1) })`],
+                ['electron/gateway/wb.test.ts', `import { it, expect, vi } from 'vitest'\nimport { testOnlyInternal } from './api'\nvi.mock('./internal', () => ({}))\nit('helper', () => { expect(testOnlyInternal(1)).toBe(2) })`],
+            ]),
+            report.graph.files,
+            report.apiHygiene.testOnlyExports,
+            EMPTY_LOW_SIGNAL_REPORT,
+        )
+
+        const scope = resolveScope(report, 'electron/gateway')!
+        const pkg = distillModule(REPO, report, scope, port, {
+            sources: new Map(Object.entries(files)),
+            includeGitLog: false,
+        })
+
+        // Bodies stripped, only external callers' symbols in externalContracts
+        expect(pkg.externalContracts.map(c => c.symbol).sort()).toEqual(['RouteSpec', 'startRoute'])
+        const startSig = pkg.externalContracts.find(c => c.symbol === 'startRoute')!.signature
+        expect(startSig).toContain('function startRoute(spec: RouteSpec): number')
+        expect(startSig).not.toContain('MUST_NOT_LEAK_INTO_SIGNATURE')
+        expect(pkg.internalOnlyExportCount).toBe(1)
+        expect(pkg.testOnlyExportCount).toBe(1)
+
+        // Side-effect anchors detected accurately
+        expect(pkg.sideEffects.some(s => s.kind === 'fs' && s.detail === 'routes.json')).toBe(true)
+        expect(pkg.sideEffects.some(s => s.kind === 'process' && s.api === 'spawn')).toBe(true)
+        expect(pkg.sideEffects.some(s => s.kind === 'ipc' && s.detail === 'routes:start')).toBe(true)
+
+        // Seed vs white-box separation and exact command
+        expect(pkg.seedTests.map(t => t.file)).toEqual(['electron/gateway/seed.test.ts'])
+        expect(pkg.whiteBoxTests.map(t => t.file)).toEqual(['electron/gateway/wb.test.ts'])
+        expect(pkg.seedTestCommand).toBe('bunx vitest run electron/gateway/seed.test.ts')
+
+        // Direct helpers sanity
+        const sigs = extractExportSignaturesFromSource('electron/gateway/api.ts', files['electron/gateway/api.ts'])
+        expect(sigs.get('RouteSpec')?.kind).toBe('interface')
+        const se = extractSideEffectsFromSource('a.ts', `localStorage.setItem('k', 'v'); fetch('https://x.test')`)
+        expect(se.map(s => s.kind).sort()).toEqual(['network', 'storage'])
+    })
+
+    it('detects subsystem kill signals and evaluates side-by-side v1 vs v2 promotion gate', () => {
+        const hotBody = Array.from({ length: 18 }, (_, i) => `    if (n > ${i}) { if (n % ${i + 2} === 0) acc += ${i} }`).join('\n')
+        const files: Record<string, string> = {
+            // v1 directory: thick, cyclic, hot cognitive complexity
+            'electron/v1mod/a.ts': `import { b } from './b'\nexport function runMod(n: number): number {\n    let acc = b(n)\n${hotBody}\n    return acc\n}\nexport function helperExtra(x: number) { return x }`,
+            'electron/v1mod/b.ts': `import { runMod } from './a'\nexport function b(n: number): number { return n > 100 ? runMod(0) : n }`,
+            'electron/v1mod/c.ts': `import { b } from './b'\nexport function c(n: number): number { return b(n) + 1 }`,
+            // External caller of v1mod
+            'electron/main.ts': `import { runMod } from './v1mod/a'\nexport const out = runMod(1)`,
+            // Isolated v2 directory: thinner, zero cycles, low complexity, preserves `runMod`
+            'electron/v2mod/index.ts': `export function runMod(n: number): number { return n > 100 ? 0 : n }`,
+            // Broken v2 directory: missing external contract `runMod`
+            'electron/v2broken/index.ts': `export function renamedMod(n: number): number { return n }`,
+        }
+        const report = graph(files)
+        const port = analyzeTestPortabilitySources(new Map(), report.graph.files, [], EMPTY_LOW_SIGNAL_REPORT)
+
+        // Kill signal for v1mod should trigger (debt + cycles, no seed tests -> needs-seed-tests)
+        const signals = detectKillSignals(report, port)
+        const v1Sig = signals.find(s => s.module === 'electron/v1mod')
+        expect(v1Sig).toBeDefined()
+        expect(v1Sig?.readiness).toBe('needs-seed-tests')
+
+        // Side-by-side comparison: v1mod -> v2mod should PROMOTE
+        const promoteCmp = compareSideBySideGenerations(
+            REPO,
+            report,
+            'electron/v1mod',
+            'electron/v2mod',
+            port,
+            { sources: new Map(Object.entries(files)) },
+        )
+        expect(promoteCmp.verdict).toBe('PROMOTE')
+        expect(promoteCmp.blockers).toEqual([])
+        expect(promoteCmp.missingExternalContracts).toEqual([])
+        expect(promoteCmp.v2.totalDebt).toBe(0)
+        expect(promoteCmp.v2.lines).toBeLessThan(promoteCmp.v1.lines)
+
+        // Side-by-side comparison: v1mod -> v2broken should HOLD due to missing external contract `runMod`
+        const holdCmp = compareSideBySideGenerations(
+            REPO,
+            report,
+            'electron/v1mod',
+            'electron/v2broken',
+            port,
+            { sources: new Map(Object.entries(files)) },
+        )
+        expect(holdCmp.verdict).toBe('HOLD')
+        expect(holdCmp.missingExternalContracts).toEqual(['runMod'])
+        expect(holdCmp.blockers.some(b => b.includes('runMod'))).toBe(true)
+    })
+
+    it('generates high-signal AST mutants with line filtering, skips logs/types/string-concat/!!, and samples fairly', () => {
+        const src = [
+            `type Flag = boolean`,
+            `export function check(n: number, ok: boolean, label: string): boolean {`,
+            `    console.log('n=' + n, n > 0)`,
+            `    const msg = 'count:' + n`,
+            `    const coerced = !!label`,
+            `    if (n >= 3 && !ok) {`,
+            `        return false`,
+            `    }`,
+            `    const score = n + 1`,
+            `    return score === 5 ? true : coerced`,
+            `}`,
+        ].join('\n')
+
+        const all = generateMutantsForSource('src/lib/check.ts', src)
+        // Must skip console.log line (line 3), string concat (line 4), and `!!` double negation (line 5)
+        expect(all.some(m => m.line === 3)).toBe(false)
+        expect(all.some(m => m.line === 4 && m.operator === 'arithmetic')).toBe(false)
+        expect(all.some(m => m.line === 5 && m.operator === 'boolean')).toBe(false)
+
+        // Must generate boundary, logical, boolean, branch, arithmetic, equality on real logic lines
+        expect(all.some(m => m.line === 6 && m.operator === 'boundary' && m.original === '>=' && m.replacement === '>')).toBe(true)
+        expect(all.some(m => m.line === 6 && m.operator === 'logical' && m.original === '&&' && m.replacement === '||')).toBe(true)
+        expect(all.some(m => m.line === 6 && m.operator === 'boolean' && m.original === '!ok')).toBe(true)
+        expect(all.some(m => m.line === 6 && m.operator === 'branch' && m.replacement === 'true')).toBe(true)
+        expect(all.some(m => m.line === 6 && m.operator === 'branch' && m.replacement === 'false')).toBe(true)
+        expect(all.some(m => m.line === 7 && m.operator === 'boolean' && m.original === 'false' && m.replacement === 'true')).toBe(true)
+        expect(all.some(m => m.line === 9 && m.operator === 'arithmetic' && m.original === '+' && m.replacement === '-')).toBe(true)
+        expect(all.some(m => m.line === 10 && m.operator === 'equality' && m.original === '===' && m.replacement === '!==')).toBe(true)
+
+        // Byte-span replacement produces exact mutated code
+        const boundaryMut = all.find(m => m.line === 6 && m.operator === 'boundary')!
+        const mutated = applyMutantToSource(src, boundaryMut)
+        expect(mutated).toContain('if (n > 3 && !ok)')
+
+        // Allowed-lines filter restricts mutants strictly to diff lines
+        const line6Only = generateMutantsForSource('src/lib/check.ts', src, new Set([6]))
+        expect(line6Only.length).toBeGreaterThan(0)
+        expect(line6Only.every(m => m.line === 6)).toBe(true)
+
+        // Budget sampling stratifies round-robin across files
+        const other = generateMutantsForSource('src/lib/other.ts', `export const f = (a: number) => a === 1 && a > 0`)
+        const sampled = selectMutantsWithBudget([...all, ...other], 4)
+        expect(sampled.length).toBe(4)
+        expect(new Set(sampled.map(m => m.file)).size).toBe(2)
+    })
+})
+
+describe('standalone zero-config & tsconfig auto-discovery', () => {
+    it('auto-detects roots, reads tsconfig.json paths, and runs zero-config on arbitrary TS repos', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'remelt-zeroconf-'))
+        try {
+            fs.mkdirSync(path.join(tmp, 'src/core'), { recursive: true })
+            fs.mkdirSync(path.join(tmp, 'src/api'), { recursive: true })
+            fs.mkdirSync(path.join(tmp, 'packages/utils/src'), { recursive: true })
+            fs.mkdirSync(path.join(tmp, 'tests'), { recursive: true })
+
+            fs.writeFileSync(path.join(tmp, 'tsconfig.json'), JSON.stringify({
+                compilerOptions: {
+                    paths: {
+                        '@/*': ['./src/*'],
+                        '@utils': ['./packages/utils/src/index.ts'],
+                    },
+                },
+            }))
+            fs.writeFileSync(path.join(tmp, 'packages/utils/src/index.ts'), `export const add = (a: number, b: number) => a + b\n`)
+            fs.writeFileSync(path.join(tmp, 'src/core/calc.ts'), `import { add } from '@utils'\nexport const total = (x: number) => add(x, 1)\n`)
+            fs.writeFileSync(path.join(tmp, 'src/api/handler.ts'), `import { total } from '@/core/calc'\nexport const handle = (n: number) => total(n)\n`)
+            fs.writeFileSync(path.join(tmp, 'tests/handler.test.ts'), `import { expect, it } from 'vitest'\nimport { handle } from '@/api/handler'\nit('works', () => { expect(handle(2)).toBe(3) })\n`)
+
+            expect(detectSourceRoots(tmp)).toEqual(['src', 'packages/utils/src'])
+            expect(readTsconfigAliases(tmp)).toEqual({
+                '@/': 'src/',
+                '@utils': 'packages/utils/src/index.ts',
+            })
+            expect(defaultClassifyFile('packages/utils/src/index.ts')).toMatchObject({ module: 'pkg:utils', layer: 0 })
+            expect(defaultClassifyFile('src/core/calc.ts')).toMatchObject({ module: 'src/core', layer: 0 })
+
+            const cfg = await loadConfig(tmp)
+            const report = analyzeRepo(tmp, { includeDead: false, useCache: false, config: cfg })
+            expect(report.fileCount).toBe(3)
+            expect(report.summary.boundaryViolation).toBe(0)
+            expect(report.summary.layerViolation).toBe(0)
+            // Aliases resolved both @utils and @/core/calc edges
+            expect(report.graph.fileEdges.some(e => e.from === 'src/core/calc.ts' && e.to === 'packages/utils/src/index.ts')).toBe(true)
+            expect(report.graph.fileEdges.some(e => e.from === 'src/api/handler.ts' && e.to === 'src/core/calc.ts')).toBe(true)
+            // Test impact resolved through @/ alias from tests/
+            expect(report.testImpact.get('src/api/handler.ts')?.direct).toEqual(['tests/handler.test.ts'])
+            expect(report.testImpact.get('src/core/calc.ts')?.transitive).toEqual(['tests/handler.test.ts'])
+        }
+        finally {
+            fs.rmSync(tmp, { recursive: true, force: true })
+        }
+    })
+})

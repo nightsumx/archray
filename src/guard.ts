@@ -1,0 +1,182 @@
+// Pre-edit file contract guard (`bun run arch --guard <file>`).
+//
+// Produces a compact, surgical pre-edit briefing for an agent about to modify a file:
+//   - Layer, allowed downward import layers, forbidden directions & feature boundaries
+//   - Fan-out headroom, cognitive / multi-writer / LCOM4 pressure already in the file
+//   - Hidden hazards: overlapping clone siblings, hidden git co-change partners, untested complexity
+//   - Exact vitest command from static test-impact analysis
+import type { ResolvedRemeltConfig } from './config'
+import type { CloneGroup } from './dupes'
+import type { CoChangePair } from './gitHistory'
+import type { FunctionComplexity, TestImpact } from './graph'
+import type { ArchReport, FileClassification } from './rules'
+import { extractWeightedRuntimeDeps } from './drilldown'
+import {
+    classifyFile,
+    COGNITIVE_LIMIT,
+    CONTAINER_LCOM4_LIMIT,
+    CONTAINER_STATE_WRITERS_LIMIT,
+    fanOutLimitFor,
+    MODULE_STATE_WRITERS_LIMIT,
+} from './rules'
+
+export interface FileGuardReport {
+    file: string
+    classification: FileClassification
+    allowedImports: string[]
+    forbiddenImports: string[]
+    fanOut: { count: number, limit: number, headroom: number }
+    fanIn: number
+    existingDebt: {
+        violationsOut: number
+        violationsIn: number
+        inCycle: boolean
+        hotFunctions: { name: string, line: number, cognitive: number, expandedCognitive?: number }[]
+        multiWriters: { name: string, writers: number, limit: number }[]
+        splitContainers: { name: string, lcom4: number }[]
+    }
+    cloneSiblings: { lines: number, selfRange: string, peers: string[] }[]
+    coChangePartners: { partner: string, degree: number, sharedRevisions: number }[]
+    untestedComplexCount: number
+    commits?: number
+    tests?: TestImpact
+    verifyCmd: string | null
+}
+
+function describeImportContract(
+    file: string,
+    cls: FileClassification,
+    config: ResolvedRemeltConfig,
+): { allowed: string[], forbidden: string[] } {
+    if (config.describeImportContract) {
+        return config.describeImportContract(file, cls)
+    }
+    const allowed: string[] = [`${cls.process}[<=${cls.layer}]`]
+    const forbidden: string[] = []
+    for (const ban of config.forbiddenExternalImports) {
+        if (file.startsWith(ban.fromPrefix)) {
+            forbidden.push(`external ${ban.packages.map(p => `'${p}'`).join(', ')}`)
+        }
+    }
+    for (const rule of config.boundaries) {
+        if (rule.from !== cls.process) continue
+        if (rule.allow) {
+            for (const zone of rule.allow) {
+                if (!allowed.includes(zone)) allowed.push(zone)
+            }
+            forbidden.push(`zones outside [${[cls.process, ...rule.allow].join(', ')}]`)
+        }
+        if (rule.deny) {
+            for (const zone of rule.deny) forbidden.push(`${zone}/*`)
+        }
+    }
+    if (cls.feature) forbidden.push(`other sibling features (except ${cls.feature})`)
+    forbidden.push('cross-module re-exports')
+    return { allowed, forbidden }
+}
+
+export function buildFileGuard(report: ArchReport, file: string): FileGuardReport {
+    const cls = classifyFile(file, report.config)
+    const { allowed, forbidden } = describeImportContract(file, cls, report.config)
+    const weightedDeps = extractWeightedRuntimeDeps(report, file)
+    const limit = fanOutLimitFor(file, report.config)
+    const fanIn = new Set(
+        report.graph.fileEdges
+            .filter(e => e.to === file && !e.external && e.from !== file)
+            .map(e => e.from),
+    ).size
+
+    const violationsOut = report.violations.filter(v => v.from === file).length
+    const violationsIn = report.violations.filter(v => v.to === file).length
+    const inCycle = (
+        report.staticFileCycles.some(c => c.includes(file))
+        || report.dynamicFileCycles.some(c => c.includes(file))
+        || report.internalSymbolCycles.some(c => c.file === file)
+        || report.crossFileSymbolCycles.some(c => c.symbols.some(s => s.startsWith(`${file}::`)))
+    )
+
+    const hotFunctions = report.graph.functionComplexities
+        .filter((fn: FunctionComplexity) => fn.file === file && (fn.cognitive > COGNITIVE_LIMIT || (fn.expandedCognitive ?? 0) > COGNITIVE_LIMIT))
+        .sort((a, b) => Math.max(b.cognitive, b.expandedCognitive ?? 0) - Math.max(a.cognitive, a.expandedCognitive ?? 0))
+        .slice(0, 4)
+        .map(fn => ({
+            name: fn.name,
+            line: fn.line,
+            cognitive: fn.cognitive,
+            ...(fn.expandedCognitive !== undefined ? { expandedCognitive: fn.expandedCognitive } : {}),
+        }))
+
+    const multiWriters = report.multiWriters
+        .filter(mw => mw.file === file)
+        .map(mw => ({
+            name: mw.container ? `${mw.container}.${mw.stateName}` : mw.stateName,
+            writers: mw.writers.length,
+            limit: mw.scope === 'module' ? MODULE_STATE_WRITERS_LIMIT : CONTAINER_STATE_WRITERS_LIMIT,
+        }))
+
+    const splitContainers = report.splitContainers
+        .filter(c => c.file === file && c.lcom4 > CONTAINER_LCOM4_LIMIT)
+        .map(c => ({ name: c.name, lcom4: c.lcom4 }))
+
+    const cloneSiblings: FileGuardReport['cloneSiblings'] = []
+    for (const g of report.dupes.groups as readonly CloneGroup[]) {
+        const selfInsts = g.instances.filter(i => i.file === file)
+        if (selfInsts.length === 0) continue
+        const peers = g.instances
+            .filter(i => i !== selfInsts[0])
+            .map(i => `${i.file}:${i.startLine}-${i.endLine}`)
+        cloneSiblings.push({
+            lines: g.lines,
+            selfRange: `:${selfInsts[0].startLine}-${selfInsts[0].endLine}`,
+            peers,
+        })
+    }
+    cloneSiblings.sort((a, b) => b.lines - a.lines)
+
+    const coChangePartners = (report.git.hiddenCoChanges as readonly CoChangePair[])
+        .filter(p => p.fileA === file || p.fileB === file)
+        .map(p => ({
+            partner: p.fileA === file ? p.fileB : p.fileA,
+            degree: p.degree,
+            sharedRevisions: p.sharedRevisions,
+        }))
+        .sort((a, b) => b.degree - a.degree || b.sharedRevisions - a.sharedRevisions)
+
+    const tests = report.testImpact.get(file)
+    const hasTests = Boolean(tests && (tests.direct.length > 0 || tests.transitive.length > 0))
+    const untestedComplexCount = hasTests
+        ? 0
+        : report.graph.functionComplexities.filter(
+            fn => fn.file === file && (fn.cognitive >= 15 || fn.cyclomatic >= 10 || (fn.expandedCognitive ?? 0) >= 25),
+        ).length
+
+    const primaryTests = tests ? (tests.direct.length > 0 ? tests.direct : tests.transitive) : []
+    const verifyCmd = primaryTests.length > 0
+        ? `bunx vitest run ${primaryTests.slice(0, 6).join(' ')}`
+        : null
+
+    const hotspot = report.git.hotspots.get(file)
+
+    return {
+        file,
+        classification: cls,
+        allowedImports: allowed,
+        forbiddenImports: forbidden,
+        fanOut: { count: weightedDeps.length, limit, headroom: limit - weightedDeps.length },
+        fanIn,
+        existingDebt: {
+            violationsOut,
+            violationsIn,
+            inCycle,
+            hotFunctions,
+            multiWriters,
+            splitContainers,
+        },
+        cloneSiblings: cloneSiblings.slice(0, 6),
+        coChangePartners: coChangePartners.slice(0, 6),
+        untestedComplexCount,
+        ...(hotspot ? { commits: hotspot.commits } : {}),
+        ...(tests ? { tests } : {}),
+        verifyCmd,
+    }
+}
