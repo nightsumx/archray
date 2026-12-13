@@ -28,6 +28,7 @@
 //                                handling rejection or evicting the key on rejection.
 
 import ts from 'typescript'
+import { getParsedSourceFile } from './astPool'
 
 export interface LifecycleLeakConfig {
     enabled?: boolean
@@ -131,15 +132,8 @@ const MAX_HELPER_HOPS = 2
 
 // ─── AST Utilities ───────────────────────────────────────────────────────────
 
-function scriptKindFor(file: string): ts.ScriptKind {
-    if (file.endsWith('.tsx')) return ts.ScriptKind.TSX
-    if (file.endsWith('.jsx')) return ts.ScriptKind.JSX
-    if (file.endsWith('.js') || file.endsWith('.mjs') || file.endsWith('.cjs')) return ts.ScriptKind.JS
-    return ts.ScriptKind.TS
-}
-
 function parseSourceFile(file: string, content: string): ts.SourceFile {
-    return ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    return getParsedSourceFile(file, content)
 }
 
 function lineOf(sf: ts.SourceFile, node: ts.Node): number {

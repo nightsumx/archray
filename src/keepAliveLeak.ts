@@ -29,6 +29,7 @@
 
 import * as path from 'node:path'
 import ts from 'typescript'
+import { getParsedSourceFile } from './astPool'
 import type { DepEdge } from './graph'
 import type { ReactGraphReport } from './reactGraph'
 
@@ -171,13 +172,6 @@ interface FileAnalysis {
 
 function normalizePath(p: string): string {
     return p.replace(/\\/g, '/')
-}
-
-function scriptKindFor(file: string): ts.ScriptKind {
-    if (file.endsWith('.tsx')) return ts.ScriptKind.TSX
-    if (file.endsWith('.jsx')) return ts.ScriptKind.JSX
-    if (file.endsWith('.js') || file.endsWith('.mjs') || file.endsWith('.cjs')) return ts.ScriptKind.JS
-    return ts.ScriptKind.TS
 }
 
 function isSourceFile(file: string): boolean {
@@ -1373,7 +1367,7 @@ function analyzeFile(
     activeHookSet: ReadonlySet<string>,
     hotSubHookSet: ReadonlySet<string>,
 ): FileAnalysis {
-    const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const sf = getParsedSourceFile(file, content)
     const isJsx = isJsxFile(file)
     const { imports, reexports, starReexports, lazyBindings, footerExports, defaultExportName: exprDefaultName } = extractModuleBindings(sf)
     const components = new Map<string, UnitAnalysis>()

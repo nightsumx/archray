@@ -11,6 +11,7 @@
 //   2. Zero-config raw Electron IPC pairing (`scanRawElectronIpc`, default true): pairs
 //      literal-channel `ipcMain.*` / `webContents.*` against `ipcRenderer.*`.
 import ts from 'typescript'
+import { getParsedSourceFile } from './astPool'
 
 export type ContractEndpointKind = 'call' | 'send' | 'push' | 'answer'
 
@@ -438,13 +439,6 @@ function isIgnoredFile(relPath: string, ignored: readonly string[]): boolean {
         if (entry.endsWith('/') && relPath.startsWith(entry)) return true
     }
     return false
-}
-
-function scriptKindForFile(relPath: string): ts.ScriptKind {
-    if (relPath.endsWith('.tsx')) return ts.ScriptKind.TSX
-    if (relPath.endsWith('.jsx')) return ts.ScriptKind.JSX
-    if (relPath.endsWith('.js') || relPath.endsWith('.mjs') || relPath.endsWith('.cjs')) return ts.ScriptKind.JS
-    return ts.ScriptKind.TS
 }
 
 function unwrapExpr(expr: ts.Expression): ts.Expression {
@@ -2247,7 +2241,7 @@ export function analyzeContracts(params: {
             sourceFileCache.set(relPath, null)
             return null
         }
-        const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true, scriptKindForFile(relPath))
+        const sf = getParsedSourceFile(relPath, content)
         sourceFileCache.set(relPath, sf)
         return sf
     }

@@ -6,9 +6,9 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { RemeltConfig, ResolvedRemeltConfig } from './config'
+import type { RemeltConfig, RemeltPreset, ResolvedRemeltConfig } from './config'
 import type { ArchBaseline } from './rules'
-import { ensureResolvedConfig, loadConfig } from './config'
+import { applyPreset, isResolvedConfig, loadConfig, resolveConfig } from './config'
 import { computeDelta, readLastSnapshot, shouldUpdateSnapshot, writeLastSnapshot } from './delta'
 import { diffAuditHasFindings, runDiffAudit } from './diffAudit'
 import { distillModule } from './distill'
@@ -26,6 +26,7 @@ import { listProdFiles } from './graph'
 import { buildFileGuard } from './guard'
 import { runMutationTesting } from './mutation'
 import {
+    printAdvisoryRadar,
     printDiffAuditReport,
     printDirReport,
     printDistillReport,
@@ -35,6 +36,7 @@ import {
     printGenerationCompareReport,
     printMutationReport,
     printOverviewReport,
+    printPassReceipt,
     printRuleReport,
     printSummaryTable,
     printSymbolReport,
@@ -64,6 +66,9 @@ interface ParsedCli {
     tracePath?: [string, string]
     traceDep?: string
     all: boolean
+    verbose: boolean
+    radar: boolean
+    preset?: RemeltPreset
     json: boolean
     ratchet: boolean
     autoRatchet: boolean
@@ -77,6 +82,8 @@ function parseCli(argv: string[], cmdName: string): { parsed?: ParsedCli, error?
     const out: ParsedCli = {
         runTests: false,
         all: false,
+        verbose: false,
+        radar: false,
         json: false,
         ratchet: false,
         autoRatchet: false,
@@ -88,6 +95,16 @@ function parseCli(argv: string[], cmdName: string): { parsed?: ParsedCli, error?
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i]
         if (a === '--all') out.all = true
+        else if (a === '--verbose' || a === '-v') out.verbose = true
+        else if (a === '--radar') out.radar = true
+        else if (a === '--strict') out.preset = 'strict'
+        else if (a === '--preset' || a.startsWith('--preset=')) {
+            const val = a === '--preset' ? (argv[++i] ?? '') : a.slice('--preset='.length)
+            if (val !== 'balanced' && val !== 'strict') {
+                return { error: `Invalid --preset "${val}". Expected "balanced" or "strict".` }
+            }
+            out.preset = val
+        }
         else if (a === '--json') out.json = true
         else if (a === '--ratchet') out.ratchet = true
         else if (a === '--auto-ratchet') out.autoRatchet = true
@@ -189,6 +206,10 @@ function printHelp(cmd: string, baselineRel: string) {
 Other options:
   --cwd <dir>                   Target repository root (default: process.cwd())
   --config, -c <path>           Path to remelt.config.ts/.js/.json
+  --preset <balanced|strict>    Rule preset override (default: balanced; strict enables all hardening checks)
+  --strict                      Shorthand for --preset strict
+  --verbose, -v                 Show full summary table & architecture contract
+  --radar                       Show advisory Diagnostic Radar, React/Expanded complexity & Logic Clones
   --json                        Emit JSON
   --ratchet                     Check against ${baselineRel} (L0 CI non-regression gate)
   --auto-ratchet                Lower baseline monotonically on improvement (fail on regression)
@@ -213,9 +234,18 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     }
 
     const repoRoot = path.resolve(cli.cwd ? cli.cwd : (opts.root ?? process.cwd()))
-    const config: ResolvedRemeltConfig = opts.config
-        ? ensureResolvedConfig(opts.config, repoRoot)
-        : await loadConfig(repoRoot, cli.configPath)
+    let config: ResolvedRemeltConfig
+    if (opts.config) {
+        if (isResolvedConfig(opts.config)) {
+            config = cli.preset ? applyPreset(opts.config, cli.preset) : opts.config
+        }
+        else {
+            config = resolveConfig(repoRoot, cli.preset ? { ...opts.config, preset: cli.preset } : opts.config)
+        }
+    }
+    else {
+        config = await loadConfig(repoRoot, cli.configPath, cli.preset)
+    }
     const cmd = config.commandName
     const baselineFile = path.resolve(repoRoot, config.baselineFile)
 
@@ -510,6 +540,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     if (cli.json) {
         console.log(JSON.stringify({
             ok: clean,
+            preset: config.preset,
             elapsedMs,
             delta,
             fileCount: report.fileCount,
@@ -561,14 +592,20 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
             printFullReport(report, elapsedMs, delta)
         }
         else {
-            printOverviewReport(report, elapsedMs, delta)
+            printOverviewReport(report, elapsedMs, delta, { verbose: cli.verbose, radar: cli.radar })
         }
         console.error(`\nFAIL: architecture/dead-code debt remains. Zoom in with \`${cmd} <dir|file|file:line|file::sym>\` and redesign globally until 0.`)
         return 1
     }
 
+    if (!cli.verbose && !cli.radar) {
+        printPassReceipt(report, elapsedMs, delta)
+        return 0
+    }
+
     printSummaryTable(report, elapsedMs)
-    console.log('PASS: zero architecture & dead-code violations.')
+    if (cli.radar) printAdvisoryRadar(report)
+    console.log('PASS: zero architecture & defect violations.')
     return 0
 }
 

@@ -15,6 +15,7 @@ import * as fs from 'node:fs'
 import { builtinModules } from 'node:module'
 import * as path from 'node:path'
 import ts from 'typescript'
+import { getParsedSourceFile } from './astPool'
 import type { DepEdge } from './graph'
 
 export const DEFAULT_HEAVY_VENDOR_BYTES = 200_000
@@ -508,15 +509,6 @@ export function estimateVendorBytes(
     return bytes
 }
 
-function getScriptKind(filePath: string): ts.ScriptKind {
-    if (filePath.endsWith('.tsx')) return ts.ScriptKind.TSX
-    if (filePath.endsWith('.jsx')) return ts.ScriptKind.JSX
-    if (filePath.endsWith('.js') || filePath.endsWith('.mjs') || filePath.endsWith('.cjs')) {
-        return ts.ScriptKind.JS
-    }
-    return ts.ScriptKind.TS
-}
-
 function readSourceText(
     repoRoot: string,
     relFile: string,
@@ -546,7 +538,7 @@ function parseStaticExternalImports(
     sourceText: string,
     internalSpecs?: ReadonlySet<string>,
 ): ExternalImportSite[] {
-    const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, getScriptKind(filePath))
+    const sf = getParsedSourceFile(filePath, sourceText)
     const sites: ExternalImportSite[] = []
 
     for (const stmt of sf.statements) {
@@ -597,7 +589,7 @@ function parseStaticExternalImports(
 }
 
 function parseStaticReexports(filePath: string, sourceText: string): StaticReexportDecl[] {
-    const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, getScriptKind(filePath))
+    const sf = getParsedSourceFile(filePath, sourceText)
     const decls: StaticReexportDecl[] = []
 
     for (const stmt of sf.statements) {
@@ -1240,7 +1232,7 @@ export function analyzeStartupWaterfalls(params: {
                 ? spec.readyMarkers
                 : DEFAULT_STARTUP_READY_MARKERS,
         )
-        const sf = ts.createSourceFile(spec.entry, sourceText, ts.ScriptTarget.Latest, true, getScriptKind(spec.entry))
+        const sf = getParsedSourceFile(spec.entry, sourceText)
         const blocks = collectStartupBlocks(sf)
 
         for (const block of blocks) {

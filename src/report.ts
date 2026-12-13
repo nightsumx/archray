@@ -117,7 +117,7 @@ export function printSummaryTable(report: ArchReport, elapsedMs: number) {
     const s = report.summary
     const fastTag = report.deadIncluded ? '' : ', fast/no-knip'
     console.log(
-        `\nFunction–State Architecture Fitness (${report.fileCount} files, ${report.symbolCount} symbols, ${report.symbolEdgeCount} symbol edges, ${elapsedMs}ms${fastTag})`,
+        `\nFunction–State Architecture Fitness (${report.fileCount} files, ${report.symbolCount} symbols, ${report.symbolEdgeCount} symbol edges, ${elapsedMs}ms${fastTag}, preset: ${report.config.preset})`,
     )
     const pairs: [string, number, string, number, boolean][] = [
         ['boundaryViolation', s.boundaryViolation, 'fanOutExcess', s.fanOutExcess, false],
@@ -196,6 +196,97 @@ export function printSummaryTable(report: ArchReport, elapsedMs: number) {
         console.log(`  ${fmt('asyncRace', s.asyncRace ?? 0)}    ${fmt('keepAliveLeak', s.keepAliveLeak ?? 0)}`)
         console.log(`  ${fmt('ioResilience', s.ioResilience ?? 0)}    ${fmt('testHygiene', s.testHygiene ?? 0)}`)
     }
+}
+
+export function printCompactSummary(report: ArchReport, elapsedMs: number) {
+    const s = report.summary
+    const fastTag = report.deadIncluded ? '' : ', fast/no-knip'
+    console.log(
+        `\nFunction–State Architecture Fitness (${report.fileCount} files, ${report.symbolCount} symbols, ${elapsedMs}ms${fastTag}, preset: ${report.config.preset})`,
+    )
+
+    const metrics: Array<{ label: string, value: number }> = [
+        { label: 'boundaryViolation', value: s.boundaryViolation },
+        { label: 'staticFileCycle', value: s.staticFileCycle },
+        { label: 'dynamicFileCycle', value: s.dynamicFileCycle },
+        { label: 'crossFileSymbolCycle', value: s.crossFileSymbolCycle },
+        { label: 'internalSymbolCycle', value: s.internalSymbolCycle },
+        { label: 'layerViolation', value: s.layerViolation },
+        { label: 'crossFeatureImport', value: s.crossFeatureImport },
+        { label: 'crossModuleReexport', value: s.crossModuleReexport },
+        { label: 'moduleCycleCount', value: s.moduleCycleCount },
+        { label: 'moduleCycleNodes', value: s.moduleCycleNodes },
+        { label: 'fanOutExcess', value: s.fanOutExcess },
+        { label: 'cognitiveExcess', value: s.cognitiveExcess },
+        { label: 'multiWriterState', value: s.multiWriterState },
+        { label: 'containerSplit(LCOM4)', value: s.containerSplit },
+        { label: 'exportSplit', value: s.exportSplit },
+    ]
+    if (report.deadIncluded) {
+        metrics.push(
+            { label: 'deadFiles', value: s.deadFiles },
+            { label: 'deadDeps', value: s.deadDeps },
+            { label: 'deadExports', value: s.deadExports },
+            { label: 'deadTypes', value: s.deadTypes },
+            { label: 'duplicateExports', value: s.duplicateExports },
+        )
+    }
+    metrics.push(
+        { label: 'reactComponentSplit', value: s.reactComponentSplit ?? 0 },
+        { label: 'reactEffectCycle', value: s.reactEffectCycle ?? 0 },
+        { label: 'reactDerivedEffect', value: s.reactDerivedEffect ?? 0 },
+        { label: 'reactStateMultiWriter', value: s.reactStateMultiWriter ?? 0 },
+        { label: 'reactWideSubscription', value: s.reactWideSubscription ?? 0 },
+        { label: 'reactRenderBug', value: s.reactRenderBug ?? 0 },
+        { label: 'reactMemoLeak', value: s.reactMemoLeak ?? 0 },
+        { label: 'reactEffectHazard', value: s.reactEffectHazard ?? 0 },
+        { label: 'frontendPerfBug', value: s.frontendPerfBug ?? 0 },
+        { label: 'bootLeak', value: s.bootLeak ?? 0 },
+        { label: 'reactiveWriteBurst', value: s.reactiveWriteBurst ?? 0 },
+        { label: 'reactiveBroadcastStorm', value: s.reactiveBroadcastStorm ?? 0 },
+        { label: 'deadContract', value: s.deadContract ?? 0 },
+        { label: 'lifecycleLeak', value: s.lifecycleLeak ?? 0 },
+        { label: 'platformHygiene', value: s.platformHygiene ?? 0 },
+        { label: 'asyncRace', value: s.asyncRace ?? 0 },
+        { label: 'keepAliveLeak', value: s.keepAliveLeak ?? 0 },
+        { label: 'ioResilience', value: s.ioResilience ?? 0 },
+        { label: 'testHygiene', value: s.testHygiene ?? 0 },
+    )
+
+    let zeroCount = 0
+    for (const m of metrics) {
+        if (m.value > 0) {
+            console.log(`  ${m.label.padEnd(24)} ${String(m.value).padStart(5)} !`)
+        }
+        else {
+            zeroCount++
+        }
+    }
+    console.log(`  (${zeroCount} other checks at 0; pass --verbose for full table)`)
+}
+
+export function printPassReceipt(report: ArchReport, elapsedMs: number, delta?: DeltaReceipt | null) {
+    const fastTag = report.deadIncluded ? '' : ', fast/no-knip'
+    const testFiles = report.testHygiene.filesScanned
+        || report.testPortability.filesScanned
+        || report.lowSignalTests.filesScanned
+    const testTag = testFiles > 0 ? `, ${testFiles} test files` : ''
+    console.log(
+        `remelt: ${report.fileCount} files, ${report.symbolCount} symbols${testTag} (${elapsedMs}ms${fastTag}, preset: ${report.config.preset})`,
+    )
+    if (delta && delta.improved.length > 0) {
+        const deltaLine = formatDeltaReceipt(delta)[0]
+        if (deltaLine) console.log(deltaLine)
+    }
+    console.log('PASS: zero architecture & defect violations.')
+}
+
+export function printAdvisoryRadar(report: ArchReport) {
+    printDiagnosticRadar(report)
+    const reactOnly = report.reactHotComponents.filter(f => f.cognitive <= COGNITIVE_LIMIT)
+    printReactHotComponents(reactOnly.length > 0 ? reactOnly : report.reactHotComponents, 4, true)
+    printExpandedHotFunctions(report.expandedHotFunctions, 4, true)
+    printLogicClones(report.dupes.groups.filter(g => g.crossFile), 4)
 }
 
 function formatMetricsBadges(m: NodeMetrics): string {
@@ -897,12 +988,250 @@ function printDeadByFile(exportsList: readonly DeadItem[], typesList: readonly D
 // ============================================================================
 // L0: Satellite Overview (default `bun run arch`, budget-expanded & never truncated)
 // ============================================================================
-export function printOverviewReport(report: ArchReport, elapsedMs: number, delta?: DeltaReceipt | null) {
+const PLATFORM_HYGIENE_RANK: Readonly<Record<string, number>> = {
+    'unsafe-basename-join': 1,
+    'hardcoded-secret-fallback': 2,
+    'unvalidated-open-external': 3,
+    'non-ascii-header-json': 4,
+    'unguarded-webcontents-send': 5,
+    'unsafe-shell-spawn': 6,
+    'unguarded-stdin-write': 7,
+    'forbidden-global': 8,
+    'forbidden-call': 9,
+    'windows-env-path-spread': 10,
+    'unsafe-home-path': 11,
+    'posix-tmp-hardcode': 12,
+    'empty-catch': 13,
+    'sentinel-catch': 14,
+    'unreasoned-interval': 15,
+}
+
+const IO_RESILIENCE_RANK: Readonly<Record<string, number>> = {
+    'unguarded-stream': 1,
+    'post-listen-dropped-error': 2,
+    'unguarded-ws-send': 3,
+    'boundary-unchecked-parse': 4,
+    'utf8-chunk-split': 5,
+    'unbounded-stream-buffer': 6,
+    'non-atomic-json-write': 7,
+    'spawn-without-error-handler': 8,
+    'fetch-without-timeout': 9,
+    'non-unique-atomic-tmp': 10,
+    'unbounded-module-cache': 11,
+}
+
+const LIFECYCLE_LEAK_RANK: Readonly<Record<string, number>> = {
+    'poisoned-inflight-gate': 1,
+    'poisoned-bool-lock': 2,
+    'poisoned-promise-map': 3,
+    'unisolated-fanout': 4,
+    'uncleaned-resource': 5,
+    'floating-then': 6,
+}
+
+const DEAD_CONTRACT_RANK: Readonly<Record<string, number>> = {
+    'dead-server-endpoint': 1,
+    'orphan-contract-endpoint': 2,
+    'dead-client-endpoint': 3,
+}
+
+const ASYNC_RACE_RANK: Readonly<Record<string, number>> = {
+    'stale-write-after-await': 1,
+    'wall-clock-race': 2,
+    'unserialized-async-mutator': 3,
+}
+
+const TEST_HYGIENE_RANK: Readonly<Record<string, number>> = {
+    'test-git-no-identity': 1,
+    'test-utc-local-date': 2,
+    'test-fixed-sleep': 3,
+    'test-rm-no-retry': 4,
+}
+
+function printCappedLines(title: string, lines: readonly string[], ruleName: string, cmd: string, cap: number = 5) {
+    if (lines.length === 0) return
+    console.log(`\n${title} (${lines.length}):`)
+    for (const line of lines.slice(0, cap)) console.log(`  ${line}`)
+    if (lines.length > cap) {
+        console.log(`  ... (+${lines.length - cap} more; run \`${cmd} --rule ${ruleName}\`)`)
+    }
+}
+
+function printGlobalRuntimeOverview(report: ArchReport, cmd: string, cap: number = 5) {
+    // 1. Platform Hygiene
+    if (report.platformHygiene.findings.length > 0) {
+        const sorted = [...report.platformHygiene.findings].sort((a, b) =>
+            (PLATFORM_HYGIENE_RANK[a.kind] ?? 99) - (PLATFORM_HYGIENE_RANK[b.kind] ?? 99)
+            || a.file.localeCompare(b.file)
+            || a.line - b.line,
+        )
+        printCappedLines(
+            'Platform Hygiene',
+            sorted.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.symbol} — ${f.detail}`),
+            'platformHygiene',
+            cmd,
+            cap,
+        )
+    }
+
+    // 2. I/O Resilience (errors only)
+    const ioErrors = report.ioResilience.findings
+        .filter(f => f.severity === 'error')
+        .sort((a, b) =>
+            (IO_RESILIENCE_RANK[a.kind] ?? 99) - (IO_RESILIENCE_RANK[b.kind] ?? 99)
+            || a.file.localeCompare(b.file)
+            || a.line - b.line,
+        )
+    if (ioErrors.length > 0) {
+        printCappedLines(
+            'I/O Resilience',
+            ioErrors.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.symbol} — ${f.detail}`),
+            'ioResilience',
+            cmd,
+            cap,
+        )
+    }
+
+    // 3. Lifecycle & Teardown Leaks
+    if (report.lifecycleLeak.findings.length > 0) {
+        const sorted = [...report.lifecycleLeak.findings].sort((a, b) =>
+            (LIFECYCLE_LEAK_RANK[a.kind] ?? 99) - (LIFECYCLE_LEAK_RANK[b.kind] ?? 99)
+            || a.file.localeCompare(b.file)
+            || a.line - b.line,
+        )
+        printCappedLines(
+            'Lifecycle & Teardown Leaks',
+            sorted.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.owner}.${f.resource} — ${f.detail}`),
+            'lifecycleLeak',
+            cmd,
+            cap,
+        )
+    }
+
+    // 4. Boot-Graph Leaks
+    const bootLines: string[] = [
+        ...report.bootLeak.vendorLeaks.map(v =>
+            `[${v.kind}] ${v.culpritFile}:${v.line}  ${v.vendor} (chain: ${v.chain.join(' -> ')})`,
+        ),
+        ...report.bootLeak.lazyBarrelLeaks.map(l =>
+            `[lazy-barrel-static-leak] ${l.barrelFile}:${l.line}  -> ${l.targetFile} (${l.subtreeFileCount} files)`,
+        ),
+        ...report.bootLeak.startupWaterfalls.map(w =>
+            `[${w.kind}] ${w.file}:${w.line}  ${w.detail}`,
+        ),
+    ]
+    if (bootLines.length > 0) {
+        printCappedLines('Boot-Graph Leaks', bootLines, 'bootLeak', cmd, cap)
+    }
+
+    // 5. Reactive Topology Storms
+    const reactiveLines: string[] = [
+        ...report.reactiveStorm.broadcastInList.map(b =>
+            `[broadcast-in-list] ${b.file}:${b.line}  ${b.component} calls ${b.hookName}()`,
+        ),
+        ...[...report.reactiveStorm.unbatchedWrites]
+            .sort((a, b) => b.amplification - a.amplification || a.file.localeCompare(b.file) || a.line - b.line)
+            .map(u =>
+                `[unbatched-multi-write] ${u.file}:${u.line}  ${u.container}.${u.method}() (${u.writeCount}w x ${u.subscriberCount} subs)`,
+            ),
+        ...report.reactiveStorm.selectorCollectionLeaks.map(s =>
+            `[selector-collection-alloc] ${s.file}:${s.line}  ${s.component} (${s.hookName}) — ${s.detail}`,
+        ),
+    ]
+    if (reactiveLines.length > 0) {
+        printCappedLines('Reactive Topology Storms', reactiveLines, 'reactiveStorm', cmd, cap)
+    }
+
+    // 6. Dead Contract Endpoints
+    if (report.contracts.deadEndpoints.length > 0) {
+        const sorted = [...report.contracts.deadEndpoints].sort((a, b) =>
+            (DEAD_CONTRACT_RANK[a.kind] ?? 99) - (DEAD_CONTRACT_RANK[b.kind] ?? 99)
+            || a.contractFile.localeCompare(b.contractFile)
+            || a.line - b.line,
+        )
+        printCappedLines(
+            'Dead Contract Endpoints',
+            sorted.map(d => `[${d.kind}] ${d.contractFile}:${d.line}  ${d.contractName}.${d.endpoint} (${d.endpointKind} -> ${d.channelRef})`),
+            'contracts',
+            cmd,
+            cap,
+        )
+    }
+
+    // 7. Async Race Conditions (errors only)
+    const asyncErrors = report.asyncRace.findings
+        .filter(f => f.severity === 'error')
+        .sort((a, b) =>
+            (ASYNC_RACE_RANK[a.kind] ?? 99) - (ASYNC_RACE_RANK[b.kind] ?? 99)
+            || a.file.localeCompare(b.file)
+            || a.line - b.line,
+        )
+    if (asyncErrors.length > 0) {
+        printCappedLines(
+            'Async Race Conditions',
+            asyncErrors.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.owner}.${f.method}() -> ${f.mutatedField}`),
+            'asyncRace',
+            cmd,
+            cap,
+        )
+    }
+
+    // 8. KeepAlive Hidden-View Leaks (errors only)
+    const keepAliveErrors = report.keepAliveLeak.findings
+        .filter(f => f.severity === 'error')
+        .sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+    if (keepAliveErrors.length > 0) {
+        printCappedLines(
+            'KeepAlive Hidden-View Leaks',
+            keepAliveErrors.map(f => `[${f.resource}] ${f.file}:${f.line}  ${f.component} (${f.keepAliveChain.join(' -> ')})`),
+            'keepAliveLeak',
+            cmd,
+            cap,
+        )
+    }
+
+    // 9. Test & CI Hygiene (errors only)
+    const testHygieneErrors = report.testHygiene.findings
+        .filter(f => f.severity === 'error')
+        .sort((a, b) =>
+            (TEST_HYGIENE_RANK[a.kind] ?? 99) - (TEST_HYGIENE_RANK[b.kind] ?? 99)
+            || a.file.localeCompare(b.file)
+            || a.line - b.line,
+        )
+    if (testHygieneErrors.length > 0) {
+        printCappedLines(
+            'Test & CI Hygiene',
+            testHygieneErrors.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.detail}`),
+            'testHygiene',
+            cmd,
+            cap,
+        )
+    }
+}
+
+export interface OverviewReportOptions {
+    verbose?: boolean
+    radar?: boolean
+}
+
+export function printOverviewReport(
+    report: ArchReport,
+    elapsedMs: number,
+    delta?: DeltaReceipt | null,
+    opts?: OverviewReportOptions,
+) {
+    const verbose = opts?.verbose ?? false
+    const radar = opts?.radar ?? false
     const cmd = report.config.commandName
-    printContract(report.config)
-    printSummaryTable(report, elapsedMs)
+    if (verbose) {
+        printContract(report.config)
+        printSummaryTable(report, elapsedMs)
+    }
+    else {
+        printCompactSummary(report, elapsedMs)
+    }
     printDelta(delta)
-    printDiagnosticRadar(report)
+    if (radar) printDiagnosticRadar(report)
 
     const hubs = computeRootCauseHubs(report)
     const hubFiles = new Set(hubs.slice(0, 12).map(h => h.file))
@@ -961,6 +1290,7 @@ export function printOverviewReport(report: ArchReport, elapsedMs: number, delta
         true,
         4,
     )
+    printGlobalRuntimeOverview(report, cmd, 5)
 
     if (report.dead.unusedFiles.length > 0 || report.dead.unusedDeps.length > 0) {
         console.log(`\nImmediate Dead Files (${report.dead.unusedFiles.length}) & Deps (${report.dead.unusedDeps.length}):`)
@@ -973,13 +1303,15 @@ export function printOverviewReport(report: ArchReport, elapsedMs: number, delta
 
     printHubs(hubs, 8, true)
 
-    // Compact advisory previews (top leverage signals outside strict gate)
-    const reactOnly = report.reactHotComponents.filter(f => f.cognitive <= COGNITIVE_LIMIT)
-    printReactHotComponents(reactOnly.length > 0 ? reactOnly : report.reactHotComponents, 4, true)
-    printExpandedHotFunctions(report.expandedHotFunctions, 4, true)
-    printLogicClones(report.dupes.groups.filter(g => g.crossFile), 4)
+    if (radar) {
+        // Compact advisory previews (top leverage signals outside strict gate)
+        const reactOnly = report.reactHotComponents.filter(f => f.cognitive <= COGNITIVE_LIMIT)
+        printReactHotComponents(reactOnly.length > 0 ? reactOnly : report.reactHotComponents, 4, true)
+        printExpandedHotFunctions(report.expandedHotFunctions, 4, true)
+        printLogicClones(report.dupes.groups.filter(g => g.crossFile), 4)
+    }
 
-    console.log(`\nDrill Down: \`${cmd} <dir>\` | \`<file>\` | \`<file>:<line>\` | \`<file>::<symbol>\` | \`--guard <file>\` | \`--distill <dir>\` | \`--diff\` | \`--rule <name>\``)
+    console.log(`\nNext: \`${cmd} <dir|file|file:line>\` | \`--rule <name>\` | \`--radar\` | \`--verbose\` | \`--all\``)
 }
 
 // ============================================================================

@@ -42,6 +42,7 @@ import {
     resolveConfig,
 } from './config'
 import { detectConstantParameters, detectTestOnlyExports, scanTestImportedSymbols } from './apiHygiene'
+import { withAstPool } from './astPool'
 import { analyzeAsyncRaces } from './asyncRace'
 import { analyzeBootLeaks } from './bootLeak'
 import { REACT_HOOK_WARN, REACT_PROP_WARN } from './complexity'
@@ -781,30 +782,51 @@ export function analyzeSources(
     const sortedFePerf = Object.fromEntries(Object.keys(fePerfMap).sort().map(k => [k, fePerfMap[k]]))
 
     // Global topology analyzers (boot-graph leaks, reactive storms, cross-process contracts, gravity/drift)
-    const bootLeak = analyzeBootLeaks({
-        repoRoot: graphOpts?.cacheRoot ?? '',
-        edges: fileEdges,
-        spaEntries: graph.frontend.eagerEntryFiles,
-        fileContents: sources,
-        config: config.boot,
+    const {
+        bootLeak,
+        reactiveStorm,
+        contracts,
+        lifecycleLeak,
+        platformHygiene,
+        asyncRace,
+        keepAliveLeak,
+        ioResilience,
+    } = withAstPool(() => {
+        const bootLeak = analyzeBootLeaks({
+            repoRoot: graphOpts?.cacheRoot ?? '',
+            edges: fileEdges,
+            spaEntries: graph.frontend.eagerEntryFiles,
+            fileContents: sources,
+            config: config.boot,
+        })
+        const reactiveStorm = analyzeReactiveStorm({
+            files,
+            fileContents: sources,
+            edges: fileEdges,
+            classifyModule: f => classes.get(f)?.module ?? config.classifyFile(f).module,
+            config: config.reactive,
+        })
+        const contracts = analyzeContracts({
+            files,
+            fileContents: sources,
+            config: config.contracts,
+        })
+        const lifecycleLeak = analyzeLifecycleLeaks(sources, config.lifecycle)
+        const platformHygiene = analyzePlatformHygiene(sources, config.hygiene)
+        const asyncRace = analyzeAsyncRaces(sources, config.asyncRace)
+        const keepAliveLeak = analyzeKeepAliveLeaks(sources, fileEdges, graph.reactGraph, config.keepAlive)
+        const ioResilience = analyzeIoResilienceSources(sources, config.ioResilience)
+        return {
+            bootLeak,
+            reactiveStorm,
+            contracts,
+            lifecycleLeak,
+            platformHygiene,
+            asyncRace,
+            keepAliveLeak,
+            ioResilience,
+        }
     })
-    const reactiveStorm = analyzeReactiveStorm({
-        files,
-        fileContents: sources,
-        edges: fileEdges,
-        classifyModule: f => classes.get(f)?.module ?? config.classifyFile(f).module,
-        config: config.reactive,
-    })
-    const contracts = analyzeContracts({
-        files,
-        fileContents: sources,
-        config: config.contracts,
-    })
-    const lifecycleLeak = analyzeLifecycleLeaks(sources, config.lifecycle)
-    const platformHygiene = analyzePlatformHygiene(sources, config.hygiene)
-    const asyncRace = analyzeAsyncRaces(sources, config.asyncRace)
-    const keepAliveLeak = analyzeKeepAliveLeaks(sources, fileEdges, graph.reactGraph, config.keepAlive)
-    const ioResilience = analyzeIoResilienceSources(sources, config.ioResilience)
     const reactHookCountByFile = new Map<string, number>()
     for (const fn of graph.functionComplexities) {
         if (fn.react) {

@@ -15,6 +15,7 @@
 
 import * as path from 'node:path'
 import ts from 'typescript'
+import { getParsedSourceFile } from './astPool'
 import type { DepEdge } from './graph'
 
 export interface ReactiveStormConfig {
@@ -131,15 +132,8 @@ const SOURCE_ROOT_DIRS = new Set(['src', 'app', 'lib', 'client', 'web', 'rendere
 
 // ─── AST & Path Utilities ─────────────────────────────────────────────────────
 
-function scriptKindFor(file: string): ts.ScriptKind {
-    if (file.endsWith('.tsx')) return ts.ScriptKind.TSX
-    if (file.endsWith('.jsx')) return ts.ScriptKind.JSX
-    if (file.endsWith('.js') || file.endsWith('.mjs') || file.endsWith('.cjs')) return ts.ScriptKind.JS
-    return ts.ScriptKind.TS
-}
-
 function parseSourceFile(file: string, content: string): ts.SourceFile {
-    return ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    return getParsedSourceFile(file, content)
 }
 
 function lineOf(sf: ts.SourceFile, node: ts.Node): number {

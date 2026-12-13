@@ -31,6 +31,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import ts from 'typescript'
+import { getParsedSourceFile } from './astPool'
 
 export type IoResilienceKind =
     | 'fetch-without-timeout'
@@ -300,16 +301,6 @@ function shouldSkipFile(normFile: string, config?: IoResilienceConfig): boolean 
     if (matchesAnyPrefix(normFile, config?.ignorePrefixes)) return true
     if (matchesAnyFilePattern(normFile, config?.ignoreFiles)) return true
     return false
-}
-
-function getScriptKind(filePath: string): ts.ScriptKind {
-    const lower = filePath.toLowerCase()
-    if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX
-    if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX
-    if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
-        return ts.ScriptKind.JS
-    }
-    return ts.ScriptKind.TS
 }
 
 // ─── AST Utilities ───────────────────────────────────────────────────────────
@@ -4035,7 +4026,7 @@ function analyzeSourceInternal(
         return []
     }
 
-    const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, getScriptKind(normFile))
+    const sf = getParsedSourceFile(normFile, text)
     const suppressedLines = collectSuppressedLines(sf, text)
     const imports = collectModuleImports(sf)
 

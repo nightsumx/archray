@@ -68,7 +68,17 @@ export interface RemeltLimits {
     reactStateWriters?: number
 }
 
+export type RemeltPreset = 'balanced' | 'strict'
+
 export interface RemeltConfig {
+    /**
+     * Rule strictness preset. Default: `'balanced'`.
+     * - `'balanced'`: disables 4 high-volume hardening checks by default (`checkFloatingThen`,
+     *   `checkModuleCache`, `checkNonUniqueAtomicTmp`, `checkRmRetry`) while keeping all defect,
+     *   crash, security, and architecture checks enabled and preserving explicit user overrides.
+     * - `'strict'`: enables all checks by default unless explicitly disabled.
+     */
+    preset?: RemeltPreset
     /** Production source roots relative to repo root. Omit to auto-detect. */
     roots?: readonly string[]
     /** Additional test scan roots (relative to repo root). Default: `['test', 'tests', '__tests__']`. */
@@ -145,6 +155,7 @@ export interface ResolvedRemeltLimits {
 }
 
 export interface ResolvedRemeltConfig {
+    preset: RemeltPreset
     roots: readonly string[]
     testRoots: readonly string[]
     skipDirs: ReadonlySet<string>
@@ -319,8 +330,67 @@ export function readTsconfigAliases(repoRoot: string): Record<string, string> {
     return aliases
 }
 
+interface RawPresetInputs {
+    lifecycle?: LifecycleLeakConfig
+    ioResilience?: IoResilienceConfig
+    testHygiene?: TestHygieneConfig
+}
+
+const RAW_PRESET_INPUTS = new WeakMap<ResolvedRemeltConfig, RawPresetInputs>()
+
+function resolvePresetSubconfigs(
+    preset: RemeltPreset,
+    raw: RawPresetInputs,
+): Pick<ResolvedRemeltConfig, 'lifecycle' | 'ioResilience' | 'testHygiene'> {
+    if (preset === 'strict') {
+        return {
+            ...(raw.lifecycle ? { lifecycle: raw.lifecycle } : {}),
+            ...(raw.ioResilience ? { ioResilience: raw.ioResilience } : {}),
+            ...(raw.testHygiene ? { testHygiene: raw.testHygiene } : {}),
+        }
+    }
+    return {
+        lifecycle: {
+            ...raw.lifecycle,
+            checkFloatingThen: raw.lifecycle?.checkFloatingThen ?? false,
+        },
+        ioResilience: {
+            ...raw.ioResilience,
+            checkModuleCache: raw.ioResilience?.checkModuleCache ?? false,
+            checkNonUniqueAtomicTmp: raw.ioResilience?.checkNonUniqueAtomicTmp ?? false,
+        },
+        testHygiene: {
+            ...raw.testHygiene,
+            checkRmRetry: raw.testHygiene?.checkRmRetry ?? false,
+        },
+    }
+}
+
+/** Re-resolve preset-controlled analyzer defaults cleanly without leaking the previous preset's defaults. */
+export function applyPreset(config: ResolvedRemeltConfig, preset: RemeltPreset): ResolvedRemeltConfig {
+    const raw: RawPresetInputs = RAW_PRESET_INPUTS.get(config) ?? {
+        lifecycle: config.lifecycle,
+        ioResilience: config.ioResilience,
+        testHygiene: config.testHygiene,
+    }
+    const { lifecycle: _l, ioResilience: _io, testHygiene: _th, ...rest } = config
+    const next: ResolvedRemeltConfig = {
+        ...rest,
+        preset,
+        ...resolvePresetSubconfigs(preset, raw),
+    }
+    RAW_PRESET_INPUTS.set(next, raw)
+    return next
+}
+
 export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): ResolvedRemeltConfig {
     const cfg = userConfig ?? {}
+    const preset: RemeltPreset = cfg.preset ?? 'balanced'
+    const rawPresetInputs: RawPresetInputs = {
+        lifecycle: cfg.lifecycle,
+        ioResilience: cfg.ioResilience,
+        testHygiene: cfg.testHygiene,
+    }
     const tsconfigAliases = repoRoot ? readTsconfigAliases(repoRoot) : {}
     const aliases: Record<string, string> = {
         ...tsconfigAliases,
@@ -353,7 +423,8 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
         reactStateWriters: cfg.limits?.reactStateWriters ?? DEFAULT_LIMITS.reactStateWriters,
     }
 
-    return {
+    const resolved: ResolvedRemeltConfig = {
+        preset,
         roots,
         testRoots: cfg.testRoots ? [...cfg.testRoots] : [...DEFAULT_TEST_ROOTS],
         skipDirs,
@@ -377,13 +448,13 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
         ...(cfg.reactive ? { reactive: cfg.reactive } : {}),
         ...(cfg.contracts ? { contracts: cfg.contracts } : {}),
         ...(cfg.gravity ? { gravity: cfg.gravity } : {}),
-        ...(cfg.lifecycle ? { lifecycle: cfg.lifecycle } : {}),
         ...(cfg.hygiene ? { hygiene: cfg.hygiene } : {}),
         ...(cfg.asyncRace ? { asyncRace: cfg.asyncRace } : {}),
         ...(cfg.keepAlive ? { keepAlive: cfg.keepAlive } : {}),
-        ...(cfg.ioResilience ? { ioResilience: cfg.ioResilience } : {}),
-        ...(cfg.testHygiene ? { testHygiene: cfg.testHygiene } : {}),
+        ...resolvePresetSubconfigs(preset, rawPresetInputs),
     }
+    RAW_PRESET_INPUTS.set(resolved, rawPresetInputs)
+    return resolved
 }
 
 const CONFIG_FILENAMES = [
@@ -395,7 +466,11 @@ const CONFIG_FILENAMES = [
 ] as const
 
 /** Load `remelt.config.*` from `repoRoot` if present, otherwise return resolved zero-config defaults. */
-export async function loadConfig(repoRoot: string, explicitConfigPath?: string): Promise<ResolvedRemeltConfig> {
+export async function loadConfig(
+    repoRoot: string,
+    explicitConfigPath?: string,
+    presetOverride?: RemeltPreset,
+): Promise<ResolvedRemeltConfig> {
     const candidates = explicitConfigPath
         ? [path.resolve(repoRoot, explicitConfigPath)]
         : CONFIG_FILENAMES.map(name => path.join(repoRoot, name))
@@ -404,20 +479,20 @@ export async function loadConfig(repoRoot: string, explicitConfigPath?: string):
         if (!fs.existsSync(file)) continue
         if (file.endsWith('.json')) {
             const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as RemeltConfig
-            return resolveConfig(repoRoot, raw)
+            return resolveConfig(repoRoot, presetOverride ? { ...raw, preset: presetOverride } : raw)
         }
         const mod = await import(pathToFileURL(file).href) as { default?: RemeltConfig, config?: RemeltConfig }
         const loaded = mod.default ?? mod.config
         if (!loaded || typeof loaded !== 'object') {
             throw new Error(`Invalid remelt config in ${file}: expected default export object.`)
         }
-        return resolveConfig(repoRoot, loaded)
+        return resolveConfig(repoRoot, presetOverride ? { ...loaded, preset: presetOverride } : loaded)
     }
 
     if (explicitConfigPath) {
         throw new Error(`Remelt config file not found: ${explicitConfigPath}`)
     }
-    return resolveConfig(repoRoot)
+    return resolveConfig(repoRoot, presetOverride ? { preset: presetOverride } : undefined)
 }
 
 /** Check if an external specifier matches a banned package name (exact or subpath). */

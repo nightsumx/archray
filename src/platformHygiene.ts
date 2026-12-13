@@ -28,6 +28,7 @@
 //      - sentinel-catch           `.catch(() => null/false/''/[]/{}/undefined/0)` silent fallback.
 //      - unreasoned-interval      `setInterval(...)` without an adjacent reason comment (`poll-ok:`).
 import ts from 'typescript'
+import { getParsedSourceFile } from './astPool'
 
 export interface ForbiddenGlobalRule {
     /** Dot-path expression like 'process.platform', 'process.arch', 'window.localStorage'. */
@@ -304,16 +305,6 @@ function matchesAnyPrefix(normFile: string, prefixes?: readonly string[]): boole
         }
     }
     return false
-}
-
-function getScriptKind(filePath: string): ts.ScriptKind {
-    const lower = filePath.toLowerCase()
-    if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX
-    if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX
-    if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
-        return ts.ScriptKind.JS
-    }
-    return ts.ScriptKind.TS
 }
 
 function unwrapExpr(expr: ts.Expression): ts.Expression {
@@ -2856,7 +2847,7 @@ function analyzeFile(
     opts: FileCheckOptions,
     out: PlatformHygieneFinding[],
 ): void {
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(file))
+    const sf = getParsedSourceFile(file, text)
     const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
 
     const hasOneSegmentForbidden = opts.forbiddenRules.some(r => r.parts.length === 1)
