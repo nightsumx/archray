@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -39,6 +40,8 @@ import {
     formatDeltaReceipt,
     generateMutantsForSource,
     inspectSymbol,
+    listProdFiles,
+    listTestFiles,
     loadConfig,
     normalizeRuleArg,
     parseCacheFilePath,
@@ -1472,7 +1475,8 @@ describe('death-iteration engine', () => {
     it('distills external contract signatures without bodies, captures side effects, and separates seed vs white-box tests', () => {
         const files: Record<string, string> = {
             'electron/gateway/api.ts': [
-                `import * as fs from 'node:fs'`,
+                `import { spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'`,
                 `import { spawn } from 'node:child_process'`,
                 `import { ipcMain } from 'electron'`,
                 `import { internalHelper } from './internal'`,
@@ -2359,5 +2363,138 @@ export function SyncBridge() {
         // Rule alias
         expect(normalizeRuleArg('state-ir')).toBe('stateIr')
         expect(normalizeRuleArg('state-graph')).toBe('stateIr')
+    })
+})
+
+describe('CLI piped stdout, prod file discovery, and internalSymbolCycleMin', () => {
+    it('does not truncate >64KB JSON output when dist/bin.js writes to a non-TTY pipe', () => {
+        const binPath = path.join(REPO, 'dist', 'bin.js')
+        expect(fs.existsSync(binPath)).toBe(true)
+
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-bin-pipe-'))
+        try {
+            const srcDir = path.join(tmp, 'src')
+            fs.mkdirSync(srcDir, { recursive: true })
+            // Generate enough files with cross-references & findings so --json output comfortably exceeds 64KB
+            const fileCount = 120
+            for (let i = 0; i < fileCount; i++) {
+                const next = (i + 1) % fileCount
+                const name = `module_with_descriptive_name_${String(i).padStart(3, '0')}`
+                const nextName = `module_with_descriptive_name_${String(next).padStart(3, '0')}`
+                fs.writeFileSync(
+                    path.join(srcDir, `${name}.ts`),
+                    [
+                        `import { fn_${next} } from './${nextName}'`,
+                        `export function fn_${i}(x: number): number {`,
+                        `    if (x > 10) { return fn_${next}(x - 1) }`,
+                        `    return x + ${i}`,
+                        `}`,
+                    ].join('\n'),
+                    'utf8',
+                )
+            }
+
+            const res = spawnSync(
+                process.execPath,
+                [binPath, '--json', '--fast', '--no-cache', '--cwd', tmp],
+                {
+                    encoding: 'utf8',
+                    maxBuffer: 16 * 1024 * 1024,
+                },
+            )
+            expect(res.error).toBeUndefined()
+            expect(res.signal).toBeNull()
+            expect(res.status).toBe(1) // staticFileCycle / crossFileSymbolCycle present
+            expect(Buffer.byteLength(res.stdout, 'utf8')).toBeGreaterThan(65536)
+
+            const parsed = JSON.parse(res.stdout) as { ok: boolean, fileCount: number, staticFileCycles: string[][] }
+            expect(parsed.ok).toBe(false)
+            expect(parsed.fileCount).toBe(fileCount)
+            expect(parsed.staticFileCycles.length).toBeGreaterThan(0)
+        }
+        finally {
+            fs.rmSync(tmp, { recursive: true, force: true })
+        }
+    })
+
+    it('excludes test/mock/parity/fixture/snapshot directories and *.bench.* files from listProdFiles while preserving listTestFiles', () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-prod-skip-'))
+        try {
+            const write = (rel: string, content = 'export const x = 1\n') => {
+                const abs = path.join(tmp, rel)
+                fs.mkdirSync(path.dirname(abs), { recursive: true })
+                fs.writeFileSync(abs, content, 'utf8')
+            }
+
+            write('src/app.ts')
+            write('src/__tests__/helper.ts')
+            write('src/__tests__/foo.test.ts', `import { expect, it } from 'vitest'\nit('ok', () => { expect(1).toBe(1) })\n`)
+            write('src/__parity__/shims/mock.ts')
+            write('src/__mocks__/foo.ts')
+            write('src/__fixtures__/fixture.ts')
+            write('src/__snapshots__/snap.ts')
+            write('src/scripts/bench/perf.bench.ts')
+            write('__tests__/root-helper.ts')
+            write('__tests__/root.test.ts', `import { expect, it } from 'vitest'\nit('ok', () => { expect(1).toBe(1) })\n`)
+
+            const prodFromSrc = listProdFiles(tmp, ['src'])
+            expect(prodFromSrc).toEqual(['src/app.ts'])
+
+            const prodFromRoot = listProdFiles(tmp, ['.'])
+            expect(prodFromRoot).toEqual(['src/app.ts'])
+
+            const tests = listTestFiles(tmp, { roots: ['src'] })
+            expect(tests).toContain('src/__tests__/foo.test.ts')
+            expect(tests).toContain('__tests__/root.test.ts')
+
+            const repoReport = analyzeRepo(tmp, {
+                includeDead: false,
+                useCache: false,
+                config: { roots: ['src'] },
+            })
+            expect(repoReport.graph.files).toEqual(['src/app.ts'])
+            expect(repoReport.lowSignalTests.filesScanned).toBe(2)
+        }
+        finally {
+            fs.rmSync(tmp, { recursive: true, force: true })
+        }
+    })
+
+    it('respects cfg.limits.internalSymbolCycleMin and emits accurate fix text for pure call cycles vs shared module state', () => {
+        const twoCycle = new Map([
+            ['src/lib/pair.ts', `function a(n: number): number { return n > 0 ? b(n - 1) : 0 }\nfunction b(n: number): number { return n > 0 ? a(n - 1) : 0 }\nexport { a }`],
+        ])
+        const threePureCycle = new Map([
+            ['src/lib/pure.ts', `function a() { return b() }\nfunction b() { return c() }\nfunction c() { return a() }\nexport { a }`],
+        ])
+        const threeStateCycle = new Map([
+            ['src/lib/stateful.ts', [
+                `const hub = { run: () => a() }`,
+                `function a() { return b() + (hub ? 1 : 0) }`,
+                `function b() { return hub ? 1 : 0 }`,
+                `export { hub, a }`,
+            ].join('\n')],
+        ])
+
+        // Respects internalSymbolCycleMin = 2 (flags 2-node mutual recursion)
+        const min2 = analyzeSources(twoCycle, undefined, new Map(), undefined, { limits: { internalSymbolCycleMin: 2 } })
+        expect(min2.summary.internalSymbolCycle).toBe(1)
+        expect(min2.internalSymbolCycles[0].symbols).toEqual(['a', 'b'])
+
+        // Respects internalSymbolCycleMin = 4 (allows 3-node intra-file cycle)
+        const min4 = analyzeSources(threePureCycle, undefined, new Map(), undefined, { limits: { internalSymbolCycleMin: 4 } })
+        expect(min4.summary.internalSymbolCycle).toBe(0)
+        expect(min4.internalSymbolCycles).toHaveLength(0)
+
+        // Pure call cycle gets accurate call-cycle fix text (not "Untangle shared module state")
+        const pureDefault = analyzeSources(threePureCycle)
+        expect(pureDefault.internalSymbolCycles).toHaveLength(1)
+        expect(pureDefault.internalSymbolCycles[0].fix).toContain('Mutual call cycle')
+        expect(pureDefault.internalSymbolCycles[0].fix).not.toContain('shared module state')
+
+        // Stateful SCC retains shared module state guidance
+        const stateDefault = analyzeSources(threeStateCycle)
+        expect(stateDefault.internalSymbolCycles).toHaveLength(1)
+        expect(stateDefault.internalSymbolCycles[0].fix).toContain('Untangle shared module state')
     })
 })

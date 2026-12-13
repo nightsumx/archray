@@ -1516,42 +1516,88 @@ function inspectMobxClass(
     }
 }
 
-function inspectMobxObjectLiteral(obj: ts.ObjectLiteralExpression): {
+function resolveLocalObjectLiteral(
+    sf: ts.SourceFile,
+    expr: ts.Expression,
+): { obj: ts.ObjectLiteralExpression, aliasName?: string } | null {
+    const u = unwrapExpr(expr)
+    if (ts.isObjectLiteralExpression(u)) {
+        return { obj: u }
+    }
+    if (ts.isIdentifier(u)) {
+        for (const stmt of sf.statements) {
+            if (!ts.isVariableStatement(stmt)) continue
+            for (const decl of stmt.declarationList.declarations) {
+                if (ts.isIdentifier(decl.name) && decl.name.text === u.text && decl.initializer) {
+                    const init = unwrapExpr(decl.initializer)
+                    if (ts.isObjectLiteralExpression(init)) {
+                        return { obj: init, aliasName: u.text }
+                    }
+                    return null
+                }
+            }
+        }
+    }
+    return null
+}
+
+function inspectMobxObjectLiteral(
+    obj: ts.ObjectLiteralExpression,
+    selfNames?: ReadonlySet<string>,
+): {
     mutatingMethods: Set<string>
     readOnlyMethods: Set<string>
     getterNames: Set<string>
     dataFields: Set<string>
     hasInternalMutators: boolean
+    isPureDerived: boolean
 } {
     const mutatingMethods = new Set<string>()
     const readOnlyMethods = new Set<string>()
     const getterNames = new Set<string>()
     const dataFields = new Set<string>()
+    let hasSetters = false
+    let hasSpread = false
+
+    const isSelfTarget = (ch: { root: string, props: string[], isThis: boolean, hasElementAccess: boolean } | null): boolean => {
+        if (!ch) return false
+        if (ch.props.length === 0 && !ch.hasElementAccess) return false
+        return ch.isThis || (selfNames ? selfNames.has(ch.root) : false)
+    }
 
     const fnMutatesThis = (body: ts.ConciseBody): boolean => {
         let mutatesThis = false
         const walkMethod = (n: ts.Node) => {
             if (mutatesThis || ts.isTypeNode(n)) return
             if (ts.isBinaryExpression(n) && ASSIGNMENT_OPS.has(n.operatorToken.kind)) {
-                const ch = getPropertyChain(n.left)
-                if (ch && ch.isThis && (ch.props.length > 0 || ch.hasElementAccess)) mutatesThis = true
+                if (isSelfTarget(getPropertyChain(n.left))) mutatesThis = true
             }
             else if (
                 (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
                 && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
             ) {
-                const ch = getPropertyChain(n.operand)
-                if (ch && ch.isThis && (ch.props.length > 0 || ch.hasElementAccess)) mutatesThis = true
+                if (isSelfTarget(getPropertyChain(n.operand))) mutatesThis = true
             }
             else if (ts.isDeleteExpression(n)) {
-                const ch = getPropertyChain(n.expression)
-                if (ch && ch.isThis && (ch.props.length > 0 || ch.hasElementAccess)) mutatesThis = true
+                if (isSelfTarget(getPropertyChain(n.expression))) mutatesThis = true
             }
             else if (ts.isCallExpression(n)) {
                 const callee = unwrapExpr(n.expression)
-                if (ts.isPropertyAccessExpression(callee) && MUTATING_COLLECTION_METHODS.has(callee.name.text)) {
-                    const ch = getPropertyChain(callee.expression)
-                    if (ch && ch.isThis && (ch.props.length > 0 || ch.hasElementAccess)) mutatesThis = true
+                if (ts.isPropertyAccessExpression(callee)) {
+                    if (MUTATING_COLLECTION_METHODS.has(callee.name.text)) {
+                        if (isSelfTarget(getPropertyChain(callee.expression))) mutatesThis = true
+                    }
+                    else if (
+                        callee.name.text === 'assign'
+                        && ts.isIdentifier(unwrapExpr(callee.expression))
+                        && (unwrapExpr(callee.expression) as ts.Identifier).text === 'Object'
+                        && n.arguments.length >= 1
+                    ) {
+                        const ch = getPropertyChain(n.arguments[0])
+                        if (ch && (ch.isThis || (selfNames ? selfNames.has(ch.root) : false))) {
+                            mutatesThis = true
+                        }
+                    }
                 }
             }
             ts.forEachChild(n, walkMethod)
@@ -1564,6 +1610,12 @@ function inspectMobxObjectLiteral(obj: ts.ObjectLiteralExpression): {
         if (ts.isGetAccessorDeclaration(prop)) {
             const gname = getPropertyKeyName(prop.name)
             if (gname) getterNames.add(gname)
+        }
+        else if (ts.isSetAccessorDeclaration(prop)) {
+            hasSetters = true
+        }
+        else if (ts.isSpreadAssignment(prop)) {
+            hasSpread = true
         }
         else if (ts.isMethodDeclaration(prop) && prop.body) {
             const mname = getPropertyKeyName(prop.name)
@@ -1593,7 +1645,8 @@ function inspectMobxObjectLiteral(obj: ts.ObjectLiteralExpression): {
         readOnlyMethods,
         getterNames,
         dataFields,
-        hasInternalMutators: mutatingMethods.size > 0,
+        hasInternalMutators: mutatingMethods.size > 0 || hasSetters,
+        isPureDerived: !hasSpread && !hasSetters && dataFields.size === 0 && mutatingMethods.size === 0 && getterNames.size > 0,
     }
 }
 
@@ -2071,9 +2124,9 @@ function discoverFileEntities(ctx: ParsedFileContext, reg: GlobalRegistry): void
                     const isDerived = vm.imported === 'derive'
                     const valtioMethodNames = new Set<string>()
                     if (!isDerived && init.arguments[0]) {
-                        const arg0 = unwrapExpr(init.arguments[0])
-                        if (ts.isObjectLiteralExpression(arg0)) {
-                            for (const prop of arg0.properties) {
+                        const resolvedObj = resolveLocalObjectLiteral(sf, init.arguments[0])
+                        if (resolvedObj) {
+                            for (const prop of resolvedObj.obj.properties) {
                                 if (ts.isMethodDeclaration(prop)) {
                                     const pname = getPropertyKeyName(prop.name)
                                     if (pname) valtioMethodNames.add(pname)
@@ -2117,11 +2170,13 @@ function discoverFileEntities(ctx: ParsedFileContext, reg: GlobalRegistry): void
                 }
             }
 
-            // 4. MobX standalone observable(...)
+            // 4. MobX standalone observable(...) / makeAutoObservable(...) / makeObservable(...)
             if (reg.activeLibs.has('mobx') && ts.isCallExpression(init)) {
                 let isObs = false
                 const mm = matchLibCallee(init.expression, ctx, 'mobx', new Set())
-                if (mm && mm.imported === 'observable') isObs = true
+                if (mm && (mm.imported === 'observable' || mm.imported === 'makeAutoObservable' || mm.imported === 'makeObservable')) {
+                    isObs = true
+                }
                 if (!isObs && ts.isPropertyAccessExpression(unwrapExpr(init.expression))) {
                     const pa = unwrapExpr(init.expression) as ts.PropertyAccessExpression
                     const innerM = matchLibCallee(pa.expression, ctx, 'mobx', new Set())
@@ -2129,10 +2184,9 @@ function discoverFileEntities(ctx: ParsedFileContext, reg: GlobalRegistry): void
                 }
                 if (isObs) {
                     const id = `mobx:${normFile}::${varName}`
-                    const arg0 = init.arguments[0] ? unwrapExpr(init.arguments[0]) : null
-                    const objInfo = arg0 && ts.isObjectLiteralExpression(arg0)
-                        ? inspectMobxObjectLiteral(arg0)
-                        : null
+                    const resolvedObj = init.arguments[0] ? resolveLocalObjectLiteral(sf, init.arguments[0]) : null
+                    const selfNames = new Set<string>([varName, ...(resolvedObj?.aliasName ? [resolvedObj.aliasName] : [])])
+                    const objInfo = resolvedObj ? inspectMobxObjectLiteral(resolvedObj.obj, selfNames) : null
                     registerEntity(
                         reg,
                         ctx,
@@ -2145,7 +2199,7 @@ function discoverFileEntities(ctx: ParsedFileContext, reg: GlobalRegistry): void
                             line,
                             exported,
                             isServerState: false,
-                            isDerived: false,
+                            isDerived: Boolean(objInfo?.isPureDerived),
                         },
                         decl,
                         {
@@ -2161,6 +2215,9 @@ function discoverFileEntities(ctx: ParsedFileContext, reg: GlobalRegistry): void
                             } : {}),
                         },
                     )
+                    if (resolvedObj?.aliasName && !reg.symbolToEntity.has(symKey(normFile, resolvedObj.aliasName))) {
+                        reg.symbolToEntity.set(symKey(normFile, resolvedObj.aliasName), id)
+                    }
                     continue
                 }
             }
@@ -2356,10 +2413,16 @@ function discoverFileEntities(ctx: ParsedFileContext, reg: GlobalRegistry): void
                     const id = `${factoryLib}:${normFile}::${varName}`
                     const arg0 = init.arguments[0] ? unwrapExpr(init.arguments[0]) : null
                     let meta: StoreMeta | undefined
+                    let isDerived = false
+                    let mobxAliasName: string | undefined
                     if (factoryLib === 'mobx') {
-                        const objInfo = arg0 && ts.isObjectLiteralExpression(arg0)
-                            ? inspectMobxObjectLiteral(arg0)
+                        const resolvedObj = arg0 ? resolveLocalObjectLiteral(sf, arg0) : null
+                        mobxAliasName = resolvedObj?.aliasName
+                        const selfNames = new Set<string>([varName, ...(mobxAliasName ? [mobxAliasName] : [])])
+                        const objInfo = resolvedObj
+                            ? inspectMobxObjectLiteral(resolvedObj.obj, selfNames)
                             : null
+                        isDerived = Boolean(objInfo?.isPureDerived)
                         meta = {
                             entityId: id,
                             library: 'mobx',
@@ -2385,8 +2448,9 @@ function discoverFileEntities(ctx: ParsedFileContext, reg: GlobalRegistry): void
                     }
                     else if (factoryLib === 'valtio') {
                         const valtioMethodNames = new Set<string>()
-                        if (arg0 && ts.isObjectLiteralExpression(arg0)) {
-                            for (const prop of arg0.properties) {
+                        const resolvedObj = arg0 ? resolveLocalObjectLiteral(sf, arg0) : null
+                        if (resolvedObj) {
+                            for (const prop of resolvedObj.obj.properties) {
                                 if (ts.isMethodDeclaration(prop)) {
                                     const pname = getPropertyKeyName(prop.name)
                                     if (pname) valtioMethodNames.add(pname)
@@ -2432,11 +2496,14 @@ function discoverFileEntities(ctx: ParsedFileContext, reg: GlobalRegistry): void
                             line,
                             exported,
                             isServerState: false,
-                            isDerived: false,
+                            isDerived,
                         },
                         decl,
                         meta,
                     )
+                    if (factoryLib === 'mobx' && mobxAliasName && !reg.symbolToEntity.has(symKey(normFile, mobxAliasName))) {
+                        reg.symbolToEntity.set(symKey(normFile, mobxAliasName), id)
+                    }
                     continue
                 }
             }
@@ -2538,10 +2605,36 @@ function isMobxFacadeObjectLiteral(
     obj: ts.ObjectLiteralExpression,
     ctx: ParsedFileContext,
     reg: GlobalRegistry,
-): { getterNames: Set<string>, hasSettersOrMutators: boolean } | null {
+): {
+    getterNames: Set<string>
+    mutatingMethods: Set<string>
+    readOnlyMethods: Set<string>
+    hasSettersOrMutators: boolean
+    isPureDerived: boolean
+} | null {
     const getterNames = new Set<string>()
+    const mutatingMethods = new Set<string>()
+    const readOnlyMethods = new Set<string>()
     let delegatesToMobx = false
     let hasSettersOrMutators = false
+    let hasDataOrSpread = false
+
+    const localFnNames = new Set<string>()
+    for (const stmt of ctx.sf.statements) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+            localFnNames.add(stmt.name.text)
+        }
+        else if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+                if (ts.isIdentifier(decl.name) && decl.initializer) {
+                    const u = unwrapExpr(decl.initializer)
+                    if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+                        localFnNames.add(decl.name.text)
+                    }
+                }
+            }
+        }
+    }
 
     const bodyReferencesMobxStore = (body: ts.ConciseBody): boolean => {
         let found = false
@@ -2566,6 +2659,16 @@ function isMobxFacadeObjectLiteral(
         return found
     }
 
+    const classifyFacadeMethod = (name: string) => {
+        hasSettersOrMutators = true
+        if (ACTION_READ_EXCLUDED_PREFIX_RE.test(name)) {
+            readOnlyMethods.add(name)
+        }
+        else {
+            mutatingMethods.add(name)
+        }
+    }
+
     for (const prop of obj.properties) {
         if (ts.isGetAccessorDeclaration(prop) && prop.body) {
             const gname = getPropertyKeyName(prop.name)
@@ -2577,13 +2680,35 @@ function isMobxFacadeObjectLiteral(
         else if (ts.isSetAccessorDeclaration(prop)) {
             hasSettersOrMutators = true
         }
-        else if (ts.isMethodDeclaration(prop) || (ts.isPropertyAssignment(prop) && (ts.isArrowFunction(unwrapExpr(prop.initializer)) || ts.isFunctionExpression(unwrapExpr(prop.initializer))))) {
-            hasSettersOrMutators = true
+        else if (ts.isMethodDeclaration(prop)) {
+            const mname = getPropertyKeyName(prop.name)
+            if (mname) classifyFacadeMethod(mname)
+            else hasSettersOrMutators = true
+        }
+        else if (
+            ts.isPropertyAssignment(prop)
+            && (ts.isArrowFunction(unwrapExpr(prop.initializer)) || ts.isFunctionExpression(unwrapExpr(prop.initializer)))
+        ) {
+            const pname = getPropertyKeyName(prop.name)
+            if (pname) classifyFacadeMethod(pname)
+            else hasSettersOrMutators = true
+        }
+        else if (ts.isShorthandPropertyAssignment(prop) && localFnNames.has(prop.name.text)) {
+            classifyFacadeMethod(prop.name.text)
+        }
+        else {
+            hasDataOrSpread = true
         }
     }
 
     if (!delegatesToMobx) return null
-    return { getterNames, hasSettersOrMutators }
+    return {
+        getterNames,
+        mutatingMethods,
+        readOnlyMethods,
+        hasSettersOrMutators,
+        isPureDerived: !hasSettersOrMutators && !hasDataOrSpread && getterNames.size > 0,
+    }
 }
 
 // Pass 1B: Link secondary declarations (MobX singletons, facades, contexts, store hooks, Redux configureStore & thunks)
@@ -2634,15 +2759,17 @@ function linkSecondaryDeclarations(reg: GlobalRegistry): void {
                                     line: lineOf(decl.getStart(sf)),
                                     exported,
                                     isServerState: false,
-                                    isDerived: false,
+                                    isDerived: facade.isPureDerived,
                                 },
                                 decl,
                                 {
                                     entityId: id,
                                     library: 'mobx',
-                                    actionNames: new Set(),
+                                    actionNames: facade.mutatingMethods,
                                     dataFields: new Set(),
                                     hasInternalMutators: facade.hasSettersOrMutators,
+                                    mobxMutatingMethods: facade.mutatingMethods,
+                                    mobxReadOnlyMethods: facade.readOnlyMethods,
                                     mobxGetterNames: facade.getterNames,
                                 },
                             )
@@ -2955,10 +3082,15 @@ function analyzeFileInteractions(ctx: ParsedFileContext, reg: GlobalRegistry): v
     ) => {
         // Pre-pass for this block/function: register local declarations that shadow outer symbols
         // AND process hook calls / state bindings in statement order so derived bindings resolve cleanly.
-        const processStatementList = (stmts: ts.NodeArray<ts.Statement>, localScope: FunctionScopeBindings) => {
+        const processStatementList = (
+            stmts: ts.NodeArray<ts.Statement>,
+            localScope: FunctionScopeBindings,
+            classEntityId: string | null,
+            inDefBody: boolean,
+        ) => {
             // Register parameter/var shadowing first only for non-state declarations as we walk statements
             for (const stmt of stmts) {
-                visitNode(stmt, localScope, enclosingClassEntityId, insideDefinitionBody)
+                visitNode(stmt, localScope, classEntityId, inDefBody)
             }
         }
 
@@ -3009,7 +3141,7 @@ function analyzeFileInteractions(ctx: ParsedFileContext, reg: GlobalRegistry): v
                 }
                 if (node.body) {
                     if (ts.isBlock(node.body)) {
-                        processStatementList(node.body.statements, fnScope)
+                        processStatementList(node.body.statements, fnScope, classEntityId, inDefBody)
                     }
                     else {
                         visitNode(node.body, fnScope, classEntityId, inDefBody)
@@ -3022,7 +3154,7 @@ function analyzeFileInteractions(ctx: ParsedFileContext, reg: GlobalRegistry): v
             // Block statement (nested block)
             if (node !== container && ts.isBlock(node)) {
                 const blockScope = createEmptyScopeBindings(curScope)
-                processStatementList(node.statements, blockScope)
+                processStatementList(node.statements, blockScope, classEntityId, inDefBody)
                 return
             }
 
@@ -3035,7 +3167,9 @@ function analyzeFileInteractions(ctx: ParsedFileContext, reg: GlobalRegistry): v
                 if (node.initializer) {
                     const init = unwrapExpr(node.initializer)
                     // Skip walking inside Zustand/Jotai/Recoil/Redux creator definition bodies for write-only false positives,
-                    // except we still walk MobX class bodies and derived edges were already extracted.
+                    // except we still walk MobX class & object store bodies (with classEntityId & inDefBody set).
+                    let nextClassEntityId = classEntityId
+                    let nextInDefBody = inDefBody
                     if (isTopLevel && ts.isIdentifier(node.name)) {
                         const selfEntity = reg.symbolToEntity.get(symKey(normFile, node.name.text))
                         if (selfEntity) {
@@ -3043,6 +3177,10 @@ function analyzeFileInteractions(ctx: ParsedFileContext, reg: GlobalRegistry): v
                             if (ent && (ent.library === 'jotai' || ent.library === 'recoil' || ent.library === 'redux' || ent.library === 'zustand' || ent.library === 'valtio')) {
                                 // Entity initializer itself (derived edges & Jotai write-fn writes handled separately)
                                 return
+                            }
+                            if (ent && ent.library === 'mobx') {
+                                nextClassEntityId = selfEntity
+                                nextInDefBody = true
                             }
                         }
                     }
@@ -3054,7 +3192,7 @@ function analyzeFileInteractions(ctx: ParsedFileContext, reg: GlobalRegistry): v
                             for (const arg of init.arguments) {
                                 // Don't double-visit selector arrows already handled, unless they have side effects
                                 if (ts.isObjectLiteralExpression(unwrapExpr(arg))) {
-                                    visitNode(arg, curScope, classEntityId, inDefBody)
+                                    visitNode(arg, curScope, nextClassEntityId, nextInDefBody)
                                 }
                             }
                         }
@@ -3062,7 +3200,7 @@ function analyzeFileInteractions(ctx: ParsedFileContext, reg: GlobalRegistry): v
                     }
 
                     // Visit initializer first (before shadowing the declared var in this scope)
-                    visitNode(node.initializer, curScope, classEntityId, inDefBody)
+                    visitNode(node.initializer, curScope, nextClassEntityId, nextInDefBody)
 
                     // Propagate read bindings through local derived consts (e.g., `const hasItems = items.length > 0`)
                     const referencedEntities = collectReadEntitiesInExpr(node.initializer, curScope, ctx, reg)
@@ -3131,7 +3269,7 @@ function analyzeFileInteractions(ctx: ParsedFileContext, reg: GlobalRegistry): v
         }
 
         if (ts.isSourceFile(container)) {
-            processStatementList(container.statements, scope)
+            processStatementList(container.statements, scope, enclosingClassEntityId, insideDefinitionBody)
         }
         else {
             visitNode(container, scope, enclosingClassEntityId, insideDefinitionBody)
@@ -4153,7 +4291,7 @@ function handleCallExpression(
                     line,
                     kind: 'mutation',
                     ...(batched !== undefined ? { batched } : {}),
-                    isDefinitionInternal: inDefBody,
+                    isDefinitionInternal: inDefBody && targetEid === classEntityId,
                 })
                 return
             }
@@ -4247,11 +4385,12 @@ function handleCallExpression(
                         line,
                         kind: 'action',
                         batched: true,
-                        isDefinitionInternal: inDefBody,
+                        isDefinitionInternal: inDefBody && directStoreEid === classEntityId,
                     })
                     return
                 }
                 if (meta.mobxReadOnlyMethods?.has(methodName)) {
+                    if (directStoreEid === classEntityId) return
                     reg.reads.push({
                         entityId: directStoreEid,
                         file: ctx.normFile,
@@ -4290,7 +4429,7 @@ function handleCallExpression(
                     line,
                     kind: ent?.library === 'mobx' && batched ? 'action' : 'mutation',
                     ...(batched !== undefined ? { batched } : {}),
-                    isDefinitionInternal: inDefBody,
+                    isDefinitionInternal: inDefBody && mutTargetEid === classEntityId,
                 })
             }
         }
@@ -4471,8 +4610,20 @@ function handleMutationTarget(
         line,
         kind: ent.library === 'mobx' && batched ? 'action' : 'mutation',
         ...(batched !== undefined ? { batched } : {}),
-        isDefinitionInternal: inDefBody,
+        isDefinitionInternal: inDefBody && eid === classEntityId,
     })
+}
+
+function isInsideGetAccessor(node: ts.Node): boolean {
+    let cur: ts.Node | undefined = node.parent
+    while (cur && !ts.isSourceFile(cur)) {
+        if (ts.isGetAccessorDeclaration(cur)) return true
+        if (ts.isMethodDeclaration(cur) || ts.isSetAccessorDeclaration(cur) || ts.isConstructorDeclaration(cur) || ts.isClassLike(cur)) {
+            return false
+        }
+        cur = cur.parent
+    }
+    return false
 }
 
 function handlePropertyRead(
@@ -4542,8 +4693,11 @@ function handlePropertyRead(
 
     const eid = resolveMutableTargetEntity(pa, scope, null, ctx, reg)
     if (!eid) return
+    if (eid === classEntityId) return
     const ent = reg.entities.get(eid)
     if (!ent || (ent.library !== 'mobx' && ent.library !== 'valtio')) return
+    // Already recorded as a `derived` read by extractIntraLibraryDerivedEdges
+    if (classEntityId !== null && ent.library === 'mobx' && isInsideGetAccessor(pa)) return
 
     const meta = reg.storeMeta.get(eid)
     const topProp = chain.props[0]
@@ -4635,8 +4789,7 @@ function extractIntraLibraryDerivedEdges(ctx: ParsedFileContext, reg: GlobalRegi
                     mobxObj = init
                 }
                 else if (ts.isCallExpression(init) && init.arguments[0]) {
-                    const arg0 = unwrapExpr(init.arguments[0])
-                    if (ts.isObjectLiteralExpression(arg0)) mobxObj = arg0
+                    mobxObj = resolveLocalObjectLiteral(sf, init.arguments[0])?.obj ?? null
                 }
                 if (mobxObj) {
                     for (const prop of mobxObj.properties) {

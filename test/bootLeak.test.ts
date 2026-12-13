@@ -937,4 +937,175 @@ describe('analyzeBootLeaks', () => {
         })
         expect(heavyReport.vendorLeaks.map(v => v.vendor).sort()).toEqual([...heavyVendors].sort())
     })
+
+    it('resolves lightweight subpath exports without falling back to unrelated dist/ binaries, while still flagging heavy subpaths and known heavy vendors', () => {
+        const repoRoot = makeTempDir()
+
+        // Mirrors poi-lang: root main/exports['.'] is a .ts source file, dist/ has a huge 300KB LSP binary,
+        // ./store is a tiny conditional export (types + default .js), and ./heavy is a >200KB subpath.
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/poi-like/package.json',
+            JSON.stringify({
+                name: 'poi-like',
+                main: 'compiler/index.ts',
+                exports: {
+                    '.': './compiler/index.ts',
+                    './store': {
+                        types: './compiler/store.d.ts',
+                        default: './compiler/store.js',
+                    },
+                    './heavy': {
+                        types: './compiler/heavy.d.ts',
+                        default: './compiler/heavy.js',
+                    },
+                },
+            }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/poi-like/compiler/index.ts', 'export const compile = () => {}\n')
+        writeFixtureFile(repoRoot, 'node_modules/poi-like/compiler/store.d.ts', 'd'.repeat(300_000))
+        writeFixtureFile(repoRoot, 'node_modules/poi-like/compiler/store.js', 'import { obs } from "./obs.js"\nexport const store = obs\n')
+        writeFixtureFile(repoRoot, 'node_modules/poi-like/compiler/obs.js', 'export const obs = {}\n')
+        writeFixtureFile(repoRoot, 'node_modules/poi-like/compiler/heavy.js', 'h'.repeat(250_000))
+        writeFixtureFile(repoRoot, 'node_modules/poi-like/dist/lsp/server.cjs', 's'.repeat(300_000))
+
+        // Shared cache verifies per-specifier caching (`repoRoot\0spec`) does not conflate subpaths
+        const cache = new Map<string, number>()
+        const storeBytes = estimateVendorBytes(repoRoot, 'poi-like/store', cache)
+        const heavyBytes = estimateVendorBytes(repoRoot, 'poi-like/heavy', cache)
+        expect(storeBytes).toBeGreaterThan(0)
+        expect(storeBytes).toBeLessThan(1_000)
+        expect(heavyBytes).toBeGreaterThanOrEqual(250_000)
+
+        // 1. Importing only the lightweight subpath -> 0 heavy-vendor-boot-leak findings
+        const lightReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([
+                ['src/main.tsx', `import { store } from 'poi-like/store'\nexport const app = store\n`],
+            ]),
+        })
+        expect(lightReport.vendorLeaks).toEqual([])
+
+        // 2. Importing both lightweight and heavy subpaths -> heavy subpath is still flagged
+        const heavyReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([
+                ['src/main.tsx', [
+                    `import { store } from 'poi-like/store'`,
+                    `import { heavy } from 'poi-like/heavy'`,
+                    `export const app = [store, heavy]`,
+                ].join('\n')],
+            ]),
+        })
+        expect(heavyReport.vendorLeaks).toHaveLength(1)
+        expect(heavyReport.vendorLeaks[0]!.kind).toBe('heavy-vendor-boot-leak')
+        expect(heavyReport.vendorLeaks[0]!.vendor).toBe('poi-like')
+        expect(heavyReport.vendorLeaks[0]!.line).toBe(2)
+        expect(heavyReport.vendorLeaks[0]!.estimatedBytes).toBeGreaterThanOrEqual(250_000)
+
+        // 3. DEFAULT_HEAVY_VENDORS (e.g. shiki) must still flag on tiny subpaths unless explicitly allowed
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/shiki/package.json',
+            JSON.stringify({
+                name: 'shiki',
+                exports: {
+                    '.': './dist/index.mjs',
+                    './core': './dist/core.mjs',
+                },
+            }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/shiki/dist/index.mjs', 'x'.repeat(300_000))
+        writeFixtureFile(repoRoot, 'node_modules/shiki/dist/core.mjs', 'export const core = 1\n')
+
+        const shikiSubpathReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([
+                ['src/main.tsx', `import { core } from 'shiki/core'\nexport const x = core\n`],
+            ]),
+        })
+        expect(shikiSubpathReport.vendorLeaks).toHaveLength(1)
+        expect(shikiSubpathReport.vendorLeaks[0]!.vendor).toBe('shiki')
+        expect(shikiSubpathReport.vendorLeaks[0]!.estimatedBytes).toBeLessThan(1_000)
+    })
+
+    it('resolves wildcard exports["./*"] patterns and direct subpath files accurately', () => {
+        const repoRoot = makeTempDir()
+
+        // 1. String wildcard pattern: './*': './dist/*.js'
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/wild-str/package.json',
+            JSON.stringify({
+                name: 'wild-str',
+                exports: {
+                    './*': './dist/*.js',
+                },
+            }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/wild-str/dist/lite.js', 'export const lite = 1\n')
+        writeFixtureFile(repoRoot, 'node_modules/wild-str/dist/mega.js', 'm'.repeat(240_000))
+
+        // 2. Conditional wildcard pattern with browser/import/default and types
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/wild-cond/package.json',
+            JSON.stringify({
+                name: 'wild-cond',
+                exports: {
+                    './*': {
+                        types: './dist/*.d.ts',
+                        browser: './dist/*.browser.js',
+                        import: './dist/*.mjs',
+                        default: './dist/*.js',
+                    },
+                },
+            }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/wild-cond/dist/client.d.ts', 'd'.repeat(300_000))
+        writeFixtureFile(repoRoot, 'node_modules/wild-cond/dist/client.browser.js', 'b'.repeat(4_000))
+        writeFixtureFile(repoRoot, 'node_modules/wild-cond/dist/client.mjs', 'n'.repeat(250_000))
+        writeFixtureFile(repoRoot, 'node_modules/wild-cond/dist/fallback.js', 'f'.repeat(220_000))
+
+        // 3. No exports field: direct filesystem subpath probe
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/direct-sub/package.json',
+            JSON.stringify({ name: 'direct-sub', main: './dist/all.js' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/direct-sub/dist/all.js', 'a'.repeat(300_000))
+        writeFixtureFile(repoRoot, 'node_modules/direct-sub/tiny.mjs', 'export const t = 1\n')
+
+        expect(estimateVendorBytes(repoRoot, 'wild-str/lite')).toBeLessThan(1_000)
+        expect(estimateVendorBytes(repoRoot, 'wild-str/mega')).toBeGreaterThanOrEqual(240_000)
+        expect(estimateVendorBytes(repoRoot, 'wild-cond/client')).toBe(4_000)
+        expect(estimateVendorBytes(repoRoot, 'wild-cond/fallback')).toBe(220_000)
+        expect(estimateVendorBytes(repoRoot, 'direct-sub/tiny')).toBeLessThan(1_000)
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([
+                ['src/main.tsx', [
+                    `import { lite } from 'wild-str/lite'`,
+                    `import { client } from 'wild-cond/client'`,
+                    `import { t } from 'direct-sub/tiny'`,
+                    `import { fallback } from 'wild-cond/fallback'`,
+                    `export const out = [lite, client, t, fallback]`,
+                ].join('\n')],
+            ]),
+        })
+
+        expect(report.vendorLeaks).toHaveLength(1)
+        expect(report.vendorLeaks[0]!.vendor).toBe('wild-cond')
+        expect(report.vendorLeaks[0]!.line).toBe(4)
+        expect(report.vendorLeaks[0]!.estimatedBytes).toBe(220_000)
+    })
 })

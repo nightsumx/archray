@@ -569,6 +569,251 @@ describe('analyzeAsyncRaces', () => {
             expect(f.mutatedField).toBe('status')
             expect(f.guardHint).toBe('this.closed')
         })
+
+        it('recognizes CancellationToken .isCancellationRequested guards for both stale-write and RMW', () => {
+            const report = runAsyncRace({
+                'src/stickymodel.ts': `
+                    interface CancellationToken { readonly isCancellationRequested: boolean }
+                    interface Model { getVersionId(): number }
+                    declare function computeSticky(model: Model, token: CancellationToken, pref: string | undefined): Promise<{ provider: string; roots: string[] } | null>
+
+                    export class StickyModelProvider {
+                        private _disposed = false
+                        private _preferred: string | undefined
+                        private _roots: string[] | null = null
+                        private _version: number | undefined
+
+                        dispose() {
+                            this._disposed = true
+                        }
+
+                        async update(model: Model, token: CancellationToken) {
+                            if (this._disposed) return
+                            await this._updateModel(model, token)
+                        }
+
+                        private async _updateModel(model: Model, token: CancellationToken): Promise<void> {
+                            const res = await computeSticky(model, token, this._preferred)
+                            if (token.isCancellationRequested) return
+                            this._preferred = res?.provider
+                            if (token.isCancellationRequested) return
+                            this._roots = res?.roots ?? null
+                            this._version = model.getVersionId()
+                        }
+
+                        private async _updateModelPositive(model: Model, token: CancellationToken): Promise<void> {
+                            const res = await computeSticky(model, token, this._preferred)
+                            if (!token.isCancellationRequested) {
+                                this._preferred = res?.provider
+                                this._roots = res?.roots ?? null
+                            }
+                        }
+                    }
+                `,
+            })
+
+            expect(report.staleWrites).toBe(0)
+            expect(report.unserializedMutators).toBe(0)
+            expect(report.findings).toHaveLength(0)
+        })
+
+        it('recognizes chained/reference identity-token guards for both stale-write and RMW', () => {
+            const report = runAsyncRace({
+                'src/linkedediting.ts': `
+                    class CancellationTokenSource { readonly token = { isCancellationRequested: false } }
+                    declare function getRanges(token: { isCancellationRequested: boolean }): Promise<string[]>
+
+                    export class LinkedEditingController {
+                        private _disposed = false
+                        private _cts: CancellationTokenSource | null = null
+                        private _activeReq: object | null = null
+                        private _pattern: string | null = null
+                        private _decorations = new Set<string>()
+
+                        dispose() {
+                            this._disposed = true
+                        }
+
+                        async updateChained(): Promise<void> {
+                            if (this._disposed) return
+                            const prevCount = this._decorations.size
+                            const cts = this._cts = new CancellationTokenSource()
+                            try {
+                                const ranges = await getRanges(cts.token)
+                                if (cts !== this._cts) return
+                                this._cts = null
+                                this._pattern = ranges[0] ?? String(prevCount)
+                                this._decorations.add(this._pattern)
+                            } catch {
+                                if (this._cts === cts) {
+                                    this._pattern = null
+                                }
+                            }
+                        }
+
+                        async updateTwoStep(): Promise<void> {
+                            const tok = {}
+                            this._activeReq = tok
+                            const cur = this._pattern
+                            const next = await Promise.resolve((cur ?? '') + '!')
+                            if (this._activeReq !== tok) return
+                            this._pattern = next
+                        }
+
+                        async updatePositiveBranch(): Promise<void> {
+                            const tok = this._activeReq
+                            const cur = this._pattern
+                            const next = await Promise.resolve((cur ?? '') + '?')
+                            if (tok === this._activeReq) {
+                                this._pattern = next
+                            }
+                        }
+                    }
+                `,
+            })
+
+            expect(report.staleWrites).toBe(0)
+            expect(report.unserializedMutators).toBe(0)
+            expect(report.findings).toHaveLength(0)
+        })
+
+        it('recognizes version/snapshot method and property guards for both stale-write and RMW', () => {
+            const report = runAsyncRace({
+                'src/versionGuard.ts': `
+                    interface TextModel { getVersionId(): number }
+                    interface Doc { version: number }
+
+                    export class VersionGuardedController {
+                        private _disposed = false
+                        private _wordPattern: string | null = null
+                        private _decorations = new Set<string>()
+
+                        dispose() {
+                            this._disposed = true
+                        }
+
+                        async refreshFromModel(model: TextModel): Promise<void> {
+                            if (this._disposed) return
+                            const ver = model.getVersionId()
+                            const prev = this._wordPattern
+                            const next = await Promise.resolve((prev ?? '') + ':v')
+                            if (ver !== model.getVersionId()) return
+                            this._wordPattern = next
+                            this._decorations.add(next)
+                        }
+
+                        async refreshFromDoc(doc: Doc): Promise<void> {
+                            const ver = doc.version
+                            const prev = this._wordPattern
+                            const next = await Promise.resolve((prev ?? '') + ':d')
+                            if (doc.version !== ver) return
+                            this._wordPattern = next
+                        }
+
+                        async refreshPositive(model: TextModel): Promise<void> {
+                            const ver = model.getVersionId()
+                            const prev = this._wordPattern
+                            const next = await Promise.resolve((prev ?? '') + ':p')
+                            if (ver === model.getVersionId()) {
+                                this._wordPattern = next
+                            }
+                        }
+                    }
+                `,
+            })
+
+            expect(report.staleWrites).toBe(0)
+            expect(report.unserializedMutators).toBe(0)
+            expect(report.findings).toHaveLength(0)
+        })
+
+        it('still flags genuine unguarded post-await mutations (ensureLoaded, sendJoin, non-guard comparisons)', () => {
+            const report = runAsyncRace({
+                'src/room.ts': `
+                    interface Snap { doc: string; version: number }
+                    declare const storage: { get(k: string): Promise<Snap | null> }
+
+                    export class CollabRoom {
+                        private doc = ''
+                        private version = 0
+                        private loaded = false
+
+                        isAtVersion(v: number) {
+                            return v === this.version
+                        }
+
+                        async ensureLoaded() {
+                            if (this.loaded) return
+                            const snap = await storage.get('snap')
+                            if (snap) {
+                                this.doc = snap.doc
+                                this.version = snap.version
+                            }
+                            this.loaded = true
+                        }
+                    }
+                `,
+                'src/client.ts': `
+                    export class CollabClient {
+                        private closed = false
+                        private authFailed = false
+                        private cfg: { token?: string | (() => Promise<string>) } = {}
+
+                        close() {
+                            this.closed = true
+                        }
+
+                        async connect() {
+                            await Promise.resolve()
+                            if (this.closed) return
+                            this.authFailed = false
+                        }
+
+                        async sendJoin() {
+                            let token: string | undefined
+                            try {
+                                const t = this.cfg.token
+                                if (typeof t === 'function') token = await t()
+                                else if (typeof t === 'string') token = t
+                            } catch {
+                                this.authFailed = true
+                                return
+                            }
+                            void token
+                        }
+                    }
+                `,
+                'src/wrongPolarity.ts': `
+                    interface Doc { version: number }
+                    export class WrongPolarity {
+                        private disposed = false
+                        dirty = false
+
+                        dispose() { this.disposed = true }
+                        async ok() {
+                            await Promise.resolve()
+                            if (this.disposed) return
+                            this.dirty = false
+                        }
+
+                        async bad(doc: Doc) {
+                            const prev = doc.version
+                            await Promise.resolve()
+                            if (prev !== doc.version) {
+                                this.dirty = true
+                            }
+                        }
+                    }
+                `,
+            })
+
+            const stale = report.findings.filter(f => f.kind === 'stale-write-after-await')
+            expect(stale.map(f => `${f.owner}.${f.method}:${f.mutatedField}`)).toEqual([
+                'CollabClient.sendJoin:authFailed',
+                'CollabRoom.ensureLoaded:doc, loaded',
+                'WrongPolarity.bad:dirty',
+            ])
+        })
     })
 
     describe('2. Wall-clock ordering race (wall-clock-race)', () => {

@@ -20,6 +20,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import ts from 'typescript'
 import type { ArchReport } from './rules'
+import { writeFileAtomicSync } from './atomicWrite'
 import { parseUnifiedDiff } from './diffAudit'
 
 export type MutantOperator =
@@ -368,7 +369,7 @@ function writeTempMutationHarness(
         }
         catch { /* ignore */ }
     }
-    fs.writeFileSync(specPath, JSON.stringify(spec))
+    writeFileAtomicSync(specPath, JSON.stringify(spec))
 
     const baseConfig = findProjectViteConfig(root)
     const pluginCode = [
@@ -452,8 +453,10 @@ function runVitestProcess(
             catch { /* already exited */ }
         }, timeoutMs)
 
-        const append = (chunk: Buffer) => {
-            if (output.length < 16384) output += chunk.toString('utf8')
+        child.stdout.setEncoding('utf8')
+        child.stderr.setEncoding('utf8')
+        const append = (chunk: string) => {
+            if (output.length < 16384) output += chunk
         }
         child.stdout.on('data', append)
         child.stderr.on('data', append)

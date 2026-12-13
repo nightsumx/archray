@@ -559,3 +559,210 @@ export function migrateV1Chat() { return 1 }
         expect(hits[0].fix).toContain('src/models/migrateV1Chat.ts')
     })
 })
+
+describe('frontendRules — direct-state-mutation immutable date/math false-positive guards', () => {
+    it('abstains on immutable dayjs/moment/DateTime/Decimal/Big .add()/.set()/.subtract() and multi-arg .add()', () => {
+        const report = analyzeFiles({
+            'src/features/Calendar.tsx': `
+import { useState } from 'react'
+declare function dayjs(v?: any): any
+declare function moment(v?: any): any
+declare const DateTime: { now: () => any }
+declare class Decimal { constructor(v: number | string); add(v: any): Decimal }
+declare class Big { constructor(v: number | string); add(v: any): Big }
+type Dayjs = { add: (n: number, unit?: string) => Dayjs, subtract: (n: number, unit?: string) => Dayjs, set: (unit: string, v: number) => Dayjs, format: () => string }
+
+export function Calendar({ initialDate, duration }: { initialDate: any, duration: any }) {
+    const [loadMoreDate, setLoadMoreDate] = useState(() => dayjs())
+    const [typedDate, setTypedDate] = useState<Dayjs | null>(null)
+    const [untypedDate] = useState(initialDate)
+    const [momentDate] = useState(() => moment())
+    const [luxonDate] = useState(() => DateTime.now())
+    const [amount] = useState(() => new Decimal(0))
+    const [bigVal] = useState<Big>(() => new Big('1'))
+
+    const handleNextYear = () => {
+        const next = loadMoreDate.add(1, 'year')
+        const days = [0, 1, 2].map(i => loadMoreDate.add(i, 'day'))
+        const zeroed = loadMoreDate.set('hour', 0)
+        const sub = loadMoreDate.subtract(1, 'month')
+        setLoadMoreDate(next)
+        return [days, zeroed, sub]
+    }
+
+    const handleOtherLibs = () => {
+        const a = typedDate?.set('hour', 0)
+        const b = typedDate?.add(duration)
+        const c = untypedDate.add(1, 'year')
+        const d = untypedDate.add(3, 'day')
+        const e = momentDate.add(1, 'week')
+        const f = momentDate.set('minute', 0)
+        const g = luxonDate.set({ hour: 0 })
+        const h = amount.add(10)
+        const j = bigVal.add(5)
+        if (a) setTypedDate(a)
+        return [b, c, d, e, f, g, h, j]
+    }
+
+    return <button onClick={() => { handleNextYear(); handleOtherLibs() }}>{loadMoreDate.format()}</button>
+}
+`,
+        })
+
+        expect(report.renderBugs.filter(b => b.kind === 'direct-state-mutation')).toEqual([])
+    })
+
+    it('still catches genuine in-place Set.add, Map.set, Array mutators, and property assignments on React state', () => {
+        const report = analyzeFiles({
+            'src/features/MutableState.tsx': `
+import { useState } from 'react'
+declare function dayjs(v?: any): any
+type Dayjs = { format: () => string }
+
+export function MutableState() {
+    const [ids] = useState(() => new Set<string>())
+    const [dates] = useState<Set<Dayjs>>(() => new Set())
+    const [cache] = useState(() => new Map<string, number>())
+    const [items] = useState<string[]>([])
+    const [draft] = useState({ count: 0 })
+
+    const mutateAll = () => {
+        ids.add('a')
+        dates.add(dayjs())
+        cache.set('hour', 0)
+        items.push('a')
+        items.splice(0, 1)
+        items.sort()
+        draft.count = 1
+    }
+
+    return <button onClick={mutateAll}>{ids.size}{dates.size}{cache.size}{items.length}{draft.count}</button>
+}
+`,
+        })
+
+        const hits = report.renderBugs.filter(b => b.kind === 'direct-state-mutation')
+        expect(hits.map(h => `${h.symbol}:${h.detail}`)).toEqual([
+            'ids:In-place React state mutation `ids.add()` in MutableState',
+            'dates:In-place React state mutation `dates.add()` in MutableState',
+            'cache:In-place React state mutation `cache.set()` in MutableState',
+            'items:In-place React state mutation `items.push()` in MutableState',
+            'items:In-place React state mutation `items.splice()` in MutableState',
+            'items:In-place React state mutation `items.sort()` in MutableState',
+            'draft:In-place React state mutation `draft.count =` in MutableState',
+        ])
+    })
+})
+
+describe('frontendRules — layout-thrashing detached DOM node guards', () => {
+    it('abstains when style/class writes target freshly-created detached nodes appended to a DocumentFragment or detached parent', () => {
+        const report = analyzeFiles({
+            'src/diffeditor.ts': `
+export function paintFills(views: any[], fills: HTMLElement[], zones: any[][]) {
+    for (const [i, v] of views.entries()) {
+        const layer = fills[i]
+        const sd = v.scrollDOM
+        if (!sd.clientHeight) { layer.replaceChildren(); continue }
+        const lr = layer.getBoundingClientRect()
+        const cr = v.contentDOM.getBoundingClientRect()
+        const dx = cr.left - lr.left
+        const dy = cr.top - lr.top
+        const width = Math.max(sd.scrollWidth, sd.clientWidth) - dx
+        const frag = document.createDocumentFragment()
+        for (const z of zones[i]) {
+            const n = document.createElement('div')
+            n.className = 'diagonal-fill'
+            n.style.cssText = \`left:\${dx}px;top:\${dy + z.top}px;width:\${width}px\`
+            frag.appendChild(n)
+        }
+        for (const span of v.contentDOM.querySelectorAll('span.char-insert')) {
+            const line = span.closest('.cm-line')
+            if (!line) continue
+            const r = span.getBoundingClientRect()
+            const row = line.getBoundingClientRect()
+            const n = document.createElement('div')
+            n.className = 'char-insert'
+            n.classList.add('highlight')
+            n.setAttribute('style', \`left:\${r.left}px;top:\${row.top}px\`)
+            n.style.cssText = \`left:\${r.left - lr.left}px;top:\${row.top - lr.top}px\`
+            frag.appendChild(n)
+        }
+        layer.replaceChildren(frag)
+    }
+}
+
+export function buildSvgAndClones(items: HTMLElement[], template: HTMLElement, host: HTMLElement) {
+    const group = document.createElementNS('http://www.w3.org/2000/svg', 'g')
+    const frag = document.createDocumentFragment()
+    for (const item of items) {
+        const rect = item.getBoundingClientRect()
+        const svgNode = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
+        svgNode.style.width = \`\${rect.width}px\`
+        group.appendChild(svgNode)
+        const clone = template.cloneNode(true) as HTMLElement
+        clone.classList.toggle('wide', rect.width > 100)
+        clone.style.top = \`\${rect.top}px\`
+        frag.appendChild(clone)
+    }
+    host.append(group, frag)
+}
+`,
+        })
+
+        expect(report.perfBugs.filter(p => p.kind === 'layout-thrashing')).toEqual([])
+    })
+
+    it('still catches genuine live-DOM layout thrashing (mounted before loop, destructured post-mount, queried nodes, and in-loop live mounts)', () => {
+        const report = analyzeFiles({
+            'src/liveThrash.ts': `
+export function paintGutter(gutter: HTMLElement, items: any[], viewH: number) {
+    const frag = document.createDocumentFragment()
+    const placed: { buttons: HTMLElement, top: number, bottom: number }[] = []
+    for (const it of items) {
+        const buttons = document.createElement('div')
+        buttons.className = 'buttons'
+        frag.appendChild(buttons)
+        placed.push({ buttons, top: it.top, bottom: it.bottom })
+    }
+    gutter.replaceChildren(frag)
+    for (const { buttons, top, bottom } of placed) {
+        const itemH = buttons.clientHeight
+        const at = Math.min(viewH - itemH, top + (bottom - top) / 2)
+        buttons.style.top = \`\${at - top}px\`
+    }
+}
+
+export function reflowAfterPaint(body: HTMLElement) {
+    const cards = [...body.querySelectorAll('.comment-card')] as HTMLElement[]
+    let floor = 0
+    for (const c of cards) {
+        c.style.top = \`\${floor}px\`
+        const h = c.offsetHeight || 120
+        floor += h + 8
+    }
+}
+
+export function mountInsideLoop(container: HTMLElement, widths: number[]) {
+    for (const w of widths) {
+        const div = document.createElement('div')
+        div.style.width = \`\${w}px\`
+        container.appendChild(div)
+        if (container.offsetHeight > 500) break
+    }
+}
+
+export function mountedBeforeLoop(items: HTMLElement[]) {
+    const box = document.createElement('div')
+    document.body.appendChild(box)
+    for (const item of items) {
+        box.style.width = \`\${item.offsetWidth}px\`
+    }
+}
+`,
+        })
+
+        const hits = report.perfBugs.filter(p => p.kind === 'layout-thrashing')
+        expect(hits).toHaveLength(4)
+        expect(hits.map(h => h.line)).toEqual([12, 22, 30, 41])
+    })
+})

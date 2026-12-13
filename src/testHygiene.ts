@@ -6,8 +6,10 @@
 //   2. test-git-no-identity  Actual `git` subprocess `commit` invocation via `child_process`
 //                            without git author/committer identity configured (`user.name` + `user.email`
 //                            or `GIT_AUTHOR_NAME` / `GIT_COMMITTER_NAME`).
-//   3. test-utc-local-date   Bare ISO date-only string `new Date('YYYY-MM-DD')` / `Date.parse('YYYY-MM-DD')`
-//                            parsed as UTC midnight rather than local midnight on non-UTC machines.
+//   3. test-utc-local-date   Bare ISO date-only string `new Date('YYYY-MM-DD')`
+//                            (or `new Date(Date.parse('YYYY-MM-DD'))`) parsed as UTC midnight rather than
+//                            local midnight on non-UTC machines. Standalone `Date.parse('YYYY-MM-DD')`
+//                            returns a timezone-independent UTC epoch ms number and is NOT flagged.
 //   4. test-fixed-sleep      `new Promise(r => setTimeout(r, N))` (numeric literal N > 0) inside
 //                            `it`/`test` bodies outside polling loops and wait helpers.
 import * as fs from 'node:fs'
@@ -926,23 +928,31 @@ function matchBareIsoDateNode(node: ts.Node): { raw: string, kindLabel: string }
     if (ts.isNewExpression(node)) {
         const callee = unwrapExpr(node.expression)
         if (ts.isIdentifier(callee) && callee.text === 'Date' && node.arguments && node.arguments.length === 1) {
-            const val = getStringLiteralValue(unwrapExpr(node.arguments[0]!))
+            const arg0 = unwrapExpr(node.arguments[0]!)
+            const val = getStringLiteralValue(arg0)
             if (val !== null && BARE_ISO_DATE_RE.test(val)) {
                 return { raw: val, kindLabel: `new Date('${val}')` }
+            }
+            if (ts.isCallExpression(arg0) && arg0.arguments.length === 1) {
+                const chain = extractAccessChain(arg0.expression)
+                if (chain && chain.length === 2 && chain[0] === 'Date' && chain[1] === 'parse') {
+                    const parsedVal = getStringLiteralValue(unwrapExpr(arg0.arguments[0]!))
+                    if (parsedVal !== null && BARE_ISO_DATE_RE.test(parsedVal)) {
+                        return { raw: parsedVal, kindLabel: `new Date(Date.parse('${parsedVal}'))` }
+                    }
+                }
             }
         }
         return null
     }
-    if (ts.isCallExpression(node)) {
-        const chain = extractAccessChain(node.expression)
-        if (chain && chain.length === 2 && chain[0] === 'Date' && chain[1] === 'parse' && node.arguments.length === 1) {
-            const val = getStringLiteralValue(unwrapExpr(node.arguments[0]!))
-            if (val !== null && BARE_ISO_DATE_RE.test(val)) {
-                return { raw: val, kindLabel: `Date.parse('${val}')` }
-            }
-        }
-    }
     return null
+}
+
+function isPureEpochDateExpression(node: ts.Node): boolean {
+    const parent = node.parent
+    if (!parent || !ts.isPropertyAccessExpression(parent) || parent.expression !== node) return false
+    const prop = parent.name.text
+    return prop === 'getTime' || prop === 'valueOf'
 }
 
 function subtreeHasExplicitUtcUsage(root: ts.Node): boolean {
@@ -1177,9 +1187,9 @@ export function analyzeTestHygieneSource(
         }
 
         // Rule 3: test-utc-local-date
-        if (checkUtcDate && (ts.isNewExpression(node) || ts.isCallExpression(node))) {
+        if (checkUtcDate && ts.isNewExpression(node)) {
             const bareDate = matchBareIsoDateNode(node)
-            if (bareDate) {
+            if (bareDate && !isPureEpochDateExpression(node)) {
                 const stmt = findEnclosingStatement(node)
                 const enclosingTestBody = testBodyStack.length > 0 ? testBodyStack[testBodyStack.length - 1]! : null
                 const safeByUtc = (stmt !== null && subtreeHasExplicitUtcUsage(stmt))

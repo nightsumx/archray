@@ -508,13 +508,19 @@ export function analyzeSources(
                 fix: `Real cross-file function cycle (${comp.length} symbols). Break mutual call via callback/event or extract shared leaf function.`,
             })
         }
-        else if (comp.length >= INTERNAL_SYMBOL_CYCLE_MIN) {
+        else if (comp.length >= config.limits.internalSymbolCycleMin) {
             const file = [...compFiles][0]
+            const hasModuleState = comp.some((id) => {
+                const sym = symbols.get(id)
+                return sym?.kind === 'state' || sym?.kind === 'const' || graph.stateAccess.has(id)
+            })
             internalSymbolCycles.push({
                 kind: 'intraFile',
                 file,
                 symbols: comp.map(id => id.split('::')[1]).sort(),
-                fix: `File-internal tangle (${comp.length} mutually coupled symbols in ${file}). Untangle shared module state into explicit state/service modules with one-way calls.`,
+                fix: hasModuleState
+                    ? `File-internal tangle (${comp.length} mutually coupled symbols in ${file}). Untangle shared module state into explicit state/service modules with one-way calls.`
+                    : `Mutual call cycle (${comp.length} symbols in ${file}). Break cycle via callback/data-driven dispatch or extract a shared leaf helper.`,
             })
         }
     }

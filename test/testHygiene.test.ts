@@ -242,14 +242,14 @@ describe('analyzeTestHygieneSource', () => {
     })
 
     describe('test-utc-local-date', () => {
-        it('flags bare ISO date-only strings in new Date() and Date.parse()', () => {
+        it('flags bare ISO date-only strings in new Date() and new Date(Date.parse())', () => {
             const src = [
                 `it('formats local date', () => {`,
                 `    const a = new Date('2026-03-15')`,
-                `    const b = Date.parse('2026-03-15')`,
+                `    const b = new Date(Date.parse('2026-03-15'))`,
                 `    const c = new Date(\`2026-03-16\`)`,
                 `    expect(a.getDate()).toBe(15)`,
-                `    expect(b).toBeGreaterThan(0)`,
+                `    expect(b.getDate()).toBe(15)`,
                 `    expect(c.getDate()).toBe(16)`,
                 `})`,
             ].join('\n')
@@ -260,8 +260,14 @@ describe('analyzeTestHygieneSource', () => {
             expect(findings.map(f => f.line)).toEqual([2, 3, 4])
         })
 
-        it('exempts explicit time/zone, local Date(y, m, d), UTC methods/options in same stmt/test, and archray-ok', () => {
+        it('exempts standalone Date.parse() epoch ms, .getTime()/.valueOf(), explicit time/zone, local Date(y, m, d), UTC methods/options, and archray-ok', () => {
             const src = [
+                `it('handles deterministic epoch timestamps', () => {`,
+                `    const ts = Date.parse('2024-06-01')`,
+                `    expect(ts).toBe(Date.parse('2024-06-01'))`,
+                `    expect(new Date('2024-06-01').getTime()).toBe(ts)`,
+                `    expect(new Date('2024-06-01').valueOf()).toBe(ts)`,
+                `})`,
                 `it('handles explicit timestamps and UTC', () => {`,
                 `    const a = new Date('2026-03-15T00:00:00Z')`,
                 `    const b = new Date('2026-03-15T09:30:00')`,

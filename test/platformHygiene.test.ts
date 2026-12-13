@@ -227,6 +227,62 @@ describe('analyzePlatformHygiene', () => {
                 { line: 15, symbol: '/tmp/work' },
             ])
         })
+
+        it('skips string comparisons, inspection/transformation methods, and switch case clauses while still flagging genuine hardcoded /tmp paths', () => {
+            const files = new Map<string, string>([
+                ['electron/validate.ts', [
+                    `import fs from 'node:fs'`,
+                    `import path from 'node:path'`,
+                    `export function isPosixTmpPath(text: string): boolean {`,
+                    `    return text === '/tmp' || text.startsWith('/tmp/')`,
+                    `}`,
+                    `export function inspect(text: string, prefix: string, id: string) {`,
+                    `    const eq1 = text === '/tmp'`,
+                    `    const eq2 = '/tmp/' !== text`,
+                    `    const eq3 = text == '/tmp/a'`,
+                    `    const eq4 = ('/tmp') != text`,
+                    `    const eq5 = text === \`/tmp/\${prefix}\``,
+                    `    const m1 = text?.startsWith('/tmp/')`,
+                    `    const m2 = text.endsWith('/tmp')`,
+                    `    const m3 = text.includes('/tmp/')`,
+                    `    const m4 = text.indexOf('/tmp/')`,
+                    `    const m5 = text.lastIndexOf('/tmp/')`,
+                    `    const m6 = text.replace('/tmp/', '/var/tmp/')`,
+                    `    const m7 = text.replaceAll('/tmp/', '')`,
+                    `    const m8 = text.split('/tmp/')`,
+                    `    const m9 = text.startsWith(\`/tmp/\${prefix}\`)`,
+                    `    let mode = ''`,
+                    `    switch (text) {`,
+                    `        case '/tmp':`,
+                    `            mode = 'root'`,
+                    `            break`,
+                    `        case '/tmp/':`,
+                    `            mode = 'slash'`,
+                    `            break`,
+                    `        case 'write':`,
+                    `            return '/tmp/inside-case'`,
+                    `    }`,
+                    `    fs.writeFileSync('/tmp/foo', 'data')`,
+                    `    const p = '/tmp/out.json'`,
+                    `    const joined = path.join('/tmp', 'a')`,
+                    `    const tmpl = \`/tmp/\${id}\``,
+                    `    const recv = '/tmp/recv'.replace('recv', 'other')`,
+                    `    return [eq1, eq2, eq3, eq4, eq5, m1, m2, m3, m4, m5, m6, m7, m8, m9, mode, p, joined, tmpl, recv]`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files)
+            expect(report.counts['posix-tmp-hardcode']).toBe(6)
+            expect(report.findings.map(f => ({ line: f.line, symbol: f.symbol }))).toEqual([
+                { line: 30, symbol: '/tmp/inside-case' },
+                { line: 32, symbol: '/tmp/foo' },
+                { line: 33, symbol: '/tmp/out.json' },
+                { line: 34, symbol: '/tmp' },
+                { line: 35, symbol: '/tmp/${...}' },
+                { line: 36, symbol: '/tmp/recv' },
+            ])
+        })
     })
 
     describe('unsafe-shell-spawn', () => {

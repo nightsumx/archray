@@ -9,6 +9,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { DepEdge } from './graph'
+import { writeFileAtomicSync } from './atomicWrite'
 import { PROD_ROOTS } from './graph'
 
 export const COCHANGE_MAX_FILES_PER_COMMIT = 30
@@ -274,7 +275,7 @@ export function analyzeGitHistory(
         const nowSec = Math.floor(Date.now() / 1000)
         const data = parseGitLogToRawData(out, nowSec, headSha)
         try {
-            fs.writeFileSync(cacheFile, JSON.stringify(data))
+            writeFileAtomicSync(cacheFile, JSON.stringify(data))
         }
         catch {
             // Best-effort tmpdir cache

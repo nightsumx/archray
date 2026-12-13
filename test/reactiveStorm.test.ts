@@ -301,6 +301,299 @@ describe('analyzeReactiveStorm', () => {
             expect(report.unbatchedWrites[0].amplification).toBe(9)
             expect(report.unbatchedWrites[1].amplification).toBe(6)
         })
+
+        it('treats MobX makeAutoObservable synchronous methods as batched actions while still flagging false-overridden and post-await unbatched bursts with runInAction fix', () => {
+            const report = runStorm({
+                'src/store/noteStore.ts': `
+                    import { makeAutoObservable, runInAction } from 'mobx'
+
+                    export class NoteStore {
+                        title = ''
+                        content = ''
+                        loading = false
+                        error: string | null = null
+
+                        constructor() {
+                            makeAutoObservable(this, {
+                                unbatchedHelper: false,
+                            })
+                        }
+
+                        updateNote(title: string, content: string) {
+                            this.title = title
+                            this.content = content
+                            this.error = null
+                        }
+
+                        reset = () => {
+                            this.title = ''
+                            this.content = ''
+                            this.loading = false
+                        }
+
+                        *flowLoad() {
+                            this.loading = true
+                            this.error = null
+                            const data: any = yield fetch('/api/note')
+                            this.title = data.title
+                            this.content = data.content
+                            this.loading = false
+                        }
+
+                        async loadSafe() {
+                            this.loading = true
+                            this.error = null
+                            const data = await fetch('/api/note').then(r => r.json())
+                            runInAction(() => {
+                                this.title = data.title
+                                this.content = data.content
+                                this.loading = false
+                            })
+                        }
+
+                        async loadSinglePostAwait() {
+                            this.loading = true
+                            this.error = null
+                            await fetch('/api/ping')
+                            this.loading = false
+                        }
+
+                        async loadUnbatchedPostAwait() {
+                            this.loading = true
+                            this.error = null
+                            const data = await fetch('/api/note').then(r => r.json())
+                            this.title = data.title
+                            this.content = data.content
+                            this.loading = false
+                        }
+
+                        unbatchedHelper() {
+                            this.title = 'raw'
+                            this.content = 'unbatched'
+                        }
+                    }
+                `,
+                'src/store/nsStore.ts': `
+                    import * as mobx from 'mobx'
+
+                    export class NamespaceMobxStore {
+                        a = 0
+                        b = 0
+
+                        constructor() {
+                            mobx.makeAutoObservable(this)
+                        }
+
+                        syncUpdate() {
+                            this.a = 1
+                            this.b = 2
+                        }
+                    }
+                `,
+            })
+
+            const noteStoreMeta = report.detectedReactiveStores.find(s => s.name === 'NoteStore')
+            expect(noteStoreMeta).toBeDefined()
+            expect(noteStoreMeta!.fieldCount).toBe(4)
+
+            const flagged = report.unbatchedWrites.map(w => `${w.container}.${w.method}`).sort()
+            expect(flagged).toEqual([
+                'NoteStore.loadUnbatchedPostAwait',
+                'NoteStore.unbatchedHelper',
+            ])
+
+            for (const issue of report.unbatchedWrites) {
+                expect(issue.fix).toContain('runInAction')
+                expect(issue.fix).not.toContain('this.batch')
+            }
+
+            const postAwait = report.unbatchedWrites.find(w => w.method === 'loadUnbatchedPostAwait')!
+            expect(postAwait.fields).toEqual(['title', 'content', 'loading'])
+            expect(postAwait.writeCount).toBe(3)
+        })
+
+        it('respects MobX makeObservable action annotations, @action/@action.bound decorators, and runInAction/action/transaction wrappers', () => {
+            const report = runStorm({
+                'src/store/explicitMobx.ts': `
+                    import { makeObservable, observable, action, runInAction, transaction } from 'mobx'
+
+                    export class ExplicitMobxStore {
+                        a = 0
+                        b = 0
+
+                        constructor() {
+                            makeObservable(this, {
+                                a: observable,
+                                b: observable,
+                                update: action,
+                                reset: action.bound,
+                            })
+                        }
+
+                        update() {
+                            this.a = 1
+                            this.b = 2
+                        }
+
+                        reset() {
+                            this.a = 0
+                            this.b = 0
+                        }
+
+                        wrappedRunInAction() {
+                            runInAction(() => {
+                                this.a = 10
+                                this.b = 20
+                            })
+                        }
+
+                        wrappedAction() {
+                            action(() => {
+                                this.a = 30
+                                this.b = 40
+                            })()
+                        }
+
+                        wrappedTransaction() {
+                            transaction(() => {
+                                this.a = 50
+                                this.b = 60
+                            })
+                        }
+
+                        unmarkedMutation() {
+                            this.a = 99
+                            this.b = 100
+                        }
+                    }
+                `,
+                'src/store/decoratedMobx.ts': `
+                    import { makeObservable, observable, action } from 'mobx'
+
+                    export class DecoratedMobxStore {
+                        @observable title = ''
+                        @observable body = ''
+
+                        constructor() {
+                            makeObservable(this)
+                        }
+
+                        @action
+                        setContent(title: string, body: string) {
+                            this.title = title
+                            this.body = body
+                        }
+
+                        @action.bound
+                        clear() {
+                            this.title = ''
+                            this.body = ''
+                        }
+
+                        @action('rename')
+                        rename(title: string) {
+                            this.title = title
+                            this.body = title
+                        }
+
+                        unmarkedDecorated() {
+                            this.title = 'x'
+                            this.body = 'y'
+                        }
+                    }
+                `,
+                'src/store/pureDecoratorMobx.ts': `
+                    import { observable, action } from 'mobx'
+
+                    export class PureDecoratorStore {
+                        @observable count = 0
+                        @observable label = ''
+
+                        @action
+                        increment() {
+                            this.count += 1
+                            this.label = 'inc'
+                        }
+
+                        unmarkedDirect() {
+                            this.count += 1
+                            this.label = 'bad'
+                        }
+                    }
+                `,
+            })
+
+            const flagged = report.unbatchedWrites.map(w => `${w.container}.${w.method}`).sort()
+            expect(flagged).toEqual([
+                'DecoratedMobxStore.unmarkedDecorated',
+                'ExplicitMobxStore.unmarkedMutation',
+                'PureDecoratorStore.unmarkedDirect',
+            ])
+            for (const issue of report.unbatchedWrites) {
+                expect(issue.fix).toContain('runInAction')
+                expect(issue.fix).not.toContain('this.batch')
+            }
+        })
+
+        it('still flags plain non-MobX pub/sub stores and files with only type-only mobx imports', () => {
+            const report = runStorm({
+                'src/store/pubsub.ts': `
+                    export function createPubSubStore<T extends object>(target: object, init: T) {
+                        const listeners = new Set<() => void>()
+                        const backing = {
+                            state: { ...init },
+                            notify() { listeners.forEach(fn => fn()) },
+                            setState(patch: Partial<T>) {
+                                Object.assign(this.state, patch)
+                                this.notify()
+                            },
+                        }
+                        for (const k of Object.keys(init)) {
+                            Object.defineProperty(target, k, {
+                                get: () => (backing.state as any)[k],
+                                set: (v) => backing.setState({ [k]: v } as Partial<T>),
+                            })
+                        }
+                        return backing
+                    }
+                `,
+                'src/store/plainNonMobx.ts': `
+                    import type { IObservableValue } from 'mobx'
+                    import { createPubSubStore } from './pubsub'
+
+                    export class PubSubStore {
+                        declare count: number
+                        declare label: string
+                        readonly store = createPubSubStore(this, { count: 0, label: '' })
+                        _typeRef?: IObservableValue<number>
+
+                        updateBoth() {
+                            this.count = 1
+                            this.label = 'updated'
+                        }
+                    }
+
+                    export class PlainStoreClass {
+                        readonly store = plainStore(this, { x: 0, y: 0 })
+
+                        move() {
+                            this.x = 10
+                            this.y = 20
+                        }
+                    }
+                `,
+            })
+
+            const flagged = report.unbatchedWrites.map(w => `${w.container}.${w.method}`).sort()
+            expect(flagged).toEqual([
+                'PlainStoreClass.move',
+                'PubSubStore.updateBoth',
+            ])
+            for (const issue of report.unbatchedWrites) {
+                expect(issue.fix).toContain('this.batch')
+                expect(issue.fix).not.toContain('runInAction')
+            }
+        })
     })
 
     describe('2. Broadcast-in-List Storm (broadcast-in-list)', () => {

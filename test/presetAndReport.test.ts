@@ -387,4 +387,49 @@ describe('quiet, high-signal L0 reporting', () => {
             fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 })
         }
     })
+
+    it('bounds large/messy L0 sections (cycles, hairballs, LCOM4, hub rule grouping, compact details) for tight information density', () => {
+        const sources = new Map<string, string>()
+
+        // 5 distinct file cycles (>3 cap in L0)
+        for (let i = 0; i < 5; i++) {
+            sources.set(`src/cyc/a${i}.ts`, `import { b${i} } from './b${i}'\nexport function a${i}(n: number): number { return n > 0 ? b${i}(n - 1) : 0 }\n`)
+            sources.set(`src/cyc/b${i}.ts`, `import { a${i} } from './a${i}'\nexport function b${i}(n: number): number { return n > 0 ? a${i}(n - 1) : 0 }\n`)
+        }
+
+        // 6 distinct internal symbol hairballs (>4 cap in L0)
+        for (let i = 0; i < 6; i++) {
+            sources.set(`src/hair/h${i}.ts`, [
+                `export function f1(n: number): number { return n > 0 ? f2(n - 1) : 0 }`,
+                `function f2(n: number): number { return n > 0 ? f3(n - 1) : 0 }`,
+                `function f3(n: number): number { return n > 0 ? f4(n - 1) : 0 }`,
+                `function f4(n: number): number { return n > 0 ? f1(n - 1) : 0 }`,
+            ].join('\n'))
+        }
+
+        // 1 file with many multi-writer states to exercise hub rule grouping (multiWriter×N)
+        const mwLines: string[] = []
+        for (let i = 0; i < 6; i++) {
+            mwLines.push(`let state${i} = 0`)
+            for (let w = 0; w < 5; w++) {
+                mwLines.push(`export function write${i}_${w}(v: number) { state${i} = v }`)
+            }
+        }
+        sources.set('src/hub/noisyStore.ts', mwLines.join('\n'))
+
+        const report = analyzeSources(sources)
+        const out = captureLogs(() => printOverviewReport(report, 30)).join('\n')
+
+        // File cycles capped at 3 in L0 with drill-down pointer
+        expect(out).toContain('File Cycles (5):')
+        expect(out).toContain('... (+2 more cycles; run `archray --rule cycle`)')
+
+        // Internal hairballs capped at 4 in L0 with drill-down pointer, and uses `archray` (never hardcoded `bun run arch`)
+        expect(out).toContain('Internal Symbol Hairballs (6, top glue symbols):')
+        expect(out).toContain('... (+2 more hairballs; run `archray --rule internalCycle`)')
+        expect(out).not.toContain('bun run arch')
+
+        // Hub rules grouped cleanly instead of dumping 6 separate `multiWriter(...)` tags
+        expect(out).toContain('multiWriter×6')
+    })
 })

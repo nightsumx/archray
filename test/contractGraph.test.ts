@@ -996,4 +996,111 @@ export default function (pi: any, electronAPI: any) {
 
         expect(report.deadEndpoints).toEqual([])
     })
+
+    it('exempts dev-only gated Electron IPC handlers from dead-client-endpoint while keeping unguarded and prod handlers flagged', () => {
+        const report = runWithFiles({
+            'electron/main/index.ts': `
+import { app, ipcMain } from 'electron'
+declare const VITE_DEV_SERVER_URL: string | undefined
+declare const ELECTRON_RENDERER_URL: string | undefined
+declare const isDev: boolean
+declare const is: { dev: boolean, prod: boolean }
+
+// Early-return dev guards (all dev-only -> exempt from dead-client-endpoint)
+function setupAihandInput() {
+    if (!VITE_DEV_SERVER_URL)
+        return
+    ipcMain.handle('aihand:input', (_e, payload) => payload)
+}
+
+function setupPackagedGuard() {
+    if (app.isPackaged) return
+    ipcMain.handle('dev:packaged-guard', () => true)
+}
+
+function setupNodeEnvProdReturn() {
+    if (process.env.NODE_ENV === 'production') return
+    ipcMain.on('dev:prod-return', () => {})
+}
+
+function setupNodeEnvNotDevReturn() {
+    if (process.env.NODE_ENV !== 'development') return
+    ipcMain.handle('dev:non-dev-return', () => {})
+}
+
+function setupIsDevReturn() {
+    if (!isDev) return
+    ipcMain.handle('dev:isdev-return', () => {})
+}
+
+// Enclosed dev-only branches (all dev-only -> exempt)
+function setupDevBranches() {
+    if (VITE_DEV_SERVER_URL) {
+        ipcMain.handle('dev:vite-if', () => {})
+    }
+    if (ELECTRON_RENDERER_URL) {
+        ipcMain.handle('dev:renderer-url-if', () => {})
+    }
+    if (process.env.NODE_ENV === 'development') {
+        ipcMain.handle('dev:node-env-eq', () => {})
+    }
+    if (process.env.NODE_ENV !== 'production') {
+        ipcMain.on('dev:node-env-neq', () => {})
+    }
+    if (!app.isPackaged) {
+        ipcMain.handle('dev:not-packaged', () => {})
+    }
+    if (isDev) {
+        ipcMain.handle('dev:isdev-if', () => {})
+        ipcMain.handle('dev:paired-probe', () => 'ok')
+    }
+    if (is.dev) {
+        ipcMain.handle('dev:is-dot-dev', () => {})
+    }
+    if (app.isPackaged) {
+        ipcMain.handle('prod:packaged-only-dead', () => {})
+    }
+    else {
+        ipcMain.handle('dev:in-else', () => {})
+    }
+}
+
+// Opposite polarity: returns in dev, registers in prod -> STILL checked
+function setupAutoUpdater() {
+    if (VITE_DEV_SERVER_URL)
+        return
+    ipcMain.handle('update:quitAndInstall', () => {})
+    ipcMain.handle('prod:dead-after-dev-skip', () => {})
+}
+
+// Unguarded production handlers -> STILL flagged when uncalled
+function setupIPC() {
+    ipcMain.handle('get-available-tools', () => [])
+    ipcMain.handle('select-directory', () => null)
+    setupAihandInput()
+    setupPackagedGuard()
+    setupNodeEnvProdReturn()
+    setupNodeEnvNotDevReturn()
+    setupIsDevReturn()
+    setupDevBranches()
+    setupAutoUpdater()
+}
+export { setupIPC }
+`,
+            'src/renderer.ts': `
+import { ipcRenderer } from 'electron'
+export async function run() {
+    await ipcRenderer.invoke('update:quitAndInstall')
+    await ipcRenderer.invoke('dev:paired-probe')
+}
+`,
+        })
+
+        expect(report.deadEndpoints.map(d => [d.endpoint, d.kind])).toEqual([
+            ['prod:packaged-only-dead', 'dead-client-endpoint'],
+            ['prod:dead-after-dev-skip', 'dead-client-endpoint'],
+            ['get-available-tools', 'dead-client-endpoint'],
+            ['select-directory', 'dead-client-endpoint'],
+        ])
+    })
 })

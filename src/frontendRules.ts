@@ -81,6 +81,20 @@ const STRING_ONLY_METHODS = new Set([
     'join', 'replace', 'replaceAll', 'substring', 'substr', 'padStart', 'padEnd', 'repeat', 'normalize', 'toString',
 ])
 const IN_PLACE_ARRAY_METHODS = new Set(['sort', 'reverse'])
+const IMMUTABLE_VALUE_TYPE_NAMES = new Set([
+    'Dayjs', 'Moment', 'DateTime', 'Decimal', 'Big', 'BigNumber',
+    'PlainDate', 'PlainDateTime', 'PlainTime', 'ZonedDateTime', 'Instant', 'Duration',
+])
+const IMMUTABLE_VALUE_FACTORY_CALLEES = new Set([
+    'dayjs', 'moment', 'Decimal', 'Big', 'BigNumber',
+])
+const IMMUTABLE_VALUE_FACTORY_OWNERS = new Set([
+    'dayjs', 'moment', 'DateTime', 'Decimal', 'Big', 'BigNumber', 'Temporal',
+])
+const IMMUTABLE_VALUE_CONSTRUCTORS = new Set([
+    'Decimal', 'Big', 'BigNumber',
+])
+const IMMUTABLE_VALUE_SAFE_METHODS = new Set(['add', 'subtract', 'set'])
 
 export interface LayoutThrashSite {
     line: number
@@ -126,6 +140,12 @@ export interface UncleanedAsyncEffectSite {
     setters: string[]
 }
 
+export interface SafeStateMutationSite {
+    state: string
+    op: string
+    line: number
+}
+
 export interface FrontendFileFacts {
     isSpaEntry: boolean
     layoutThrashes: LayoutThrashSite[]
@@ -135,6 +155,7 @@ export interface FrontendFileFacts {
     dynamicImports: DynamicImportSite[]
     unstableStoreSelectors?: UnstableStoreSelectorSite[]
     uncleanedAsyncEffects?: UncleanedAsyncEffectSite[]
+    safeStateMutations?: SafeStateMutationSite[]
     suppressedLines?: number[]
 }
 
@@ -147,6 +168,7 @@ export const EMPTY_FRONTEND_FILE_FACTS: FrontendFileFacts = {
     dynamicImports: [],
     unstableStoreSelectors: [],
     uncleanedAsyncEffects: [],
+    safeStateMutations: [],
     suppressedLines: [],
 }
 
@@ -366,11 +388,201 @@ function isSpaEntryFile(rel: string, sf: ts.SourceFile): boolean {
     return found
 }
 
-function scanLoopBodyForThrash(body: ts.Node): { reads: string[], writes: string[] } {
+const DETACHED_DOC_FACTORIES = new Set([
+    'createElement',
+    'createElementNS',
+    'createDocumentFragment',
+])
+
+const SINGLE_ARG_DOM_MOUNTS = new Set([
+    'appendChild',
+    'insertBefore',
+    'replaceChild',
+])
+
+const VARIADIC_DOM_MOUNTS = new Set([
+    'append',
+    'prepend',
+    'replaceChildren',
+    'after',
+    'before',
+    'replaceWith',
+])
+
+interface DetachedBinding {
+    detached: boolean
+    uninitialized?: boolean
+    mountedInLoop?: boolean
+}
+
+function isDetachedDomFactoryCall(expr: ts.Expression): boolean {
+    const inner = unwrapExpr(expr)
+    if (!ts.isCallExpression(inner)) return false
+    const callee = unwrapExpr(inner.expression)
+    if (!ts.isPropertyAccessExpression(callee)) return false
+    const method = callee.name.text
+    if (method === 'cloneNode') return true
+    if (!DETACHED_DOC_FACTORIES.has(method)) return false
+    const obj = unwrapExpr(callee.expression)
+    if (ts.isIdentifier(obj)) {
+        return obj.text === 'document' || obj.text === 'doc' || obj.text === 'ownerDocument'
+    }
+    if (ts.isPropertyAccessExpression(obj)) {
+        return obj.name.text === 'document' || obj.name.text === 'ownerDocument'
+    }
+    return false
+}
+
+function getMountedNodeArgs(call: ts.CallExpression): readonly ts.Expression[] | null {
+    const callee = unwrapExpr(call.expression)
+    if (!ts.isPropertyAccessExpression(callee)) return null
+    const method = callee.name.text
+    if (SINGLE_ARG_DOM_MOUNTS.has(method)) {
+        return call.arguments.length >= 1 ? [call.arguments[0]] : null
+    }
+    if (VARIADIC_DOM_MOUNTS.has(method)) {
+        return call.arguments.length >= 1 ? call.arguments : null
+    }
+    if (method === 'insertAdjacentElement') {
+        return call.arguments.length >= 2 ? [call.arguments[1]] : null
+    }
+    return null
+}
+
+function pushesLexicalScope(n: ts.Node): boolean {
+    return ts.isBlock(n)
+        || ts.isFunctionLike(n)
+        || ts.isForStatement(n)
+        || ts.isForOfStatement(n)
+        || ts.isForInStatement(n)
+        || ts.isModuleBlock(n)
+        || ts.isCaseClause(n)
+        || ts.isDefaultClause(n)
+        || ts.isCatchClause(n)
+}
+
+function lookupDetachedBinding(scopes: readonly Map<string, DetachedBinding>[], name: string): DetachedBinding | undefined {
+    for (let i = scopes.length - 1; i >= 0; i--) {
+        const b = scopes[i].get(name)
+        if (b !== undefined) return b
+    }
+    return undefined
+}
+
+function exprIsDetachedNode(expr: ts.Expression, scopes: readonly Map<string, DetachedBinding>[]): boolean {
+    if (isDetachedDomFactoryCall(expr)) return true
+    const inner = unwrapExpr(expr)
+    if (ts.isIdentifier(inner)) {
+        return lookupDetachedBinding(scopes, inner.text)?.detached === true
+    }
+    return false
+}
+
+function bindVariableDeclInScope(decl: ts.VariableDeclaration, scopes: Map<string, DetachedBinding>[]): void {
+    const cur = scopes[scopes.length - 1]
+    const isLoopIterVar = ts.isVariableDeclarationList(decl.parent)
+        && (ts.isForOfStatement(decl.parent.parent) || ts.isForInStatement(decl.parent.parent))
+    if (ts.isIdentifier(decl.name)) {
+        if (decl.initializer) {
+            cur.set(decl.name.text, { detached: exprIsDetachedNode(decl.initializer, scopes), mountedInLoop: false })
+        }
+        else if (isLoopIterVar) {
+            cur.set(decl.name.text, { detached: false, mountedInLoop: false })
+        }
+        else {
+            cur.set(decl.name.text, { detached: false, uninitialized: true, mountedInLoop: false })
+        }
+    }
+    else {
+        const names: string[] = []
+        collectBindingNames(decl.name, names)
+        for (const nm of names) {
+            cur.set(nm, { detached: false, mountedInLoop: false })
+        }
+    }
+}
+
+function scanLoopBodyForThrash(
+    body: ts.Node,
+    outerScopes: readonly Map<string, DetachedBinding>[],
+): { reads: string[], writes: string[] } {
+    const baseScopes: Map<string, DetachedBinding>[] = outerScopes.map((s) => {
+        const copy = new Map<string, DetachedBinding>()
+        for (const [k, v] of s) {
+            copy.set(k, { detached: v.detached, uninitialized: v.uninitialized, mountedInLoop: false })
+        }
+        return copy
+    })
+    const scopeByNode = new Map<ts.Node, Map<string, DetachedBinding>>()
+
+    // Pass 1: collect lexical detached bindings and detect live-DOM mounts inside this loop body.
+    const pass1Scopes: Map<string, DetachedBinding>[] = [...baseScopes]
+    const collectPass = (n: ts.Node) => {
+        if (n !== body && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n))) return
+        const push = pushesLexicalScope(n)
+        if (push) {
+            const scope = new Map<string, DetachedBinding>()
+            scopeByNode.set(n, scope)
+            pass1Scopes.push(scope)
+        }
+        if (ts.isVariableDeclaration(n)) {
+            bindVariableDeclInScope(n, pass1Scopes)
+        }
+        else if (
+            ts.isBinaryExpression(n)
+            && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
+            && ts.isIdentifier(n.left)
+        ) {
+            const b = lookupDetachedBinding(pass1Scopes, n.left.text)
+            if (b) {
+                if (exprIsDetachedNode(n.right, pass1Scopes)) {
+                    if (b.uninitialized) {
+                        b.detached = true
+                        b.uninitialized = false
+                    }
+                }
+                else {
+                    b.detached = false
+                    b.uninitialized = false
+                }
+            }
+        }
+        else if (ts.isCallExpression(n)) {
+            const mountedArgs = getMountedNodeArgs(n)
+            if (mountedArgs) {
+                const callee = unwrapExpr(n.expression) as ts.PropertyAccessExpression
+                const recv = unwrapExpr(callee.expression)
+                const recvIsDetached = ts.isIdentifier(recv) && lookupDetachedBinding(pass1Scopes, recv.text)?.detached === true
+                if (!recvIsDetached) {
+                    for (const arg of mountedArgs) {
+                        const a = unwrapExpr(arg)
+                        if (ts.isIdentifier(a)) {
+                            const b = lookupDetachedBinding(pass1Scopes, a.text)
+                            if (b) b.mountedInLoop = true
+                        }
+                    }
+                }
+            }
+        }
+        ts.forEachChild(n, collectPass)
+        if (push) pass1Scopes.pop()
+    }
+    collectPass(body)
+
+    // Pass 2: collect layout reads and live-DOM style/class writes (ignoring detached targets).
     const reads = new Set<string>()
     const writes = new Set<string>()
-    const walk = (n: ts.Node) => {
+    const pass2Scopes: Map<string, DetachedBinding>[] = [...baseScopes]
+    const isDetachedTarget = (expr: ts.Expression): boolean => {
+        const u = unwrapExpr(expr)
+        if (!ts.isIdentifier(u)) return false
+        const b = lookupDetachedBinding(pass2Scopes, u.text)
+        return Boolean(b && b.detached && !b.mountedInLoop)
+    }
+    const scanPass = (n: ts.Node) => {
         if (n !== body && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n))) return
+        const scope = scopeByNode.get(n)
+        if (scope) pass2Scopes.push(scope)
         if (ts.isPropertyAccessExpression(n)) {
             const prop = n.name.text
             if (FORCED_LAYOUT_READS.has(prop)) {
@@ -379,51 +591,132 @@ function scanLoopBodyForThrash(body: ts.Node): { reads: string[], writes: string
                     && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
                 if (!isAssignLhs) reads.add(prop)
             }
-            if (prop === 'style' && ts.isPropertyAccessExpression(n.parent)
-                && ts.isBinaryExpression(n.parent.parent)
-                && n.parent.parent.left === n.parent
-                && n.parent.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-                writes.add(`style.${n.parent.name.text}`)
-            }
-            if (prop === 'classList' && ts.isPropertyAccessExpression(n.parent)
-                && (n.parent.name.text === 'add' || n.parent.name.text === 'remove' || n.parent.name.text === 'toggle')) {
-                writes.add(`classList.${n.parent.name.text}`)
-            }
-            if (prop === 'setAttribute' && ts.isCallExpression(n.parent) && n.parent.arguments[0]
-                && ts.isStringLiteral(n.parent.arguments[0])
-                && (n.parent.arguments[0].text === 'style' || n.parent.arguments[0].text === 'class')) {
-                writes.add(`setAttribute(${n.parent.arguments[0].text})`)
+            if (!isDetachedTarget(n.expression)) {
+                if (prop === 'style' && ts.isPropertyAccessExpression(n.parent)
+                    && ts.isBinaryExpression(n.parent.parent)
+                    && n.parent.parent.left === n.parent
+                    && n.parent.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+                    writes.add(`style.${n.parent.name.text}`)
+                }
+                if (prop === 'classList' && ts.isPropertyAccessExpression(n.parent)
+                    && (n.parent.name.text === 'add' || n.parent.name.text === 'remove' || n.parent.name.text === 'toggle')) {
+                    writes.add(`classList.${n.parent.name.text}`)
+                }
+                if (prop === 'setAttribute' && ts.isCallExpression(n.parent) && n.parent.arguments[0]
+                    && ts.isStringLiteral(n.parent.arguments[0])
+                    && (n.parent.arguments[0].text === 'style' || n.parent.arguments[0].text === 'class')) {
+                    writes.add(`setAttribute(${n.parent.arguments[0].text})`)
+                }
             }
         }
         else if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'getComputedStyle') {
             reads.add('getComputedStyle')
         }
-        ts.forEachChild(n, walk)
+        ts.forEachChild(n, scanPass)
+        if (scope) pass2Scopes.pop()
     }
-    walk(body)
+    scanPass(body)
     return { reads: [...reads].sort(), writes: [...writes].sort() }
 }
 
 function extractLayoutThrashes(sf: ts.SourceFile, lineOf: (pos: number) => number): LayoutThrashSite[] {
     const out: LayoutThrashSite[] = []
+    const scopes: Map<string, DetachedBinding>[] = [new Map()]
+
     const walk = (n: ts.Node) => {
+        if (ts.isTypeNode(n)) return
+
+        const push = pushesLexicalScope(n)
+        if (push) {
+            const scope = new Map<string, DetachedBinding>()
+            if (ts.isFunctionLike(n)) {
+                for (const p of n.parameters) {
+                    const names: string[] = []
+                    collectBindingNames(p.name, names)
+                    for (const nm of names) scope.set(nm, { detached: false })
+                }
+            }
+            scopes.push(scope)
+        }
+
+        if (ts.isVariableDeclaration(n)) {
+            bindVariableDeclInScope(n, scopes)
+        }
+        else if (
+            ts.isBinaryExpression(n)
+            && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
+            && ts.isIdentifier(n.left)
+        ) {
+            const b = lookupDetachedBinding(scopes, n.left.text)
+            if (b) {
+                if (exprIsDetachedNode(n.right, scopes)) {
+                    if (b.uninitialized) {
+                        b.detached = true
+                        b.uninitialized = false
+                    }
+                }
+                else {
+                    b.detached = false
+                    b.uninitialized = false
+                }
+            }
+        }
+        else if (ts.isCallExpression(n)) {
+            const mountedArgs = getMountedNodeArgs(n)
+            if (mountedArgs) {
+                const callee = unwrapExpr(n.expression) as ts.PropertyAccessExpression
+                const recv = unwrapExpr(callee.expression)
+                const recvIsDetached = ts.isIdentifier(recv) && lookupDetachedBinding(scopes, recv.text)?.detached === true
+                if (!recvIsDetached) {
+                    for (const arg of mountedArgs) {
+                        const a = unwrapExpr(arg)
+                        if (ts.isIdentifier(a)) {
+                            const b = lookupDetachedBinding(scopes, a.text)
+                            if (b) b.detached = false
+                        }
+                    }
+                }
+            }
+        }
+
         let body: ts.Node | null = null
-        if (ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n) || ts.isWhileStatement(n)) {
+        let cbParamScope: Map<string, DetachedBinding> | null = null
+        if (ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+            if (n.initializer && ts.isVariableDeclarationList(n.initializer)) {
+                for (const decl of n.initializer.declarations) {
+                    bindVariableDeclInScope(decl, scopes)
+                }
+            }
+            body = n.statement
+        }
+        else if (ts.isWhileStatement(n)) {
             body = n.statement
         }
         else if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)
             && (n.expression.name.text === 'forEach' || n.expression.name.text === 'map')
             && n.arguments[0]) {
             const cb = unwrapExpr(n.arguments[0])
-            if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) body = cb.body
+            if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+                body = cb.body
+                cbParamScope = new Map<string, DetachedBinding>()
+                for (const p of cb.parameters) {
+                    const names: string[] = []
+                    collectBindingNames(p.name, names)
+                    for (const nm of names) cbParamScope.set(nm, { detached: false })
+                }
+            }
         }
         if (body) {
-            const { reads, writes } = scanLoopBodyForThrash(body)
+            if (cbParamScope) scopes.push(cbParamScope)
+            const { reads, writes } = scanLoopBodyForThrash(body, scopes)
+            if (cbParamScope) scopes.pop()
             if (reads.length > 0 && writes.length > 0) {
                 out.push({ line: lineOf(n.getStart(sf)), reads, writes })
             }
         }
+
         ts.forEachChild(n, walk)
+        if (push) scopes.pop()
     }
     walk(sf)
     return out
@@ -1138,6 +1431,316 @@ function extractUncleanedAsyncEffects(
     return out
 }
 
+function collectBindingNames(name: ts.BindingName, out: string[]): void {
+    if (ts.isIdentifier(name)) {
+        out.push(name.text)
+    }
+    else if (ts.isObjectBindingPattern(name)) {
+        for (const el of name.elements) collectBindingNames(el.name, out)
+    }
+    else if (ts.isArrayBindingPattern(name)) {
+        for (const el of name.elements) {
+            if (!ts.isOmittedExpression(el)) collectBindingNames(el.name, out)
+        }
+    }
+}
+
+function isNullishTypeNode(node: ts.TypeNode): boolean {
+    return (
+        node.kind === ts.SyntaxKind.NullKeyword
+        || node.kind === ts.SyntaxKind.UndefinedKeyword
+        || (ts.isLiteralTypeNode(node) && node.literal.kind === ts.SyntaxKind.NullKeyword)
+    )
+}
+
+function isImmutableValueTypeNode(typeNode: ts.TypeNode): boolean {
+    if (ts.isParenthesizedTypeNode(typeNode)) {
+        return isImmutableValueTypeNode(typeNode.type)
+    }
+    if (ts.isUnionTypeNode(typeNode)) {
+        let hasImmutable = false
+        for (const branch of typeNode.types) {
+            if (isNullishTypeNode(branch)) continue
+            if (!isImmutableValueTypeNode(branch)) return false
+            hasImmutable = true
+        }
+        return hasImmutable
+    }
+    if (ts.isTypeReferenceNode(typeNode)) {
+        const name = ts.isIdentifier(typeNode.typeName)
+            ? typeNode.typeName.text
+            : typeNode.typeName.right.text
+        return IMMUTABLE_VALUE_TYPE_NAMES.has(name)
+    }
+    return false
+}
+
+function isNullishExpr(expr: ts.Expression): boolean {
+    const u = unwrapExpr(expr)
+    return u.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(u) && u.text === 'undefined')
+}
+
+function isImmutableValueExpr(expr: ts.Expression, immutableRefs: ReadonlySet<string>): boolean {
+    let cur = expr
+    while (
+        ts.isParenthesizedExpression(cur)
+        || ts.isAsExpression(cur)
+        || ts.isTypeAssertionExpression(cur)
+        || ts.isNonNullExpression(cur)
+        || ts.isSatisfiesExpression(cur)
+    ) {
+        if (
+            (ts.isAsExpression(cur) || ts.isTypeAssertionExpression(cur) || ts.isSatisfiesExpression(cur))
+            && isImmutableValueTypeNode(cur.type)
+        ) {
+            return true
+        }
+        cur = cur.expression
+    }
+    if (ts.isIdentifier(cur)) {
+        return immutableRefs.has(cur.text)
+    }
+    if (ts.isNewExpression(cur)) {
+        const ctor = unwrapExpr(cur.expression)
+        if (ts.isIdentifier(ctor) && IMMUTABLE_VALUE_CONSTRUCTORS.has(ctor.text)) return true
+        if (ts.isPropertyAccessExpression(ctor) && IMMUTABLE_VALUE_CONSTRUCTORS.has(ctor.name.text)) return true
+        return false
+    }
+    if (ts.isCallExpression(cur)) {
+        const callee = unwrapExpr(cur.expression)
+        if (ts.isIdentifier(callee)) {
+            return IMMUTABLE_VALUE_FACTORY_CALLEES.has(callee.text)
+        }
+        if (ts.isPropertyAccessExpression(callee)) {
+            const obj = unwrapExpr(callee.expression)
+            if (ts.isIdentifier(obj) && IMMUTABLE_VALUE_FACTORY_OWNERS.has(obj.text)) {
+                return true
+            }
+            if (ts.isPropertyAccessExpression(obj)) {
+                const rootObj = unwrapExpr(obj.expression)
+                if (ts.isIdentifier(rootObj) && rootObj.text === 'Temporal') return true
+            }
+            return isImmutableValueExpr(obj, immutableRefs)
+        }
+        return false
+    }
+    if (ts.isConditionalExpression(cur)) {
+        const tImm = isImmutableValueExpr(cur.whenTrue, immutableRefs)
+        const fImm = isImmutableValueExpr(cur.whenFalse, immutableRefs)
+        if (tImm && (fImm || isNullishExpr(cur.whenFalse))) return true
+        if (fImm && isNullishExpr(cur.whenTrue)) return true
+        return false
+    }
+    if (ts.isBinaryExpression(cur)) {
+        const op = cur.operatorToken.kind
+        if (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken) {
+            return isImmutableValueExpr(cur.left, immutableRefs) || isImmutableValueExpr(cur.right, immutableRefs)
+        }
+    }
+    return false
+}
+
+function isImmutableValueInit(arg: ts.Expression, immutableRefs: ReadonlySet<string>): boolean {
+    const u = unwrapExpr(arg)
+    if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+        if (!ts.isBlock(u.body)) {
+            return isImmutableValueExpr(u.body, immutableRefs)
+        }
+        const localRefs = new Set(immutableRefs)
+        let hasImmutableReturn = false
+        let hasOtherReturn = false
+        const walk = (n: ts.Node) => {
+            if (n !== u.body && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+            if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+                const isConst = Boolean(n.parent && ts.isVariableDeclarationList(n.parent) && (n.parent.flags & ts.NodeFlags.Const))
+                if (isConst && (
+                    (n.type && isImmutableValueTypeNode(n.type))
+                    || (n.initializer && isImmutableValueExpr(n.initializer, localRefs))
+                )) {
+                    localRefs.add(n.name.text)
+                }
+                else {
+                    localRefs.delete(n.name.text)
+                }
+            }
+            else if (ts.isReturnStatement(n)) {
+                if (!n.expression || isNullishExpr(n.expression)) return
+                if (isImmutableValueExpr(n.expression, localRefs)) hasImmutableReturn = true
+                else hasOtherReturn = true
+                return
+            }
+            ts.forEachChild(n, walk)
+        }
+        walk(u.body)
+        return hasImmutableReturn && !hasOtherReturn
+    }
+    return isImmutableValueExpr(arg, immutableRefs)
+}
+
+function isImmutableUseStateDecl(
+    decl: ts.VariableDeclaration,
+    init: ts.CallExpression,
+    immutableRefs: ReadonlySet<string>,
+): boolean {
+    if (init.typeArguments?.[0] && isImmutableValueTypeNode(init.typeArguments[0])) {
+        return true
+    }
+    if (decl.type && ts.isTupleTypeNode(decl.type) && decl.type.elements[0]) {
+        const el0 = decl.type.elements[0]
+        const el0Type = ts.isNamedTupleMember(el0) ? el0.type : el0
+        if (isImmutableValueTypeNode(el0Type)) return true
+    }
+    if (init.arguments[0] && isImmutableValueInit(init.arguments[0], immutableRefs)) {
+        return true
+    }
+    return false
+}
+
+function isFunctionWithBody(n: ts.Node): n is ts.FunctionLikeDeclaration & { body: ts.ConciseBody } {
+    return (
+        (
+            ts.isArrowFunction(n)
+            || ts.isFunctionExpression(n)
+            || ts.isFunctionDeclaration(n)
+            || ts.isMethodDeclaration(n)
+            || ts.isConstructorDeclaration(n)
+            || ts.isGetAccessorDeclaration(n)
+            || ts.isSetAccessorDeclaration(n)
+        )
+        && Boolean(n.body)
+    )
+}
+
+function extractSafeStateMutations(
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+): SafeStateMutationSite[] {
+    const out: SafeStateMutationSite[] = []
+
+    const collectDirectScopeBindings = (
+        container: ts.SourceFile | (ts.FunctionLikeDeclaration & { body: ts.ConciseBody }),
+        parentImmutableStates: ReadonlySet<string>,
+        parentImmutableRefs: ReadonlySet<string>,
+    ): { immutableStates: Set<string>, immutableRefs: Set<string> } => {
+        const immutableStates = new Set(parentImmutableStates)
+        const immutableRefs = new Set(parentImmutableRefs)
+
+        if (!ts.isSourceFile(container)) {
+            for (const p of container.parameters) {
+                const paramNames: string[] = []
+                collectBindingNames(p.name, paramNames)
+                for (const nm of paramNames) {
+                    immutableStates.delete(nm)
+                    immutableRefs.delete(nm)
+                }
+                if (ts.isIdentifier(p.name) && p.type && isImmutableValueTypeNode(p.type)) {
+                    immutableRefs.add(p.name.text)
+                }
+                else if (ts.isObjectBindingPattern(p.name) && p.type && ts.isTypeLiteralNode(p.type)) {
+                    const propTypes = new Map<string, ts.TypeNode>()
+                    for (const m of p.type.members) {
+                        if (ts.isPropertySignature(m) && m.type && ts.isIdentifier(m.name)) {
+                            propTypes.set(m.name.text, m.type)
+                        }
+                    }
+                    for (const el of p.name.elements) {
+                        if (!ts.isIdentifier(el.name)) continue
+                        const propName = el.propertyName && ts.isIdentifier(el.propertyName)
+                            ? el.propertyName.text
+                            : el.name.text
+                        const propType = propTypes.get(propName)
+                        if (propType && isImmutableValueTypeNode(propType)) {
+                            immutableRefs.add(el.name.text)
+                        }
+                    }
+                }
+            }
+        }
+
+        const root: ts.Node = ts.isSourceFile(container) ? container : container.body
+
+        const scanBody = (n: ts.Node) => {
+            if (n !== root && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+            if (ts.isVariableDeclaration(n)) {
+                const isConst = Boolean(n.parent && ts.isVariableDeclarationList(n.parent) && (n.parent.flags & ts.NodeFlags.Const))
+                if (ts.isArrayBindingPattern(n.name) && n.initializer) {
+                    const init = unwrapExpr(n.initializer)
+                    const el0 = n.name.elements[0]
+                    if (
+                        ts.isCallExpression(init)
+                        && hookCallNameOf(init) === 'useState'
+                        && el0
+                        && !ts.isOmittedExpression(el0)
+                        && ts.isIdentifier(el0.name)
+                    ) {
+                        const stateName = el0.name.text
+                        if (isImmutableUseStateDecl(n, init, immutableRefs)) {
+                            immutableStates.add(stateName)
+                            immutableRefs.add(stateName)
+                        }
+                        else {
+                            immutableStates.delete(stateName)
+                            immutableRefs.delete(stateName)
+                        }
+                        return
+                    }
+                }
+                const boundNames: string[] = []
+                collectBindingNames(n.name, boundNames)
+                for (const nm of boundNames) {
+                    immutableStates.delete(nm)
+                    immutableRefs.delete(nm)
+                }
+                if (isConst && ts.isIdentifier(n.name)) {
+                    const hasImmutableType = Boolean(n.type && isImmutableValueTypeNode(n.type))
+                    const hasImmutableInit = Boolean(n.initializer && isImmutableValueExpr(n.initializer, immutableRefs))
+                    if (hasImmutableType || hasImmutableInit) {
+                        immutableRefs.add(n.name.text)
+                    }
+                }
+            }
+            ts.forEachChild(n, scanBody)
+        }
+        scanBody(root)
+        return { immutableStates, immutableRefs }
+    }
+
+    const walk = (
+        n: ts.Node,
+        immutableStates: ReadonlySet<string>,
+        immutableRefs: ReadonlySet<string>,
+    ) => {
+        if (ts.isTypeNode(n)) return
+
+        let nextStates = immutableStates
+        let nextRefs = immutableRefs
+        if (ts.isSourceFile(n) || isFunctionWithBody(n)) {
+            const scoped = collectDirectScopeBindings(n, immutableStates, immutableRefs)
+            nextStates = scoped.immutableStates
+            nextRefs = scoped.immutableRefs
+        }
+
+        if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+            const recvExpr = unwrapExpr(n.expression.expression)
+            if (ts.isIdentifier(recvExpr)) {
+                const recv = recvExpr.text
+                const method = n.expression.name.text
+                // Set.prototype.add(value) strictly takes 1 arg; multi-arg .add(n, 'day') is immutable date/math API.
+                const isNonSetAdd = method === 'add' && n.arguments.length !== 1
+                const isImmutableValueCall = nextStates.has(recv) && IMMUTABLE_VALUE_SAFE_METHODS.has(method)
+                if (isNonSetAdd || isImmutableValueCall) {
+                    out.push({ state: recv, op: `${recv}.${method}()`, line: lineOf(n.getStart(sf)) })
+                }
+            }
+        }
+
+        ts.forEachChild(n, ch => walk(ch, nextStates, nextRefs))
+    }
+
+    walk(sf, new Set(), new Set())
+    return out
+}
+
 export function extractFrontendFileFacts(rel: string, sf: ts.SourceFile): FrontendFileFacts {
     const isJsx = rel.endsWith('.tsx') || rel.endsWith('.jsx')
     const isTs = rel.endsWith('.ts') || rel.endsWith('.mts') || rel.endsWith('.cts')
@@ -1153,6 +1756,7 @@ export function extractFrontendFileFacts(rel: string, sf: ts.SourceFile): Fronte
         dynamicImports: extractDynamicImports(sf, lineOf),
         unstableStoreSelectors: extractUnstableStoreSelectors(sf, lineOf, suppressedLines),
         uncleanedAsyncEffects: extractUncleanedAsyncEffects(sf, lineOf, suppressedLines),
+        safeStateMutations: extractSafeStateMutations(sf, lineOf),
         suppressedLines: [...suppressedLines].sort((a, b) => a - b),
     }
 }
@@ -1242,6 +1846,7 @@ function collectUnitRenderBugs(
     unit: ReactUnitFacts,
     compMeta: ComponentMetaIndex,
     staticValueImports: ReadonlyMap<string, readonly string[]>,
+    safeStateMutations: ReadonlySet<string> | undefined,
     out: FrontendRenderBug[],
 ): void {
     for (const def of unit.nestedComponentDefs ?? []) {
@@ -1267,6 +1872,7 @@ function collectUnitRenderBugs(
         })
     }
     for (const mut of unit.directStateMutations ?? []) {
+        if (safeStateMutations?.has(`${mut.line}:${mut.state}:${mut.op}`)) continue
         out.push({
             kind: 'direct-state-mutation',
             file,
@@ -1519,9 +2125,17 @@ export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrand
 
     const compMeta = buildComponentMetaIndex(input.reactFiles)
     const suppressedByFile = new Map<string, Set<number>>()
+    const safeStateMutationsByFile = new Map<string, Set<string>>()
     for (const { file, facts } of input.frontendFiles) {
         if (facts.suppressedLines && facts.suppressedLines.length > 0) {
             suppressedByFile.set(file, new Set(facts.suppressedLines))
+        }
+        if (facts.safeStateMutations && facts.safeStateMutations.length > 0) {
+            const keys = new Set<string>()
+            for (const s of facts.safeStateMutations) {
+                keys.add(`${s.line}:${s.state}:${s.op}`)
+            }
+            safeStateMutationsByFile.set(file, keys)
         }
     }
     const knownNonStoreHooks = new Set<string>()
@@ -1535,8 +2149,9 @@ export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrand
 
     for (const { file, facts } of input.reactFiles) {
         const suppressed = suppressedByFile.get(file)
+        const safeStateMutations = safeStateMutationsByFile.get(file)
         for (const unit of facts.units) {
-            collectUnitRenderBugs(file, unit, compMeta, input.staticValueImports, renderBugs)
+            collectUnitRenderBugs(file, unit, compMeta, input.staticValueImports, safeStateMutations, renderBugs)
             collectUnitMemoLeaks(file, unit, compMeta, input.staticValueImports, input.storeShallowMap, memoLeaks)
             collectUnitEffectHazards(file, unit, suppressed, effectHazards)
         }

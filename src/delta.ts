@@ -8,6 +8,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { ArchBaseline, ArchSummary } from './rules'
+import { writeFileAtomicSync } from './atomicWrite'
 import { compareBaselines } from './rules'
 
 export interface ArchSnapshot {
@@ -84,7 +85,7 @@ export function writeLastSnapshot(
         lastFull: fast ? prev?.lastFull : baseline,
     }
     try {
-        fs.writeFileSync(file, JSON.stringify(next))
+        writeFileAtomicSync(file, JSON.stringify(next))
     }
     catch {
         // Best-effort cache in tmpdir; never fail the checker on tmp write errors

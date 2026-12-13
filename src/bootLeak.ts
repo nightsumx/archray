@@ -145,6 +145,7 @@ const VENDOR_SKIP_DIRS: ReadonlySet<string> = new Set([
 const VENDOR_SCAN_SUBDIRS = ['dist', 'esm', 'lib', 'build'] as const
 const RUNTIME_ASSET_EXT_RE = /\.(?:[cm]?js|wasm)$/i
 const RUNTIME_JS_EXT_RE = /\.[cm]?js$/i
+const RUNTIME_TS_EXT_RE = /\.[cm]?tsx?$/i
 const NON_ESM_BUILD_FILE_RE = /(?:\.cjs$|\.(?:cjs|umd|iife)\.)/i
 const STATIC_ASSET_IMPORT_RE = /\.(?:css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot)(?:\?.*)?$/i
 const STATIC_REL_IMPORT_RE = /(?:\bimport\s*["'](\.\.?\/[^"']+)["']|\b(?:import|export)(?:\s+|(?=[{*]))[^"'`;()]*?\bfrom\s*["'](\.\.?\/[^"']+)["']|\brequire\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\))/g
@@ -306,6 +307,16 @@ export function normalizeExternalPackage(spec: string): string | null {
     return pkg
 }
 
+function parseExternalPackageSpec(spec: string): { pkg: string, subpath?: string } | null {
+    const clean = spec.split('?', 1)[0]!.trim()
+    const pkg = normalizeExternalPackage(clean)
+    if (!pkg) return null
+    if (clean.length === pkg.length || !clean.startsWith(`${pkg}/`)) return { pkg }
+    const rest = clean.slice(pkg.length + 1).replace(/^\/+/, '')
+    if (!rest) return { pkg }
+    return { pkg, subpath: `./${rest}` }
+}
+
 function matchesPatternList(pkg: string, exact: ReadonlySet<string>, prefixes: readonly string[]): boolean {
     if (exact.has(pkg)) return true
     for (const prefix of prefixes) {
@@ -334,65 +345,114 @@ function parseVendorMatchers(items?: readonly string[]): { exact: Set<string>, p
     return { exact, prefixes }
 }
 
-function extractConditionalTarget(node: unknown): string | undefined {
+const EXPORT_CONDITION_PRIORITY = ['browser', 'import', 'module', 'default', 'require'] as const
+
+function collectConditionalTargets(
+    node: unknown,
+    out: string[],
+    wildcardReplacement?: string,
+    suffixAppend?: string,
+): void {
     if (typeof node === 'string') {
-        if (node.includes('*') || /\.d\.[cm]?ts$/i.test(node)) return undefined
-        return node
+        let target = node
+        if (wildcardReplacement !== undefined) {
+            target = target.replaceAll('*', wildcardReplacement)
+        }
+        else if (target.includes('*')) {
+            return
+        }
+        if (suffixAppend !== undefined) {
+            if (!target.endsWith('/')) return
+            target = `${target}${suffixAppend}`
+        }
+        if (/\.d\.[cm]?ts$/i.test(target)) return
+        if (!out.includes(target)) out.push(target)
+        return
     }
     if (Array.isArray(node)) {
         for (const item of node) {
-            const hit = extractConditionalTarget(item)
-            if (hit) return hit
+            collectConditionalTargets(item, out, wildcardReplacement, suffixAppend)
         }
-        return undefined
+        return
     }
     if (node && typeof node === 'object') {
         const rec = node as Record<string, unknown>
-        for (const key of ['import', 'browser', 'module', 'default', 'require']) {
+        for (const key of EXPORT_CONDITION_PRIORITY) {
             if (key in rec) {
-                const hit = extractConditionalTarget(rec[key])
-                if (hit) return hit
+                collectConditionalTargets(rec[key], out, wildcardReplacement, suffixAppend)
             }
         }
     }
-    return undefined
 }
 
-function resolvePackageEntryFile(pkgDir: string, pkgJson: Record<string, unknown>): string | undefined {
+function collectSubpathExportCandidates(exp: unknown, subpath: string): string[] {
+    if (!exp || typeof exp !== 'object' || Array.isArray(exp)) return []
+    const rec = exp as Record<string, unknown>
     const candidates: string[] = []
 
-    const exp = pkgJson.exports
-    if (typeof exp === 'string') {
-        const hit = extractConditionalTarget(exp)
-        if (hit) candidates.push(hit)
+    if (subpath in rec) {
+        collectConditionalTargets(rec[subpath], candidates)
+        return candidates
     }
-    else if (exp && typeof exp === 'object' && !Array.isArray(exp)) {
-        const rec = exp as Record<string, unknown>
-        if ('.' in rec) {
-            const hit = extractConditionalTarget(rec['.'])
-            if (hit) candidates.push(hit)
+
+    const wildcardMatches: Array<{ key: string, prefixLen: number, suffixLen: number, matched: string }> = []
+    const dirPrefixMatches: Array<{ key: string, rest: string }> = []
+
+    for (const key of Object.keys(rec)) {
+        if (!key.startsWith('./')) continue
+        const starIdx = key.indexOf('*')
+        if (starIdx !== -1 && starIdx === key.lastIndexOf('*')) {
+            const keyPrefix = key.slice(0, starIdx)
+            const keySuffix = key.slice(starIdx + 1)
+            if (
+                subpath.startsWith(keyPrefix)
+                && subpath.endsWith(keySuffix)
+                && subpath.length >= keyPrefix.length + keySuffix.length
+            ) {
+                const matched = keySuffix.length > 0
+                    ? subpath.slice(keyPrefix.length, -keySuffix.length)
+                    : subpath.slice(keyPrefix.length)
+                wildcardMatches.push({
+                    key,
+                    prefixLen: keyPrefix.length,
+                    suffixLen: keySuffix.length,
+                    matched,
+                })
+            }
         }
-        else if (!Object.keys(rec).some(k => k.startsWith('.'))) {
-            const hit = extractConditionalTarget(rec)
-            if (hit) candidates.push(hit)
+        else if (key.endsWith('/') && subpath.startsWith(key)) {
+            dirPrefixMatches.push({ key, rest: subpath.slice(key.length) })
         }
     }
 
-    for (const field of ['module', 'browser', 'main'] as const) {
-        const val = pkgJson[field]
-        if (typeof val === 'string' && val.trim().length > 0) {
-            candidates.push(val.trim())
-        }
+    wildcardMatches.sort(
+        (a, b) => b.prefixLen - a.prefixLen || b.suffixLen - a.suffixLen || a.key.localeCompare(b.key),
+    )
+    for (const m of wildcardMatches) {
+        collectConditionalTargets(rec[m.key], candidates, m.matched)
     }
 
-    const normalizedPkgDir = path.resolve(pkgDir)
+    dirPrefixMatches.sort((a, b) => b.key.length - a.key.length || a.key.localeCompare(b.key))
+    for (const m of dirPrefixMatches) {
+        collectConditionalTargets(rec[m.key], candidates, undefined, m.rest)
+    }
+
+    return candidates
+}
+
+function probeEntryCandidates(
+    normalizedPkgDir: string,
+    candidates: readonly string[],
+): string | undefined {
     const prefix = normalizedPkgDir.endsWith(path.sep) ? normalizedPkgDir : normalizedPkgDir + path.sep
+    const resolvedBases: string[] = []
 
     for (const rel of candidates) {
         const base = path.resolve(normalizedPkgDir, rel)
         if (base !== normalizedPkgDir && !base.startsWith(prefix)) continue
+        resolvedBases.push(base)
 
-        const probes = [
+        const jsProbes = [
             base,
             `${base}.js`,
             `${base}.mjs`,
@@ -401,7 +461,7 @@ function resolvePackageEntryFile(pkgDir: string, pkgJson: Record<string, unknown
             path.join(base, 'index.mjs'),
             path.join(base, 'index.cjs'),
         ]
-        for (const probe of probes) {
+        for (const probe of jsProbes) {
             if (!RUNTIME_JS_EXT_RE.test(probe)) continue
             if (probe.endsWith('.map') || /\.d\.[cm]?ts$/i.test(probe)) continue
             try {
@@ -413,7 +473,78 @@ function resolvePackageEntryFile(pkgDir: string, pkgJson: Record<string, unknown
             }
         }
     }
+
+    // Fallback for workspace/source-linked packages whose entry points directly at `.ts`/`.tsx`
+    // when no compiled JS file exists for the candidate.
+    for (const base of resolvedBases) {
+        const tsProbes = [
+            base,
+            `${base}.ts`,
+            `${base}.tsx`,
+            `${base}.mts`,
+            `${base}.cts`,
+            path.join(base, 'index.ts'),
+            path.join(base, 'index.tsx'),
+            path.join(base, 'index.mts'),
+            path.join(base, 'index.cts'),
+        ]
+        for (const probe of tsProbes) {
+            if (!RUNTIME_TS_EXT_RE.test(probe)) continue
+            if (probe.endsWith('.map') || /\.d\.[cm]?ts$/i.test(probe)) continue
+            try {
+                const st = fs.statSync(probe)
+                if (st.isFile()) return probe
+            }
+            catch {
+                // ignore missing candidate
+            }
+        }
+    }
+
     return undefined
+}
+
+function resolvePackageEntryFile(
+    pkgDir: string,
+    pkgJson: Record<string, unknown>,
+    subpath?: string,
+): string | undefined {
+    const normalizedPkgDir = path.resolve(pkgDir)
+
+    if (subpath) {
+        const normalizedSubpath = subpath.startsWith('./') ? subpath : `./${subpath.replace(/^\/+/, '')}`
+        const exportCandidates = collectSubpathExportCandidates(pkgJson.exports, normalizedSubpath)
+        if (exportCandidates.length > 0) {
+            const resolved = probeEntryCandidates(normalizedPkgDir, exportCandidates)
+            if (resolved) return resolved
+        }
+        return probeEntryCandidates(normalizedPkgDir, [normalizedSubpath])
+    }
+
+    const candidates: string[] = []
+
+    const exp = pkgJson.exports
+    if (typeof exp === 'string') {
+        collectConditionalTargets(exp, candidates)
+    }
+    else if (exp && typeof exp === 'object' && !Array.isArray(exp)) {
+        const rec = exp as Record<string, unknown>
+        if ('.' in rec) {
+            collectConditionalTargets(rec['.'], candidates)
+        }
+        else if (!Object.keys(rec).some(k => k.startsWith('.'))) {
+            collectConditionalTargets(rec, candidates)
+        }
+    }
+
+    for (const field of ['module', 'browser', 'main'] as const) {
+        const val = pkgJson[field]
+        if (typeof val === 'string' && val.trim().length > 0) {
+            candidates.push(val.trim())
+        }
+    }
+
+    return probeEntryCandidates(normalizedPkgDir, candidates)
 }
 
 function findPackageDir(repoRoot: string, pkg: string): string | undefined {
@@ -520,7 +651,22 @@ function resolveRelativePackageFile(
     const base = path.resolve(path.dirname(fromFile), cleanRel)
     if (base !== resolvedPkgDir && !base.startsWith(pkgPrefix)) return undefined
 
-    const probes = [
+    const checkProbe = (probe: string, extRe: RegExp): string | undefined => {
+        if (!extRe.test(probe)) return undefined
+        if (probe.endsWith('.map') || /\.d\.[cm]?ts$/i.test(probe)) return undefined
+        const relToPkg = path.relative(resolvedPkgDir, probe)
+        const segments = relToPkg.split(path.sep)
+        if (segments.slice(0, -1).some(seg => VENDOR_SKIP_DIRS.has(seg))) return undefined
+        try {
+            if (fs.statSync(probe).isFile()) return probe
+        }
+        catch {
+            // try next probe
+        }
+        return undefined
+    }
+
+    const jsProbes = [
         base,
         `${base}.js`,
         `${base}.mjs`,
@@ -529,18 +675,34 @@ function resolveRelativePackageFile(
         path.join(base, 'index.mjs'),
         path.join(base, 'index.cjs'),
     ]
-    for (const probe of probes) {
-        if (!RUNTIME_JS_EXT_RE.test(probe)) continue
-        if (probe.endsWith('.map') || /\.d\.[cm]?ts$/i.test(probe)) continue
-        const relToPkg = path.relative(resolvedPkgDir, probe)
-        const segments = relToPkg.split(path.sep)
-        if (segments.slice(0, -1).some(seg => VENDOR_SKIP_DIRS.has(seg))) continue
-        try {
-            if (fs.statSync(probe).isFile()) return probe
-        }
-        catch {
-            // try next probe
-        }
+    for (const probe of jsProbes) {
+        const hit = checkProbe(probe, RUNTIME_JS_EXT_RE)
+        if (hit) return hit
+    }
+
+    const tsProbes = [
+        base,
+        `${base}.ts`,
+        `${base}.tsx`,
+        `${base}.mts`,
+        `${base}.cts`,
+        path.join(base, 'index.ts'),
+        path.join(base, 'index.tsx'),
+        path.join(base, 'index.mts'),
+        path.join(base, 'index.cts'),
+    ]
+    if (/\.js$/i.test(base)) {
+        tsProbes.push(base.replace(/\.js$/i, '.ts'), base.replace(/\.js$/i, '.tsx'))
+    }
+    else if (/\.mjs$/i.test(base)) {
+        tsProbes.push(base.replace(/\.mjs$/i, '.mts'))
+    }
+    else if (/\.cjs$/i.test(base)) {
+        tsProbes.push(base.replace(/\.cjs$/i, '.cts'))
+    }
+    for (const probe of tsProbes) {
+        const hit = checkProbe(probe, RUNTIME_TS_EXT_RE)
+        if (hit) return hit
     }
     return undefined
 }
@@ -613,44 +775,64 @@ function measureEntryBundleBytes(resolvedPkgDir: string, primaryEntry: string): 
 }
 
 /**
- * Estimate the shipped JS/WASM size in bytes of an external package under `node_modules`.
- * Prefers measuring the resolved entry bundle graph from `package.json` (`exports['.']`, `module`,
- * `browser`, `main`), falling back to a bounded directory scan only when no entry file is found.
+ * Estimate the shipped JS/WASM size in bytes of an external package or subpath specifier
+ * under `node_modules`.
+ * Prefers measuring the resolved entry bundle graph from `package.json` (`exports` subpath/root,
+ * `module`, `browser`, `main`, or direct subpath probe), falling back to a bounded directory scan
+ * only when no entry file is found.
  */
 export function estimateVendorBytes(
     repoRoot: string,
-    pkg: string,
+    pkgOrSpec: string,
     cache?: Map<string, number>,
 ): number {
-    const cacheKey = `${repoRoot}\0${pkg}`
+    const cleanSpec = pkgOrSpec.split('?', 1)[0]!.trim()
+    const cacheKey = `${repoRoot}\0${cleanSpec}`
     const cached = cache?.get(cacheKey)
     if (cached !== undefined) return cached
 
+    const parsed = parseExternalPackageSpec(cleanSpec)
+    if (!parsed) {
+        cache?.set(cacheKey, 0)
+        return 0
+    }
+
+    const { pkg, subpath } = parsed
     let bytes = 0
     const pkgDir = findPackageDir(repoRoot, pkg)
     if (pkgDir) {
         const resolvedPkgDir = path.resolve(pkgDir)
         const pkgJson = readPackageJson(resolvedPkgDir)
-        const primaryEntry = pkgJson ? resolvePackageEntryFile(resolvedPkgDir, pkgJson) : undefined
+        const primaryEntry = pkgJson
+            ? resolvePackageEntryFile(resolvedPkgDir, pkgJson, subpath)
+            : (subpath ? probeEntryCandidates(resolvedPkgDir, [subpath]) : undefined)
 
         if (primaryEntry) {
             bytes = measureEntryBundleBytes(resolvedPkgDir, primaryEntry)
         }
         else {
-            let scanDir: string | undefined
-            for (const sub of VENDOR_SCAN_SUBDIRS) {
-                const candidate = path.join(resolvedPkgDir, sub)
-                try {
-                    if (fs.statSync(candidate).isDirectory()) {
-                        scanDir = candidate
-                        break
+            const rootEntry = subpath && pkgJson
+                ? resolvePackageEntryFile(resolvedPkgDir, pkgJson)
+                : undefined
+            if (rootEntry) {
+                bytes = measureEntryBundleBytes(resolvedPkgDir, rootEntry)
+            }
+            else {
+                let scanDir: string | undefined
+                for (const sub of VENDOR_SCAN_SUBDIRS) {
+                    const candidate = path.join(resolvedPkgDir, sub)
+                    try {
+                        if (fs.statSync(candidate).isDirectory()) {
+                            scanDir = candidate
+                            break
+                        }
+                    }
+                    catch {
+                        // try next standard build directory
                     }
                 }
-                catch {
-                    // try next standard build directory
-                }
+                bytes = scanRuntimeAssetBytes(scanDir ?? resolvedPkgDir, false)
             }
-            bytes = scanRuntimeAssetBytes(scanDir ?? resolvedPkgDir, false)
         }
     }
 
@@ -1594,19 +1776,24 @@ export function analyzeBootLeaks(params: {
         ])
         const decisionCache = new Map<string, { heavy: boolean, estimatedBytes: number }>()
 
-        return (pkg: string, namedOnly = false): { heavy: boolean, estimatedBytes: number } => {
-            const cacheKey = `${pkg}\0${namedOnly ? '1' : '0'}`
+        return (pkg: string, spec = pkg, namedOnly = false): { heavy: boolean, estimatedBytes: number } => {
+            const cleanSpec = spec.split('?', 1)[0]!.trim() || pkg
+            const cacheKey = `${cleanSpec}\0${namedOnly ? '1' : '0'}`
             const cached = decisionCache.get(cacheKey)
             if (cached) return cached
 
             // Explicit user/entry allow-list overrides defaults and size thresholds.
-            if (matchesPatternList(pkg, allowedMatchers.exact, allowedMatchers.prefixes)) {
+            if (
+                matchesPatternList(pkg, allowedMatchers.exact, allowedMatchers.prefixes)
+                || (cleanSpec !== pkg && matchesPatternList(cleanSpec, allowedMatchers.exact, allowedMatchers.prefixes))
+            ) {
                 const res = { heavy: false, estimatedBytes: 0 }
                 decisionCache.set(cacheKey, res)
                 return res
             }
 
             const isUserHeavy = matchesPatternList(pkg, userHeavyMatchers.exact, userHeavyMatchers.prefixes)
+                || (cleanSpec !== pkg && matchesPatternList(cleanSpec, userHeavyMatchers.exact, userHeavyMatchers.prefixes))
 
             // Default framework/runtime/utility allow-list unless user explicitly marked it as heavy.
             if (
@@ -1619,9 +1806,9 @@ export function analyzeBootLeaks(params: {
             }
 
             // Known non-tree-shakeable / heavy runtimes are always flagged regardless of named import syntax.
-            const isKnownHeavy = matchesPatternList(pkg, allHeavyExact, allHeavyPrefixes)
+            const isKnownHeavy = matchesPatternList(pkg, allHeavyExact, allHeavyPrefixes) || isUserHeavy
             if (isKnownHeavy) {
-                const estimatedBytes = estimateVendorBytes(repoRoot, pkg, vendorBytesCache)
+                const estimatedBytes = estimateVendorBytes(repoRoot, cleanSpec, vendorBytesCache)
                 const res = { heavy: true, estimatedBytes }
                 decisionCache.set(cacheKey, res)
                 return res
@@ -1635,7 +1822,7 @@ export function analyzeBootLeaks(params: {
                 return res
             }
 
-            const estimatedBytes = estimateVendorBytes(repoRoot, pkg, vendorBytesCache)
+            const estimatedBytes = estimateVendorBytes(repoRoot, cleanSpec, vendorBytesCache)
             const heavy = estimatedBytes >= entryThreshold
             const res = { heavy, estimatedBytes }
             decisionCache.set(cacheKey, res)
@@ -1727,7 +1914,7 @@ export function analyzeBootLeaks(params: {
                 if (!extMap) continue
                 for (const site of extMap.values()) {
                     if (entryAliased.length > 0 && findMatchingSpecifierPattern(site.spec, entryAliased)) continue
-                    if (inspectVendor(site.pkg, site.namedOnly).heavy) {
+                    if (inspectVendor(site.pkg, site.spec, site.namedOnly).heavy) {
                         heavySet.add(site.pkg)
                     }
                 }
@@ -1788,7 +1975,7 @@ export function analyzeBootLeaks(params: {
                             if (!reportedForbiddenVendors.has(matchedForbidden)) {
                                 reportedForbiddenVendors.add(matchedForbidden)
                                 const chain = buildChain(file, parent)
-                                const estimatedBytes = estimateVendorBytes(repoRoot, site.pkg, vendorBytesCache)
+                                const estimatedBytes = estimateVendorBytes(repoRoot, site.spec, vendorBytesCache)
                                 vendorLeaks.push({
                                     kind: 'forbidden-boot-import',
                                     entry,
@@ -1806,7 +1993,7 @@ export function analyzeBootLeaks(params: {
                     }
 
                     if (reportedVendors.has(site.pkg)) continue
-                    const verdict = inspectVendor(site.pkg, site.namedOnly)
+                    const verdict = inspectVendor(site.pkg, site.spec, site.namedOnly)
                     if (!verdict.heavy) continue
 
                     reportedVendors.add(site.pkg)

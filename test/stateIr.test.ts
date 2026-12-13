@@ -1371,6 +1371,130 @@ describe('Unified State IR (src/stateIr.ts)', () => {
                     via: 'mobx-computed',
                 }),
             ]))
+
+            // Pure getter-only MobX object (`data`) is classified as derived and NOT flagged in readOnlyEntities
+            const dataEnt = report.entities.find(e => e.id === 'mobx:src/store/bot.ts::data')
+            expect(dataEnt?.isDerived).toBe(true)
+            expect(report.readOnlyEntities.map(e => e.id)).not.toContain('mobx:src/store/bot.ts::data')
+        })
+
+        it('resolves local state object aliases (`const state = { ... }; create(state)`) and classifies getter-only MobX objects/facades as derived', () => {
+            const report = analyzeStateIr(files({
+                'src/lib/mobx.ts': `
+                    import { makeAutoObservable } from 'mobx'
+                    export function create<T extends object>(initial: T, _opts?: { persist?: string }): T {
+                        makeAutoObservable(initial)
+                        return initial
+                    }
+                `,
+                'src/models/scheduler.ts': `
+                    import { create } from '@/lib/mobx'
+
+                    const state = {
+                        lastAnalyzed: {} as Record<string, number>,
+                        progress: null as { symbol: string } | null,
+
+                        startProgress(symbol: string) {
+                            state.progress = { symbol }
+                        },
+
+                        clearProgress() {
+                            state.progress = null
+                        },
+
+                        markDone(symbol: string) {
+                            if (state.progress) {
+                                state.lastAnalyzed[symbol] = Date.now()
+                            }
+                        },
+                    }
+
+                    export const schedulerStore = create(state, { persist: 'scheduler-v1' })
+
+                    const derivedObj = {
+                        get activeSymbol() {
+                            return schedulerStore.progress?.symbol ?? ''
+                        },
+                    }
+                    export const schedulerView = create(derivedObj)
+
+                    export const readOnlyFacade = {
+                        get currentSymbol() {
+                            return schedulerView.activeSymbol
+                        },
+                    }
+
+                    function addEntry(_x: string) {}
+                    function findEntry(_x: string) { return null }
+
+                    export const actionFacade = {
+                        get currentSymbol() { return schedulerView.activeSymbol },
+                        openPanel: () => schedulerStore.startProgress('MSFT'),
+                        addEntry,
+                        findEntry,
+                    }
+                `,
+                'src/features/Market.tsx': `
+                    import { schedulerStore, readOnlyFacade, actionFacade } from '@/models/scheduler'
+
+                    export function Market() {
+                        const { progress } = schedulerStore
+                        const sym = readOnlyFacade.currentSymbol
+                        const hit = actionFacade.findEntry(sym)
+                        return (
+                            <button onClick={() => { schedulerStore.startProgress('AAPL'); schedulerStore.clearProgress(); actionFacade.openPanel(); actionFacade.addEntry('x') }}>
+                                {progress?.symbol ?? sym}{String(hit)}
+                            </button>
+                        )
+                    }
+                `,
+            }))
+
+            const byId = new Map(report.entities.map(e => [e.id, e]))
+            expect(byId.get('mobx:src/models/scheduler.ts::schedulerStore')?.isDerived).toBe(false)
+            expect(byId.get('mobx:src/models/scheduler.ts::schedulerView')?.isDerived).toBe(true)
+            expect(byId.get('mobx:src/models/scheduler.ts::readOnlyFacade')?.isDerived).toBe(true)
+            expect(byId.get('mobx:src/models/scheduler.ts::actionFacade')?.isDerived).toBe(false)
+
+            // Facade action methods (`openPanel`, `addEntry`) record writes; `findEntry` records a read
+            expect(report.writes.filter(w => w.entityId === 'mobx:src/models/scheduler.ts::actionFacade' && w.file === 'src/features/Market.tsx').length).toBeGreaterThanOrEqual(1)
+            expect(report.reads).toEqual(expect.arrayContaining([
+                expect.objectContaining({
+                    entityId: 'mobx:src/models/scheduler.ts::actionFacade',
+                    file: 'src/features/Market.tsx',
+                    fields: ['findEntry'],
+                }),
+            ]))
+
+            // Neither schedulerStore nor getter-only derived views appear as Never-Written
+            expect(report.readOnlyEntities).toEqual([])
+
+            // External method calls on schedulerStore are tracked as action writes
+            const externalWrites = report.writes.filter(
+                w => w.entityId === 'mobx:src/models/scheduler.ts::schedulerStore' && w.file === 'src/features/Market.tsx',
+            )
+            expect(externalWrites.length).toBeGreaterThanOrEqual(1)
+            expect(externalWrites.every(w => w.kind === 'action' && w.batched === true)).toBe(true)
+
+            // Internal self-reads (`if (state.progress)`) inside scheduler.ts do NOT count as consumer reads
+            const selfReads = report.reads.filter(
+                r => r.entityId === 'mobx:src/models/scheduler.ts::schedulerStore' && r.file === 'src/models/scheduler.ts',
+            )
+            expect(selfReads.every(r => r.kind === 'derived')).toBe(true)
+
+            // Derived edge from schedulerStore -> schedulerView via local object literal getter
+            expect(report.derivedEdges).toEqual(expect.arrayContaining([
+                expect.objectContaining({
+                    fromEntityId: 'mobx:src/models/scheduler.ts::schedulerStore',
+                    toEntityId: 'mobx:src/models/scheduler.ts::schedulerView',
+                    via: 'mobx-computed',
+                }),
+                expect.objectContaining({
+                    fromEntityId: 'mobx:src/models/scheduler.ts::schedulerView',
+                    toEntityId: 'mobx:src/models/scheduler.ts::readOnlyFacade',
+                    via: 'mobx-computed',
+                }),
+            ]))
         })
 
         it('discovers 1-hop factory wrappers across Zustand, Jotai, and Valtio without false positives on plain helpers', () => {

@@ -20,7 +20,6 @@ import type { ArchReport } from './rules'
 import type { TestPortabilityClass, TestPortabilityEntry, TestPortabilityReport } from './testPortability'
 import type { UntestedHotspot } from './untested'
 import { createResolver } from './graph'
-import { classifyFile } from './rules'
 
 export type KillSignalKind = 'rewrite-candidate' | 'local-replace' | 'watch'
 export type KillReadiness = 'ready' | 'needs-seed-tests' | 'high-coupling-tests'
@@ -237,7 +236,7 @@ export function detectKillSignals(
 ): KillSignalEntry[] {
     const byModule = new Map<string, string[]>()
     for (const f of report.graph.files) {
-        const mod = classifyFile(f, report.config).module
+        const mod = report.config.classifyFile(f).module
         let list = byModule.get(mod)
         if (!list) {
             list = []
@@ -949,7 +948,7 @@ export function distillModule(
             continue
         }
         if (scopeFiles.has(edge.to)) continue
-        const targetMod = classifyFile(edge.to, report.config).module
+        const targetMod = report.config.classifyFile(edge.to).module
         let acc = modEdgeMap.get(targetMod)
         if (!acc) {
             acc = { edgeCount: 0, illegalEdgeCount: 0, targets: new Set<string>() }

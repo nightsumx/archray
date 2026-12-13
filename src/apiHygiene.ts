@@ -9,7 +9,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import ts from 'typescript'
 import type { FunctionStateGraph } from './graph'
-import { createResolver } from './graph'
+import { createResolver } from './fileResolve'
 import { listTestFiles } from './lowSignalTests'
 import { hashContent, loadParseCache, saveParseCache } from './parseCache'
 

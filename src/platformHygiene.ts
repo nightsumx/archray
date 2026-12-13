@@ -631,11 +631,29 @@ const UI_COPY_JSX_ATTR_NAMES: ReadonlySet<string> = new Set([
     'aria-placeholder',
 ])
 
+const STRING_INSPECTION_METHODS: ReadonlySet<string> = new Set([
+    'startsWith',
+    'endsWith',
+    'includes',
+    'indexOf',
+    'lastIndexOf',
+    'replace',
+    'replaceAll',
+    'split',
+])
+
+const EQUALITY_OPERATOR_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([
+    ts.SyntaxKind.EqualsEqualsEqualsToken,
+    ts.SyntaxKind.ExclamationEqualsEqualsToken,
+    ts.SyntaxKind.EqualsEqualsToken,
+    ts.SyntaxKind.ExclamationEqualsToken,
+])
+
 function isPosixTmpPath(text: string): boolean {
     return text === '/tmp' || text.startsWith('/tmp/')
 }
 
-function isUiCopyOrExampleLiteral(node: ts.Node): boolean {
+function unwrapLiteralContext(node: ts.Node): ts.Node {
     let cur: ts.Node = node
     if (ts.isTemplateHead(cur) && cur.parent && ts.isTemplateExpression(cur.parent)) {
         cur = cur.parent
@@ -652,6 +670,45 @@ function isUiCopyOrExampleLiteral(node: ts.Node): boolean {
     ) {
         cur = cur.parent
     }
+    return cur
+}
+
+function isStringComparisonOrInspectionLiteral(node: ts.Node): boolean {
+    const cur = unwrapLiteralContext(node)
+    const parent = cur.parent
+    if (!parent) return false
+
+    if (
+        ts.isBinaryExpression(parent)
+        && EQUALITY_OPERATOR_KINDS.has(parent.operatorToken.kind)
+        && (parent.left === cur || parent.right === cur)
+    ) {
+        return true
+    }
+
+    if (ts.isCaseClause(parent) && parent.expression === cur) {
+        return true
+    }
+
+    if (ts.isCallExpression(parent) && parent.arguments.some(arg => arg === cur)) {
+        const callee = unwrapExpr(parent.expression)
+        let methodName: string | null = null
+        if (ts.isPropertyAccessExpression(callee)) {
+            methodName = callee.name.text
+        }
+        else if (ts.isElementAccessExpression(callee)) {
+            methodName = getStringLiteralValue(unwrapExpr(callee.argumentExpression))
+        }
+        if (methodName !== null && STRING_INSPECTION_METHODS.has(methodName)) {
+            return true
+        }
+    }
+
+    return false
+}
+
+function isUiCopyOrExampleLiteral(node: ts.Node): boolean {
+    let cur = unwrapLiteralContext(node)
     if (cur.parent && ts.isJsxExpression(cur.parent) && cur.parent.expression === cur) {
         cur = cur.parent
     }
@@ -3049,6 +3106,7 @@ function analyzeFile(
                     && !isInsideUrlContext(node)
                     && !isInsideTmpdirArrayLiteral(node)
                     && !isUiCopyOrExampleLiteral(node)
+                    && !isStringComparisonOrInspectionLiteral(node)
                 ) {
                     const preview = truncatePreview(ts.isTemplateHead(node) ? `${node.text}\${...}` : node.text)
                     out.push({

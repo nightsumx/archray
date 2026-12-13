@@ -380,6 +380,781 @@ export function createOverlay() {
 `)
         expect(report.findings).toEqual([])
     })
+
+    it('does NOT treat a UI visibility toggle close() with no resource teardown as a destructor, while still flagging real teardown close() like IMSocket', () => {
+        const uiToggleReport = scan(`
+export class HistoryStore {
+    open = false
+    private lastSnap = new Map<string, { hash: string; at: number }>()
+
+    record(path: string, hash: string) {
+        this.lastSnap.set(path, { hash, at: Date.now() })
+    }
+
+    openFor(_path: string) {
+        this.open = true
+    }
+
+    close() {
+        this.open = false
+    }
+}
+`)
+        expect(uiToggleReport.uncleanedResources).toBe(0)
+        expect(uiToggleReport.findings).toEqual([])
+
+        const imSocketReport = scan(`
+export class IMSocket {
+    private listeners = new Set<(msg: string) => void>()
+    private timer: ReturnType<typeof setTimeout> | null = null
+    private ws: { close: () => void } | null = null
+
+    on(fn: (msg: string) => void) {
+        this.listeners.add(fn)
+    }
+
+    close() {
+        if (this.timer) clearTimeout(this.timer)
+        this.ws?.close()
+    }
+}
+`)
+        expect(imSocketReport.uncleanedResources).toBe(1)
+        expect(imSocketReport.findings[0]).toMatchObject({
+            kind: 'uncleaned-resource',
+            owner: 'IMSocket',
+            resource: 'listeners',
+            teardownMethod: 'close',
+        })
+
+        const togglePlusDisposeReport = scan(`
+export class DrawerStore {
+    open = false
+    private items = new Map<string, number>()
+
+    track(id: string) {
+        this.items.set(id, 1)
+    }
+
+    close() {
+        this.open = false
+    }
+
+    dispose() {}
+}
+`)
+        expect(togglePlusDisposeReport.uncleanedResources).toBe(1)
+        expect(togglePlusDisposeReport.findings[0]).toMatchObject({
+            kind: 'uncleaned-resource',
+            owner: 'DrawerStore',
+            resource: 'items',
+            teardownMethod: 'dispose',
+        })
+    })
+
+    it('recognizes closure teardown draining disposers via .splice(0).reverse() and .splice(0, arr.length) (createContext regression)', () => {
+        const cleanReport = scan(`
+export function createContext(view: { onDestroy: (fn: () => void) => void }, events: { dispose: () => void }) {
+    const disposers: (() => void)[] = []
+    let disposed = false
+    const dispose = () => {
+        if (disposed) return
+        disposed = true
+        for (const fn of disposers.splice(0).reverse()) {
+            try { fn() } catch (err) { console.error(err) }
+        }
+        events.dispose()
+    }
+    view.onDestroy(dispose)
+    return { onDispose: (fn: () => void) => { disposers.push(fn) }, dispose }
+}
+
+export function createWithFunctionDispose() {
+    const cleanups: (() => void)[] = []
+    function dispose() {
+        for (const fn of cleanups.splice(0, cleanups.length)) fn()
+    }
+    return {
+        add(fn: () => void) { cleanups.push(fn) },
+        dispose,
+    }
+}
+
+export function createDirectSpliceDrain() {
+    const teardowns: (() => void)[] = []
+    const dispose = () => {
+        teardowns.splice(0)
+    }
+    return {
+        add(fn: () => void) { teardowns.push(fn) },
+        dispose,
+    }
+}
+`)
+        expect(cleanReport.findings).toEqual([])
+        expect(cleanReport.uncleanedResources).toBe(0)
+
+        const leakyReport = scan(`
+export function createLeakyContext() {
+    const disposers: (() => void)[] = []
+    const dispose = () => {
+        // forgot to drain disposers
+    }
+    return { onDispose: (fn: () => void) => { disposers.push(fn) }, dispose }
+}
+`)
+        expect(leakyReport.uncleanedResources).toBe(1)
+        expect(leakyReport.findings[0]).toMatchObject({
+            kind: 'uncleaned-resource',
+            owner: 'createLeakyContext',
+            resource: 'disposers',
+            teardownMethod: 'dispose',
+        })
+    })
+
+    it('suppresses symmetric removeEventListener in paired ws.onclose / cleanup handlers while still flagging IMSocket.listeners and unisolated fanout', () => {
+        const imSocketReport = scan(`
+export class IMSocket {
+    private listeners = new Set<(msg: string) => void>()
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    private ws: WebSocket | null = null
+    private closed = false
+
+    connect() {
+        const ws = new WebSocket('wss://example.com')
+        this.ws = ws
+        const visible = () => {}
+        ws.onopen = () => {
+            document.addEventListener('visibilitychange', visible)
+        }
+        ws.onclose = () => {
+            document.removeEventListener('visibilitychange', visible)
+        }
+        ws.onmessage = (e) => {
+            for (const fn of this.listeners) fn(String(e.data))
+        }
+    }
+
+    on(fn: (msg: string) => void) {
+        this.listeners.add(fn)
+    }
+
+    close() {
+        this.closed = true
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+        this.ws?.close()
+    }
+}
+`)
+        expect(imSocketReport.findings.some(f => f.resource === 'document:visibilitychange')).toBe(false)
+        expect(imSocketReport.uncleanedResources).toBe(1)
+        expect(imSocketReport.findings.find(f => f.kind === 'uncleaned-resource')).toMatchObject({
+            kind: 'uncleaned-resource',
+            owner: 'IMSocket',
+            resource: 'listeners',
+            teardownMethod: 'close',
+        })
+        expect(imSocketReport.unisolatedFanouts).toBe(1)
+        expect(imSocketReport.findings.find(f => f.kind === 'unisolated-fanout')).toMatchObject({
+            kind: 'unisolated-fanout',
+            resource: 'listeners',
+        })
+
+        const pairedMethodsReport = scan(`
+export class PairedSocket {
+    private ws: { onclose?: () => void; close: () => void } | null = null
+
+    connect() {
+        document.addEventListener('visibilitychange', this.onVis)
+        window.addEventListener('online', this.onOnline)
+        window.addEventListener('offline', this.onOffline)
+        if (this.ws) {
+            this.ws.onclose = () => this.detachOnline()
+        }
+    }
+
+    private onVis = () => {}
+    private onOnline = () => {}
+    private onOffline = () => {}
+
+    private detachOnline() {
+        window.removeEventListener('online', this.onOnline)
+    }
+
+    disconnect() {
+        document.removeEventListener('visibilitychange', this.onVis)
+    }
+
+    close() {
+        this.ws?.close()
+    }
+}
+`)
+        // document:visibilitychange removed in disconnect(), window:online removed via ws.onclose -> detachOnline(),
+        // while window:offline is genuinely leaked!
+        expect(pairedMethodsReport.uncleanedResources).toBe(1)
+        expect(pairedMethodsReport.findings[0]).toMatchObject({
+            kind: 'uncleaned-resource',
+            owner: 'PairedSocket',
+            resource: 'window:offline',
+            teardownMethod: 'close',
+        })
+    })
+
+    it('suppresses listeners on owned DOM subtree nodes when teardown detaches the DOM root, while still flagging global and passed-in external targets', () => {
+        const cleanEditorView = scan(`
+export class EditorView {
+    dom: HTMLElement
+    contentDOM: HTMLElement
+    scrollDOM: HTMLElement
+
+    constructor() {
+        this.dom = document.createElement('div')
+        this.scrollDOM = document.createElement('div')
+        this.contentDOM = document.createElement('div')
+        this.dom.appendChild(this.scrollDOM)
+        this.scrollDOM.appendChild(this.contentDOM)
+
+        this.contentDOM.addEventListener('keydown', this.onKey)
+        this.scrollDOM.addEventListener('scroll', this.onScroll)
+        this.dom.addEventListener('mousedown', this.onMouse)
+    }
+
+    private onKey = () => {}
+    private onScroll = () => {}
+    private onMouse = () => {}
+
+    destroy() {
+        this.dom.remove()
+    }
+}
+
+export class ReplaceChildrenView {
+    private root = document.createElement('section')
+    private inner = document.createElement('div')
+
+    constructor() {
+        this.root.appendChild(this.inner)
+        this.inner.addEventListener('click', () => {})
+    }
+
+    destroy() {
+        this.root.replaceChildren()
+    }
+}
+
+export class RemoveChildView {
+    private root = document.createElement('div')
+    private child = document.createElement('span')
+
+    constructor(parent: HTMLElement) {
+        this.root.appendChild(this.child)
+        parent.appendChild(this.root)
+        this.child.addEventListener('pointerdown', () => {})
+    }
+
+    destroy() {
+        this.root.parentNode?.removeChild(this.root)
+    }
+}
+`)
+        expect(cleanEditorView.findings).toEqual([])
+        expect(cleanEditorView.uncleanedResources).toBe(0)
+
+        const externalLeaks = scan(`
+declare const ipcRenderer: { addEventListener: (ev: string, fn: () => void) => void }
+declare const visualViewport: { addEventListener: (ev: string, fn: () => void) => void }
+
+export class LeakyView {
+    private dom = document.createElement('div')
+    private contentDOM = document.createElement('div')
+    private parent: HTMLElement
+    private mq: MediaQueryList
+
+    constructor(parent: HTMLElement) {
+        this.parent = parent
+        this.mq = window.matchMedia('(prefers-color-scheme: dark)')
+        this.contentDOM.addEventListener('keydown', () => {})
+        window.addEventListener('resize', () => {})
+        document.addEventListener('selectionchange', () => {})
+        document.body.addEventListener('click', () => {})
+        this.dom.ownerDocument.addEventListener('copy', () => {})
+        this.parent.addEventListener('scroll', () => {})
+        this.mq.addEventListener('change', () => {})
+        visualViewport.addEventListener('resize', () => {})
+        ipcRenderer.addEventListener('msg', () => {})
+    }
+
+    destroy() {
+        this.dom.remove()
+    }
+}
+
+export class UnremovedDomView {
+    private dom = document.createElement('div')
+
+    constructor() {
+        this.dom.addEventListener('click', () => {})
+    }
+
+    destroy() {
+        // forgot this.dom.remove()
+    }
+}
+`)
+        expect(externalLeaks.findings.map(f => `${f.owner}:${f.resource}`).sort()).toEqual([
+            'LeakyView:document.body:click',
+            'LeakyView:document:selectionchange',
+            'LeakyView:ipcRenderer:msg',
+            'LeakyView:ownerDocument:copy',
+            'LeakyView:this.mq:change',
+            'LeakyView:this.parent:scroll',
+            'LeakyView:visualViewport:resize',
+            'LeakyView:window:resize',
+            'UnremovedDomView:this.dom:click',
+        ])
+    })
+
+    it('does NOT misclassify event-listener arrays as Disposer arrays while still flagging genuine disposer arrays', () => {
+        const listenerArraysReport = scan(`
+export class EditorView {
+    private readonly transactionListeners: ((tr: unknown, view: EditorView) => void)[] = []
+    private changeCallbacks: Array<(v: number) => void> = []
+    private eventHandlers: Array<(e: Event) => void> = []
+    private subscribers: Array<() => void> = []
+    private dom = document.createElement('div')
+
+    addTransactionListener(fn: (tr: unknown, view: EditorView) => void) {
+        this.transactionListeners.push(fn)
+    }
+
+    onChange(cb: (v: number) => void) {
+        this.changeCallbacks.push(cb)
+        this.eventHandlers.push(() => {})
+        this.subscribers.push(() => {})
+    }
+
+    destroy() {
+        this.dom.remove()
+    }
+}
+`)
+        expect(listenerArraysReport.findings).toEqual([])
+        expect(listenerArraysReport.uncleanedResources).toBe(0)
+
+        const realDisposerArraysReport = scan(`
+export class ResourceHost {
+    private destroyListeners: (() => void)[] = []
+    private disposeListeners: (() => void)[] = []
+    private cleanupListeners: (() => void)[] = []
+    private offFns: (() => void)[] = []
+    private subs: (() => void)[] = []
+
+    init(store: { subscribe: (fn: () => void) => () => void }) {
+        this.destroyListeners.push(() => {})
+        this.disposeListeners.push(() => {})
+        this.cleanupListeners.push(() => {})
+        this.offFns.push(() => {})
+        this.subs.push(store.subscribe(() => {}))
+    }
+
+    destroy() {
+        // forgot to drain all disposer arrays
+    }
+}
+`)
+        expect(realDisposerArraysReport.uncleanedResources).toBe(5)
+        expect(realDisposerArraysReport.findings.map(f => f.resource).sort()).toEqual([
+            'cleanupListeners',
+            'destroyListeners',
+            'disposeListeners',
+            'offFns',
+            'subs',
+        ])
+    })
+
+    it('drains all disposer arrays in multi-spread array literals and chained .concat() while still flagging non-drained spreads', () => {
+        const cleanReport = scan(`
+export class DiffEditor {
+    private cleanups: (() => void)[] = []
+    private paneCleanups: (() => void)[] = []
+
+    mount() {
+        this.cleanups.push(() => {})
+        this.paneCleanups.push(() => {})
+    }
+
+    destroy() {
+        for (const fn of [...this.paneCleanups, ...this.cleanups]) fn()
+        this.paneCleanups = []
+        this.cleanups = []
+    }
+}
+
+export class ConcatAndForEachHost {
+    private disposersA: { dispose: () => void }[] = []
+    private disposersB: { dispose: () => void }[] = []
+    private cleanupsC: { cleanup: () => void }[] = []
+    private cleanupsD: (() => void)[] = []
+    private cleanupsE: (() => void)[] = []
+
+    init() {
+        this.disposersA.push({ dispose: () => {} })
+        this.disposersB.push({ dispose: () => {} })
+        this.cleanupsC.push({ cleanup: () => {} })
+        this.cleanupsD.push(() => {})
+        this.cleanupsE.push(() => {})
+    }
+
+    dispose() {
+        for (const d of this.disposersA.concat(this.disposersB)) d.dispose()
+        ;[...this.cleanupsC].forEach(c => c.cleanup())
+        const combined = [...this.cleanupsD, ...this.cleanupsE]
+        combined.forEach(fn => fn())
+    }
+}
+
+export function createMultiSpreadFactory() {
+    const paneCleanups: (() => void)[] = []
+    const cleanups: (() => void)[] = []
+    return {
+        setup() {
+            paneCleanups.push(() => {})
+            cleanups.push(() => {})
+        },
+        destroy() {
+            for (const fn of [...paneCleanups, ...cleanups]) fn()
+        },
+    }
+}
+`)
+        expect(cleanReport.uncleanedResources).toBe(0)
+        expect(cleanReport.findings).toEqual([])
+
+        const leakyReport = scan(`
+export class NonInvokedMultiSpread {
+    private cleanups: (() => void)[] = []
+    private paneCleanups: (() => void)[] = []
+
+    mount() {
+        this.cleanups.push(() => {})
+        this.paneCleanups.push(() => {})
+    }
+
+    destroy() {
+        for (const fn of [...this.paneCleanups, ...this.cleanups]) {
+            console.log(fn)
+        }
+        this.paneCleanups = []
+        this.cleanups = []
+    }
+}
+
+export class PartialSpread {
+    private cleanups: (() => void)[] = []
+    private paneCleanups: (() => void)[] = []
+
+    mount() {
+        this.cleanups.push(() => {})
+        this.paneCleanups.push(() => {})
+    }
+
+    destroy() {
+        for (const fn of [...this.paneCleanups]) fn()
+    }
+}
+`)
+        expect(leakyReport.uncleanedResources).toBe(3)
+        expect(leakyReport.findings.map(f => `${f.owner}:${f.resource}`).sort()).toEqual([
+            'NonInvokedMultiSpread:cleanups',
+            'NonInvokedMultiSpread:paneCleanups',
+            'PartialSpread:cleanups',
+        ])
+    })
+
+    it('exempts self-removing transient drag/gesture listeners and { once: true } while still flagging long-lived or incomplete listeners', () => {
+        const cleanReport = scan(`
+export class DiffEditorSash {
+    private dom = document.createElement('div')
+    private sash = document.createElement('div')
+
+    constructor() {
+        this.dom.appendChild(this.sash)
+        this.sash.addEventListener('pointerdown', () => {
+            const move = (_ev: PointerEvent) => {}
+            const up = () => {
+                window.removeEventListener('pointermove', move)
+                window.removeEventListener('pointerup', up)
+            }
+            window.addEventListener('pointermove', move)
+            window.addEventListener('pointerup', up)
+        })
+        window.addEventListener('focus', () => {}, { once: true })
+    }
+
+    destroy() {
+        this.dom.remove()
+    }
+}
+
+export class DragHandle {
+    private dom = document.createElement('div')
+
+    beginDrag() {
+        const move = (_ev: MouseEvent) => {}
+        const up = () => {
+            document.removeEventListener('mousemove', move)
+            document.removeEventListener('mouseup', up)
+        }
+        document.addEventListener('mousemove', move)
+        document.addEventListener('mouseup', up)
+    }
+
+    beginTouchDrag() {
+        function move(_ev: TouchEvent) {}
+        function end() {
+            document.removeEventListener('touchmove', move)
+            document.removeEventListener('touchend', end)
+        }
+        document.addEventListener('touchmove', move)
+        document.addEventListener('touchend', end)
+    }
+
+    beginOnceUpDrag() {
+        const move = (_ev: PointerEvent) => {}
+        const finish = () => {
+            document.removeEventListener('pointermove', move)
+        }
+        document.addEventListener('pointermove', move)
+        document.addEventListener('pointerup', finish, { once: true })
+    }
+
+    destroy() {
+        this.dom.remove()
+    }
+}
+`)
+        expect(cleanReport.uncleanedResources).toBe(0)
+        expect(cleanReport.findings).toEqual([])
+
+        const leakyReport = scan(`
+export class LeakyListeners {
+    private dom = document.createElement('div')
+    private onResize = () => {}
+    private onGlobalMove = () => {}
+
+    constructor() {
+        window.addEventListener('resize', this.onResize)
+        document.addEventListener('pointermove', this.onGlobalMove)
+    }
+
+    beginValidDrag() {
+        const move = () => {}
+        const up = () => {
+            document.removeEventListener('pointermove', move)
+            document.removeEventListener('pointerup', up)
+        }
+        document.addEventListener('pointermove', move)
+        document.addEventListener('pointerup', up)
+    }
+
+    beginBrokenDrag() {
+        const move = () => {}
+        const up = () => {
+            window.removeEventListener('pointermove', move)
+            // forgot window.removeEventListener('pointerup', up)
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', up)
+    }
+
+    beginWrongTargetDrag() {
+        const move = () => {}
+        const up = () => {
+            document.removeEventListener('mousemove', move)
+            window.removeEventListener('mouseup', up)
+        }
+        window.addEventListener('mousemove', move)
+        window.addEventListener('mouseup', up)
+    }
+
+    destroy() {
+        this.dom.remove()
+    }
+}
+`)
+        expect(leakyReport.uncleanedResources).toBe(4)
+        expect(leakyReport.findings.map(f => f.resource).sort()).toEqual([
+            'document:pointermove',
+            'window:mousemove',
+            'window:pointerup',
+            'window:resize',
+        ])
+    })
+
+    it('traces cleanup inside disposer closures pushed into drained disposer arrays and still flags when undrained', () => {
+        const cleanReport = scan(`
+interface IDisposable { dispose(): void }
+declare class Disposable {
+    protected _register<T extends IDisposable>(d: T): T
+    dispose(): void
+}
+
+export class StickyLineCandidateProvider {
+    private _soon: ReturnType<typeof setTimeout> | null = null
+    private _session: IDisposable[] = []
+
+    private _readConfiguration(ed: { onDidChangeModelContent: (fn: () => void) => IDisposable }) {
+        this._session.push(
+            ed.onDidChangeModelContent(() => this._updateSoon()),
+            { dispose: () => { if (this._soon) clearTimeout(this._soon); this._soon = null } },
+        )
+    }
+
+    private _updateSoon() {
+        if (this._soon) clearTimeout(this._soon)
+        this._soon = setTimeout(() => { this._soon = null }, 50)
+    }
+
+    dispose(): void {
+        for (const d of this._session) d.dispose()
+        this._session = []
+    }
+}
+
+export class MethodShorthandAndArrowSession {
+    private _t1: ReturnType<typeof setTimeout> | null = null
+    private _t2: ReturnType<typeof setTimeout> | null = null
+    private _sessionObjs: IDisposable[] = []
+    private _sessionFns: (() => void)[] = []
+
+    start() {
+        this._t1 = setTimeout(() => {}, 10)
+        this._t2 = setTimeout(() => {}, 20)
+        this._sessionObjs.push({
+            dispose() {
+                if (this._t1) clearTimeout(this._t1)
+            },
+        })
+        this._sessionFns.push(() => {
+            if (this._t2) clearTimeout(this._t2)
+        })
+    }
+
+    dispose() {
+        for (const d of this._sessionObjs) d.dispose()
+        for (const fn of this._sessionFns) fn()
+    }
+}
+
+export class LocalRegisterHelper {
+    private _disposables: IDisposable[] = []
+    private _timer: ReturnType<typeof setTimeout> | null = null
+
+    private _register<T extends IDisposable>(d: T): T {
+        this._disposables.push(d)
+        return d
+    }
+
+    init() {
+        this._timer = setTimeout(() => {}, 100)
+        this._register({ dispose: () => { if (this._timer) clearTimeout(this._timer) } })
+    }
+
+    dispose() {
+        for (const d of this._disposables) d.dispose()
+    }
+}
+
+export class SubclassRegisterHelper extends Disposable {
+    private _timer: ReturnType<typeof setTimeout> | null = null
+
+    init() {
+        this._timer = setTimeout(() => {}, 100)
+        this._register({ dispose: () => { if (this._timer) clearTimeout(this._timer) } })
+    }
+
+    override dispose() {
+        super.dispose()
+    }
+}
+
+export function createClosureDisposerFactory() {
+    const cleanups: (() => void)[] = []
+    let timer: ReturnType<typeof setTimeout> | null = null
+    cleanups.push(() => { if (timer) clearTimeout(timer) })
+    return {
+        start() {
+            timer = setTimeout(() => {}, 50)
+        },
+        dispose() {
+            for (const fn of cleanups) fn()
+        },
+    }
+}
+`)
+        expect(cleanReport.uncleanedResources).toBe(0)
+        expect(cleanReport.findings).toEqual([])
+
+        const leakyReport = scan(`
+interface IDisposable { dispose(): void }
+declare class Disposable {
+    protected _register<T extends IDisposable>(d: T): T
+    dispose(): void
+}
+
+export class UndrainedSession {
+    private _soon: ReturnType<typeof setTimeout> | null = null
+    private _session: IDisposable[] = []
+
+    setup() {
+        this._soon = setTimeout(() => {}, 50)
+        this._session.push({
+            dispose: () => { if (this._soon) clearTimeout(this._soon); this._soon = null },
+        })
+    }
+
+    dispose() {
+        // forgot to drain this._session before clearing the reference
+        this._session = []
+    }
+}
+
+export class UndrainedArrowSession {
+    private _soon: ReturnType<typeof setTimeout> | null = null
+    private _session: (() => void)[] = []
+
+    setup() {
+        this._soon = setTimeout(() => {}, 50)
+        this._session.push(() => { if (this._soon) clearTimeout(this._soon) })
+    }
+
+    dispose() {
+        // forgot to invoke callbacks in this._session
+    }
+}
+
+export class MissingSuperDispose extends Disposable {
+    private _timer: ReturnType<typeof setTimeout> | null = null
+
+    init() {
+        this._timer = setTimeout(() => {}, 100)
+        this._register({ dispose: () => { if (this._timer) clearTimeout(this._timer) } })
+    }
+
+    override dispose() {
+        // forgot super.dispose()
+    }
+}
+`)
+        expect(leakyReport.uncleanedResources).toBe(4)
+        expect(leakyReport.findings.map(f => `${f.owner}:${f.resource}`).sort()).toEqual([
+            'MissingSuperDispose:_timer',
+            'UndrainedArrowSession:_soon',
+            'UndrainedSession:_session',
+            'UndrainedSession:_soon',
+        ])
+    })
 })
 
 describe('analyzeLifecycleLeaks — poisoned in-flight gate', () => {
@@ -598,6 +1373,197 @@ export class SyncOrLocal {
 }
 `)
         expect(report.findings).toEqual([])
+    })
+
+    it('abstains on pre-cleared deferred Promise gate in Delayer while still catching genuine poisoned gates', () => {
+        const delayerReport = scan(`
+class CancellationError extends Error {}
+
+export class Delayer<T> {
+    private timeout: ReturnType<typeof setTimeout> | null = null
+    private completionPromise: Promise<T> | null = null
+    private doResolve: ((value?: unknown) => void) | null = null
+    private doReject: ((err: unknown) => void) | null = null
+    private task: (() => T | Promise<T>) | null = null
+
+    trigger(task: () => T | Promise<T>, delay = 0): Promise<T> {
+        this.task = task
+        this.cancelTimeout()
+        if (!this.completionPromise) {
+            this.completionPromise = new Promise<void>((resolve, reject) => {
+                this.doResolve = resolve
+                this.doReject = reject
+            }).then(() => {
+                this.completionPromise = null
+                this.doResolve = null
+                if (this.task) {
+                    const t = this.task
+                    this.task = null
+                    return t()
+                }
+                return undefined as T
+            })
+        }
+        this.timeout = setTimeout(() => {
+            this.timeout = null
+            this.doResolve?.(null)
+        }, delay)
+        return this.completionPromise
+    }
+
+    cancel(): void {
+        this.cancelTimeout()
+        if (this.completionPromise) {
+            this.doReject?.(new CancellationError())
+            this.completionPromise.catch(() => {})
+            this.completionPromise = null
+        }
+    }
+
+    private cancelTimeout(): void {
+        if (this.timeout !== null) {
+            clearTimeout(this.timeout)
+            this.timeout = null
+        }
+    }
+
+    dispose(): void {
+        this.cancel()
+    }
+}
+
+export function createDeferredGate<T>() {
+    let completionPromise: Promise<T> | null = null
+    let doResolve: ((value?: unknown) => void) | null = null
+    let doReject: ((err: unknown) => void) | null = null
+
+    function trigger(task: () => T | Promise<T>): Promise<T> {
+        if (!completionPromise) {
+            completionPromise = new Promise<void>((resolve, reject) => {
+                doResolve = resolve
+                doReject = reject
+            }).then(() => {
+                completionPromise = null
+                doResolve = null
+                return task()
+            })
+        }
+        return completionPromise
+    }
+
+    function cancel() {
+        if (completionPromise) {
+            doReject?.(new CancellationError())
+            completionPromise.catch(() => {})
+            completionPromise = null
+        }
+    }
+
+    return { trigger, cancel }
+}
+`)
+        expect(delayerReport.findings).toEqual([])
+        expect(delayerReport.poisonedGates).toBe(0)
+
+        const genuinePoisonedReport = scan(`
+declare function addDb(row: object): Promise<string>
+let creatingTopicPromise: Promise<string> | null = null
+
+export function ensureTopic() {
+    if (!creatingTopicPromise) {
+        creatingTopicPromise = addDb({ title: 'New' }).then((id) => {
+            creatingTopicPromise = null
+            return id
+        })
+    }
+    return creatingTopicPromise
+}
+
+export class HoverFeature {
+    private mousePending = false
+
+    async showHover() {
+        if (this.mousePending) return
+        this.mousePending = true
+        await Promise.resolve()
+        this.mousePending = false
+    }
+}
+
+export class TsProject {
+    private loading = false
+
+    async load() {
+        if (this.loading) return
+        this.loading = true
+        await Promise.resolve()
+        this.loading = false
+    }
+}
+
+export class SyncStore {
+    private syncing = false
+
+    async sync() {
+        if (this.syncing) return
+        this.syncing = true
+        await Promise.resolve()
+        this.syncing = false
+    }
+}
+
+export class BrokenDelayerAfterCall {
+    private completionPromise: Promise<void> | null = null
+    private doReject: ((err: unknown) => void) | null = null
+    private task: (() => void) | null = null
+
+    trigger() {
+        this.completionPromise = new Promise<void>((_resolve, reject) => {
+            this.doReject = reject
+        }).then(() => {
+            this.task?.()
+            this.completionPromise = null
+        })
+        return this.completionPromise
+    }
+
+    cancel() {
+        this.doReject?.(new Error('cancel'))
+        this.completionPromise = null
+    }
+}
+
+export class BrokenDelayerMissingCancelClear {
+    private completionPromise: Promise<void> | null = null
+    private doReject: ((err: unknown) => void) | null = null
+
+    trigger() {
+        this.completionPromise = new Promise<void>((_resolve, reject) => {
+            this.doReject = reject
+        }).then(() => {
+            this.completionPromise = null
+        })
+        return this.completionPromise
+    }
+
+    cancel() {
+        this.doReject?.(new Error('cancel'))
+        // forgot this.completionPromise = null
+    }
+}
+`)
+        expect(genuinePoisonedReport.findings.map(f => ({
+            kind: f.kind,
+            owner: f.owner,
+            resource: f.resource,
+        }))).toEqual([
+            { kind: 'poisoned-inflight-gate', owner: 'ensureTopic', resource: 'creatingTopicPromise' },
+            { kind: 'poisoned-inflight-gate', owner: 'HoverFeature.showHover', resource: 'mousePending' },
+            { kind: 'poisoned-bool-lock', owner: 'TsProject.load', resource: 'loading' },
+            { kind: 'poisoned-bool-lock', owner: 'SyncStore.sync', resource: 'syncing' },
+            { kind: 'poisoned-inflight-gate', owner: 'BrokenDelayerAfterCall.trigger', resource: 'completionPromise' },
+            { kind: 'poisoned-inflight-gate', owner: 'BrokenDelayerMissingCancelClear.trigger', resource: 'completionPromise' },
+        ])
     })
 })
 
@@ -1353,5 +2319,89 @@ export class AllSix {
         expect(allSix.floatingThens).toBe(1)
         expect(allSix.poisonedPromiseMaps).toBe(1)
         expect(allSix.findings).toHaveLength(6)
+    })
+
+    it('treats .catch(() => {}).then(... map.delete(...)) and 2-arg .then(ok, err) eviction chains as safe, while still catching un-evicted rejections', () => {
+        const safeReport = scan(`
+export class FolderStore {
+    private chains = new Map<string, Promise<unknown>>()
+    private inlineCache = new Map<string, Promise<unknown>>()
+    private twoArgCache = new Map<string, Promise<unknown>>()
+
+    private chain<T>(path: string, fn: () => Promise<T>): Promise<T> {
+        const prev = this.chains.get(path) ?? Promise.resolve()
+        const next = prev.catch(() => {}).then(fn)
+        this.chains.set(path, next)
+        void next.catch(() => {}).then(() => { if (this.chains.get(path) === next) this.chains.delete(path) })
+        return next
+    }
+
+    loadInline(key: string) {
+        const work = fetch(key).catch(() => null).then((res) => {
+            this.inlineCache.delete(key)
+            return res
+        })
+        this.inlineCache.set(key, work)
+        return work
+    }
+
+    loadTwoArg(key: string) {
+        const p = fetch(key)
+        this.twoArgCache.set(key, p)
+        void p.then(
+            () => {},
+            () => {},
+        ).then(() => {
+            if (this.twoArgCache.get(key) === p) this.twoArgCache.delete(key)
+        })
+        return p
+    }
+}
+`)
+        expect(safeReport.poisonedPromiseMaps).toBe(0)
+        expect(safeReport.byKind['poisoned-promise-map']).toBe(0)
+
+        const poisonedReport = scan(`
+export class BrokenCache {
+    private bare = new Map<string, Promise<Response>>()
+    private thenOnly = new Map<string, Promise<Response>>()
+    private rethrowThen = new Map<string, Promise<Response>>()
+    private catchNoDelete = new Map<string, Promise<Response>>()
+
+    loadBare(k: string) {
+        const p = fetch(k)
+        this.bare.set(k, p)
+        return p
+    }
+
+    loadThenOnly(k: string) {
+        const p = fetch(k)
+        this.thenOnly.set(k, p)
+        void p.then(() => { this.thenOnly.delete(k) })
+        return p
+    }
+
+    loadRethrowThen(k: string) {
+        const p = fetch(k)
+        this.rethrowThen.set(k, p)
+        void p.catch((err) => { throw err }).then(() => { this.rethrowThen.delete(k) })
+        return p
+    }
+
+    loadCatchNoDelete(k: string) {
+        const p = fetch(k)
+        this.catchNoDelete.set(k, p)
+        void p.catch(() => {})
+        return p
+    }
+}
+`)
+        expect(poisonedReport.poisonedPromiseMaps).toBe(4)
+        expect(poisonedReport.byKind['poisoned-promise-map']).toBe(4)
+        expect(
+            poisonedReport.findings
+                .filter(f => f.kind === 'poisoned-promise-map')
+                .map(f => f.resource),
+        ).toEqual(['bare', 'thenOnly', 'rethrowThen', 'catchNoDelete'])
     })
 })

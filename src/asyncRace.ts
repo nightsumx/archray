@@ -594,107 +594,263 @@ function isThrowIfAbortedCall(expr: ts.Expression): boolean {
     return name === 'throwIfAborted'
 }
 
+/** Recognizes VS Code / Monaco `CancellationToken` `.isCancellationRequested` checks. */
+function isCancellationRequestedAccess(expr: ts.Expression): boolean {
+    const u = unwrapExpr(expr)
+    return ts.isPropertyAccessExpression(u) && u.name.text === 'isCancellationRequested'
+}
+
 /**
- * Checks whether an expression checks a guard field, `.aborted`, a snapshot variable,
- * a guard helper method, a local guard closure, or a pre-await identity token.
+ * Extracts a container state field from a chained assignment expression, e.g.
+ * `this._currentRequestCts = new CancellationTokenSource()` -> `'_currentRequestCts'`.
  */
-function exprChecksGuard(
-    expr: ts.Node,
-    ctx: {
-        containerKind: ContainerKind
-        guardFields: ReadonlySet<string>
-        guardHelperMethods: ReadonlySet<string>
-        snapshotVars?: ReadonlySet<string>
-        localGuardFns?: ReadonlySet<string>
-        tokenComparisons?: ReadonlyMap<string, string> // localVar -> fieldName
-        shadowedLocals?: ReadonlySet<string>
-    },
-): boolean {
-    let found = false
-    walkSameFunction(expr, (n) => {
-        if (found) return false
+function extractAssignedStateField(
+    expr: ts.Expression,
+    containerKind: ContainerKind,
+    stateFields: ReadonlySet<string>,
+    shadowedLocals?: ReadonlySet<string>,
+): string | null {
+    let cur = unwrapExpr(expr)
+    while (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const lhsField = isStateRefForContainer(cur.left, containerKind, stateFields, shadowedLocals)
+        if (lhsField) return lhsField
+        cur = unwrapExpr(cur.right)
+    }
+    return null
+}
 
-        // 1. Direct guard field read (`this.closed`, `this.epoch`, module `disposed`)
-        if (ts.isExpression(n)) {
-            const ref = isStateRefForContainer(n, ctx.containerKind, ctx.guardFields, ctx.shadowedLocals)
-            if (ref && ctx.guardFields.has(ref)) {
-                found = true
-                return false
+function canonicalAccessChain(expr: ts.Expression): string | null {
+    const u = unwrapExpr(expr)
+    if (u.kind === ts.SyntaxKind.ThisKeyword) return 'this'
+    if (ts.isIdentifier(u)) return u.text
+    if (ts.isPropertyAccessExpression(u)) {
+        const base = canonicalAccessChain(u.expression)
+        if (!base) return null
+        return `${base}.${u.name.text}`
+    }
+    return null
+}
+
+/**
+ * Canonicalizes a pure snapshot expression captured before `await` so post-`await`
+ * comparisons like `modelVersionId !== model.getVersionId()` or `v !== doc.version`
+ * are recognized as valid stale-write guards.
+ */
+function canonicalSnapshotExpr(expr: ts.Expression): string | null {
+    const u = unwrapExpr(expr)
+    if (ts.isCallExpression(u) && u.arguments.length === 0) {
+        const callee = unwrapExpr(u.expression)
+        if (ts.isPropertyAccessExpression(callee)) {
+            const chain = canonicalAccessChain(callee)
+            if (!chain) return null
+            if (chain === 'Date.now' || chain === 'performance.now' || chain === 'Math.random') return null
+            return `call:${chain}()`
+        }
+        if (ts.isIdentifier(callee) && /(?:version|revision|epoch|seq|gen|generation|snapshot|state|token|current|model)/i.test(callee.text)) {
+            return `call:${callee.text}()`
+        }
+        return null
+    }
+    if (ts.isPropertyAccessExpression(u) && !isThisRef(u.expression)) {
+        const chain = canonicalAccessChain(u)
+        if (!chain) return null
+        return `prop:${chain}`
+    }
+    return null
+}
+
+type GuardPolarity = 'none' | 'any' | 'stale' | 'fresh'
+
+interface TokenRef {
+    field: string
+    capturedAtAwait: number
+}
+
+interface SnapshotExprRef {
+    key: string
+    capturedAtAwait: number
+}
+
+function flipGuardPolarity(p: GuardPolarity): GuardPolarity {
+    if (p === 'stale') return 'fresh'
+    if (p === 'fresh') return 'stale'
+    return p
+}
+
+function combineGuardPolarity(a: GuardPolarity, b: GuardPolarity): GuardPolarity {
+    if (a === 'any' || b === 'any') return 'any'
+    if (a === 'none') return b
+    if (b === 'none') return a
+    if (a === b) return a
+    return 'any'
+}
+
+interface GuardExprContext {
+    containerKind: ContainerKind
+    guardFields: ReadonlySet<string>
+    guardHelperMethods: ReadonlySet<string>
+    snapshotVars?: ReadonlySet<string>
+    localGuardFns?: ReadonlySet<string>
+    tokenComparisons?: ReadonlyMap<string, TokenRef> // localVar -> { field, capturedAtAwait }
+    snapshotExprs?: ReadonlyMap<string, SnapshotExprRef> // localVar -> { key, capturedAtAwait }
+    awaitCount?: number
+    ignoreAwaitCount?: boolean
+    shadowedLocals?: ReadonlySet<string>
+}
+
+function isEqualityMismatchOp(op: ts.SyntaxKind): boolean {
+    return op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+}
+
+/**
+ * Evaluates whether an expression checks a guard and with what polarity:
+ * - `'stale'`: truthy when cancelled/stale (`token.isCancellationRequested`, `tok !== this._cts`, `ver !== model.getVersionId()`)
+ * - `'fresh'`: truthy when still current (`!token.isCancellationRequested`, `tok === this._cts`, `ver === model.getVersionId()`)
+ * - `'any'`: general guard expression (`this.closed`, `ep !== this.epoch`, `signal.aborted`, `this.isStale()`)
+ * - `'none'`: not a guard expression
+ */
+function exprGuardPolarity(expr: ts.Node, ctx: GuardExprContext): GuardPolarity {
+    const evalNode = (node: ts.Node): GuardPolarity => {
+        if (ts.isTypeNode(node)) return 'none'
+        const u = ts.isExpression(node) ? unwrapExpr(node) : node
+
+        // Negation flips stale <-> fresh
+        if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.ExclamationToken) {
+            return flipGuardPolarity(evalNode(u.operand))
+        }
+
+        // Logical composition
+        if (ts.isBinaryExpression(u)) {
+            const op = u.operatorToken.kind
+            if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+                return combineGuardPolarity(evalNode(u.left), evalNode(u.right))
+            }
+
+            // Equality comparison: identity-token (`tok !== this._cts`) or version-snapshot (`ver !== model.getVersionId()`)
+            if (EQUALITY_OPS.has(op)) {
+                const l = unwrapExpr(u.left)
+                const r = unwrapExpr(u.right)
+                const polarity: GuardPolarity = isEqualityMismatchOp(op) ? 'stale' : 'fresh'
+
+                if (ctx.tokenComparisons && ctx.tokenComparisons.size > 0) {
+                    const checkTokenPair = (a: ts.Expression, b: ts.Expression): boolean => {
+                        if (!ts.isIdentifier(a)) return false
+                        const ref = ctx.tokenComparisons!.get(a.text)
+                        if (!ref) return false
+                        if (!ctx.ignoreAwaitCount && ctx.awaitCount !== undefined && ctx.awaitCount <= ref.capturedAtAwait) {
+                            return false
+                        }
+                        if (ctx.containerKind === 'class') {
+                            return getThisPropertyName(b) === ref.field
+                        }
+                        return ts.isIdentifier(b) && b.text === ref.field && !ctx.shadowedLocals?.has(b.text)
+                    }
+                    if (checkTokenPair(l, r) || checkTokenPair(r, l)) {
+                        return polarity
+                    }
+                }
+
+                if (ctx.snapshotExprs && ctx.snapshotExprs.size > 0) {
+                    const checkSnapPair = (a: ts.Expression, b: ts.Expression): boolean => {
+                        if (!ts.isIdentifier(a)) return false
+                        const ref = ctx.snapshotExprs!.get(a.text)
+                        if (!ref) return false
+                        if (!ctx.ignoreAwaitCount && ctx.awaitCount !== undefined && ctx.awaitCount <= ref.capturedAtAwait) {
+                            return false
+                        }
+                        return canonicalSnapshotExpr(b) === ref.key
+                    }
+                    if (checkSnapPair(l, r) || checkSnapPair(r, l)) {
+                        return polarity
+                    }
+                }
             }
         }
 
-        // 2. AbortSignal `.aborted` or `.throwIfAborted()`
-        if (ts.isPropertyAccessExpression(n) && isAbortAbortedAccess(n)) {
-            found = true
-            return false
-        }
-        if (ts.isCallExpression(n) && isThrowIfAbortedCall(n)) {
-            found = true
-            return false
+        // VS Code / Monaco `CancellationToken` `.isCancellationRequested`
+        if (ts.isPropertyAccessExpression(u) && isCancellationRequestedAccess(u)) {
+            return 'stale'
         }
 
-        // 3. Guard helper method/getter call (`this.isStale(...)`, `this.assertAlive()`, `checkAlive()`)
-        if (ts.isCallExpression(n)) {
-            const callee = unwrapExpr(n.expression)
-            if (ctx.containerKind === 'class' && ts.isPropertyAccessExpression(callee) && isThisRef(callee.expression)) {
-                const name = callee.name.text
-                if (ctx.guardHelperMethods.has(name) || GUARD_HELPER_NAME_RE.test(stripLeadingSigil(name))) {
-                    found = true
+        // Fallback: classic guard scan across subtree (lifecycle/epoch fields, signal.aborted, guard helpers, snapshot vars)
+        let foundClassic = false
+        walkSameFunction(u, (n) => {
+            if (foundClassic) return false
+
+            // 1. Direct guard field read (`this.closed`, `this.epoch`, module `disposed`)
+            if (ts.isExpression(n)) {
+                const ref = isStateRefForContainer(n, ctx.containerKind, ctx.guardFields, ctx.shadowedLocals)
+                if (ref && ctx.guardFields.has(ref)) {
+                    foundClassic = true
                     return false
                 }
             }
-            else if (ts.isIdentifier(callee)) {
-                if (
-                    ctx.guardHelperMethods.has(callee.text)
-                    || ctx.localGuardFns?.has(callee.text)
-                    || GUARD_HELPER_NAME_RE.test(stripLeadingSigil(callee.text))
-                ) {
-                    found = true
+
+            // 2. AbortSignal `.aborted`, `.throwIfAborted()`, or nested `.isCancellationRequested`
+            if (ts.isPropertyAccessExpression(n) && (isAbortAbortedAccess(n) || isCancellationRequestedAccess(n))) {
+                foundClassic = true
+                return false
+            }
+            if (ts.isCallExpression(n) && isThrowIfAbortedCall(n)) {
+                foundClassic = true
+                return false
+            }
+
+            // 3. Guard helper method/getter call (`this.isStale(...)`, `this.assertAlive()`, `checkAlive()`)
+            if (ts.isCallExpression(n)) {
+                const callee = unwrapExpr(n.expression)
+                if (ctx.containerKind === 'class' && ts.isPropertyAccessExpression(callee) && isThisRef(callee.expression)) {
+                    const name = callee.name.text
+                    if (ctx.guardHelperMethods.has(name) || GUARD_HELPER_NAME_RE.test(stripLeadingSigil(name))) {
+                        foundClassic = true
+                        return false
+                    }
+                }
+                else if (ts.isIdentifier(callee)) {
+                    if (
+                        ctx.guardHelperMethods.has(callee.text)
+                        || ctx.localGuardFns?.has(callee.text)
+                        || GUARD_HELPER_NAME_RE.test(stripLeadingSigil(callee.text))
+                    ) {
+                        foundClassic = true
+                        return false
+                    }
+                }
+                else if (ts.isPropertyAccessExpression(callee)) {
+                    if (GUARD_HELPER_NAME_RE.test(stripLeadingSigil(callee.name.text))) {
+                        foundClassic = true
+                        return false
+                    }
+                }
+            }
+
+            // 4. Guard getter property (`this.isAlive`, `this.isStale`)
+            if (ctx.containerKind === 'class' && ts.isPropertyAccessExpression(n) && isThisRef(n.expression)) {
+                if (ctx.guardHelperMethods.has(n.name.text)) {
+                    foundClassic = true
                     return false
                 }
             }
-            else if (ts.isPropertyAccessExpression(callee)) {
-                if (GUARD_HELPER_NAME_RE.test(stripLeadingSigil(callee.name.text))) {
-                    found = true
-                    return false
-                }
-            }
-        }
 
-        // 4. Guard getter property (`this.isAlive`, `this.isStale`)
-        if (ctx.containerKind === 'class' && ts.isPropertyAccessExpression(n) && isThisRef(n.expression)) {
-            if (ctx.guardHelperMethods.has(n.name.text)) {
-                found = true
+            // 5. Snapshot variable compared in conditional (`ep !== this.epoch` or `if (!alive)`)
+            if (ts.isIdentifier(n) && ctx.snapshotVars?.has(n.text)) {
+                foundClassic = true
                 return false
             }
-        }
+        })
+        return foundClassic ? 'any' : 'none'
+    }
 
-        // 5. Snapshot variable compared in conditional (`ep !== this.epoch` or `if (!alive)`)
-        if (ts.isIdentifier(n) && ctx.snapshotVars?.has(n.text)) {
-            found = true
-            return false
-        }
+    return evalNode(expr)
+}
 
-        // 6. Identity/token comparison (`this.currentReq !== token`, `this.activeLoad === token`)
-        if (ts.isBinaryExpression(n) && EQUALITY_OPS.has(n.operatorToken.kind) && ctx.tokenComparisons && ctx.tokenComparisons.size > 0) {
-            const l = unwrapExpr(n.left)
-            const r = unwrapExpr(n.right)
-            const checkPair = (a: ts.Expression, b: ts.Expression): boolean => {
-                if (!ts.isIdentifier(a)) return false
-                const expectedField = ctx.tokenComparisons!.get(a.text)
-                if (!expectedField) return false
-                if (ctx.containerKind === 'class') {
-                    return getThisPropertyName(b) === expectedField
-                }
-                return ts.isIdentifier(b) && b.text === expectedField
-            }
-            if (checkPair(l, r) || checkPair(r, l)) {
-                found = true
-                return false
-            }
-        }
-    })
-    return found
+/**
+ * Checks whether an expression checks a guard field, `.aborted`, `.isCancellationRequested`,
+ * a snapshot variable, a guard helper method, a local guard closure, a pre-await identity token,
+ * or a pre-await version/snapshot expression.
+ */
+function exprChecksGuard(expr: ts.Node, ctx: GuardExprContext): boolean {
+    return exprGuardPolarity(expr, ctx) !== 'none'
 }
 
 /** Collects local aliases initialized directly from a container's persistent abort controller/signal. */
@@ -1624,10 +1780,12 @@ function collectClosureControllers(sf: ts.SourceFile): StatefulContainer[] {
 interface FlowState {
     afterAwaitUnguarded: boolean
     lastAwaitLine: number
+    awaitCount: number
     inFinally: boolean
     snapshotVars: Set<string>
     localGuardFns: Set<string>
-    tokenComparisons: Map<string, string>
+    tokenComparisons: Map<string, TokenRef>
+    snapshotExprs: Map<string, SnapshotExprRef>
 }
 
 interface UnguardedWriteHit {
@@ -1640,10 +1798,12 @@ function cloneFlowState(s: FlowState): FlowState {
     return {
         afterAwaitUnguarded: s.afterAwaitUnguarded,
         lastAwaitLine: s.lastAwaitLine,
+        awaitCount: s.awaitCount,
         inFinally: s.inFinally,
         snapshotVars: new Set(s.snapshotVars),
         localGuardFns: new Set(s.localGuardFns),
         tokenComparisons: new Map(s.tokenComparisons),
+        snapshotExprs: new Map(s.snapshotExprs),
     }
 }
 
@@ -1654,14 +1814,29 @@ function mergeFlowStates(a: FlowState, b: FlowState): FlowState {
         : b.lastAwaitLine
     const snapshotVars = new Set<string>([...a.snapshotVars, ...b.snapshotVars])
     const localGuardFns = new Set<string>([...a.localGuardFns, ...b.localGuardFns])
-    const tokenComparisons = new Map<string, string>([...a.tokenComparisons, ...b.tokenComparisons])
+    const tokenComparisons = new Map<string, TokenRef>(a.tokenComparisons)
+    for (const [k, v] of b.tokenComparisons) {
+        const prev = tokenComparisons.get(k)
+        if (!prev || v.capturedAtAwait < prev.capturedAtAwait) {
+            tokenComparisons.set(k, v)
+        }
+    }
+    const snapshotExprs = new Map<string, SnapshotExprRef>(a.snapshotExprs)
+    for (const [k, v] of b.snapshotExprs) {
+        const prev = snapshotExprs.get(k)
+        if (!prev || v.capturedAtAwait < prev.capturedAtAwait) {
+            snapshotExprs.set(k, v)
+        }
+    }
     return {
         afterAwaitUnguarded,
         lastAwaitLine,
+        awaitCount: Math.max(a.awaitCount, b.awaitCount),
         inFinally: a.inFinally && b.inFinally,
         snapshotVars,
         localGuardFns,
         tokenComparisons,
+        snapshotExprs,
     }
 }
 
@@ -1881,13 +2056,16 @@ function analyzeStaleWritesInContainer(
         const guardHint = applicableLabels.join(', ')
         const hits: UnguardedWriteHit[] = []
 
-        const guardCtx = (state: FlowState) => ({
+        const guardCtx = (state: FlowState, ignoreAwaitCount = false): GuardExprContext => ({
             containerKind: container.kind,
             guardFields: container.guardFields,
             guardHelperMethods: container.guardHelperMethods,
             snapshotVars: state.snapshotVars,
             localGuardFns: state.localGuardFns,
             tokenComparisons: state.tokenComparisons,
+            snapshotExprs: state.snapshotExprs,
+            awaitCount: state.awaitCount,
+            ignoreAwaitCount,
             shadowedLocals,
         })
 
@@ -1909,6 +2087,7 @@ function analyzeStaleWritesInContainer(
                 evalExpr(u.expression, state)
                 state.afterAwaitUnguarded = true
                 state.lastAwaitLine = lineOf(sf, u)
+                state.awaitCount++
                 return
             }
 
@@ -1923,7 +2102,12 @@ function analyzeStaleWritesInContainer(
                 if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
                     evalExpr(u.left, state)
                     const rhsState = cloneFlowState(state)
-                    if (exprChecksGuard(u.left, guardCtx(state))) {
+                    const lhsPolarity = exprGuardPolarity(u.left, guardCtx(state))
+                    if (
+                        lhsPolarity === 'any'
+                        || (op === ts.SyntaxKind.AmpersandAmpersandToken && lhsPolarity === 'fresh')
+                        || (op === ts.SyntaxKind.BarBarToken && lhsPolarity === 'stale')
+                    ) {
                         rhsState.afterAwaitUnguarded = false
                     }
                     evalExpr(u.right, rhsState)
@@ -1931,6 +2115,9 @@ function analyzeStaleWritesInContainer(
                     if (rhsState.afterAwaitUnguarded && !state.afterAwaitUnguarded) {
                         state.afterAwaitUnguarded = true
                         state.lastAwaitLine = rhsState.lastAwaitLine
+                    }
+                    if (rhsState.awaitCount > state.awaitCount) {
+                        state.awaitCount = rhsState.awaitCount
                     }
                     return
                 }
@@ -1940,12 +2127,13 @@ function analyzeStaleWritesInContainer(
                 if (ASSIGN_OPS.has(op)) {
                     evalExpr(u.right, state)
 
-                    // Track pre-await token assignments (`this.activeReq = req`)
+                    // Track pre-await token assignments (`this.activeReq = req`, `req = this.activeReq = ...`, `req = this.activeReq`)
                     const rhsU = unwrapExpr(u.right)
+                    const lhsU = unwrapExpr(u.left)
                     if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(rhsU)) {
                         const targetField = isStateRefForContainer(u.left, container.kind, container.stateFields, shadowedLocals)
                         if (targetField) {
-                            state.tokenComparisons.set(rhsU.text, targetField)
+                            state.tokenComparisons.set(rhsU.text, { field: targetField, capturedAtAwait: state.awaitCount })
                         }
                     }
 
@@ -1965,7 +2153,6 @@ function analyzeStaleWritesInContainer(
                         }
                     }
                     else {
-                        const lhsU = unwrapExpr(u.left)
                         if (ts.isPropertyAccessExpression(lhsU) || ts.isElementAccessExpression(lhsU)) {
                             let base: ts.Expression = lhsU.expression
                             while (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
@@ -1979,16 +2166,26 @@ function analyzeStaleWritesInContainer(
                         }
                     }
 
-                    // Also track reassignment of local snapshot var (`ep = this.epoch`)
-                    if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(unwrapExpr(u.left))) {
-                        const lhsId = (unwrapExpr(u.left) as ts.Identifier).text
-                        if (exprChecksGuard(u.right, {
-                            containerKind: container.kind,
-                            guardFields: container.guardFields,
-                            guardHelperMethods: container.guardHelperMethods,
-                            shadowedLocals,
-                        })) {
+                    // Also track reassignment of local snapshot/token/version vars (`ep = this.epoch`, `tok = this._cts = ...`, `ver = model.getVersionId()`)
+                    if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(lhsU)) {
+                        const lhsId = lhsU.text
+                        if (exprChecksGuard(u.right, guardCtx(state))) {
                             state.snapshotVars.add(lhsId)
+                        }
+                        const refField = isStateRefForContainer(rhsU, container.kind, container.stateFields, shadowedLocals)
+                            ?? extractAssignedStateField(rhsU, container.kind, container.stateFields, shadowedLocals)
+                        if (refField) {
+                            state.tokenComparisons.set(lhsId, { field: refField, capturedAtAwait: state.awaitCount })
+                        }
+                        else {
+                            state.tokenComparisons.delete(lhsId)
+                        }
+                        const snapKey = canonicalSnapshotExpr(rhsU)
+                        if (snapKey) {
+                            state.snapshotExprs.set(lhsId, { key: snapKey, capturedAtAwait: state.awaitCount })
+                        }
+                        else {
+                            state.snapshotExprs.delete(lhsId)
                         }
                     }
 
@@ -2005,11 +2202,17 @@ function analyzeStaleWritesInContainer(
             // Conditional expression: `this.closed ? null : (this.data = res)`
             if (ts.isConditionalExpression(u)) {
                 evalExpr(u.condition, state)
-                const isGuard = exprChecksGuard(u.condition, guardCtx(state))
+                const condPolarity = exprGuardPolarity(u.condition, guardCtx(state))
                 const whenTrueState = cloneFlowState(state)
                 const whenFalseState = cloneFlowState(state)
-                if (isGuard) {
+                if (condPolarity === 'any') {
                     whenTrueState.afterAwaitUnguarded = false
+                    whenFalseState.afterAwaitUnguarded = false
+                }
+                else if (condPolarity === 'fresh') {
+                    whenTrueState.afterAwaitUnguarded = false
+                }
+                else if (condPolarity === 'stale') {
                     whenFalseState.afterAwaitUnguarded = false
                 }
                 evalExpr(u.whenTrue, whenTrueState)
@@ -2017,6 +2220,7 @@ function analyzeStaleWritesInContainer(
                 const merged = mergeFlowStates(whenTrueState, whenFalseState)
                 state.afterAwaitUnguarded = merged.afterAwaitUnguarded
                 state.lastAwaitLine = merged.lastAwaitLine
+                state.awaitCount = merged.awaitCount
                 return
             }
 
@@ -2159,32 +2363,32 @@ function analyzeStaleWritesInContainer(
                     // Local guard closure: `const isStale = () => this.closed || ep !== this.epoch`
                     if (ts.isIdentifier(decl.name) && (ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) && !isAsyncFunction(initU)) {
                         const res = collectCheckedGuardsInNode(initU.body, container.kind, container.guardFields, container.persistentAbortFields, shadowedLocals)
-                        const usesSnapshot = exprChecksGuard(initU.body, guardCtx(state))
+                        const usesSnapshot = exprChecksGuard(initU.body, guardCtx(state, true))
                         if (res.checkedFields.size > 0 || res.checkedPersistentAbort || res.checkedLocalAbort || usesSnapshot) {
                             state.localGuardFns.add(decl.name.text)
                         }
                         continue
                     }
 
-                    // Local snapshot of a guard field (`const ep = this.epoch`, `const seq = ++this.loadSeq`)
+                    evalExpr(decl.initializer, state)
+
+                    // Local snapshot of a guard field (`const ep = this.epoch`, `const seq = ++this.loadSeq`),
+                    // identity-token field (`const prev = this.activeReq`, `const cts = this._cts = new CTS()`),
+                    // or version/snapshot expression (`const ver = model.getVersionId()`, `const v = doc.version`).
                     if (ts.isIdentifier(decl.name)) {
-                        const isGuardSnapshot = exprChecksGuard(decl.initializer, {
-                            containerKind: container.kind,
-                            guardFields: container.guardFields,
-                            guardHelperMethods: container.guardHelperMethods,
-                            shadowedLocals,
-                        })
-                        if (isGuardSnapshot) {
+                        if (exprChecksGuard(decl.initializer, guardCtx(state))) {
                             state.snapshotVars.add(decl.name.text)
                         }
-                        // Pre-await snapshot of a non-guard token field (`const prev = this.activeReq`)
                         const refField = isStateRefForContainer(decl.initializer, container.kind, container.stateFields, shadowedLocals)
+                            ?? extractAssignedStateField(decl.initializer, container.kind, container.stateFields, shadowedLocals)
                         if (refField && !container.guardFields.has(refField)) {
-                            state.tokenComparisons.set(decl.name.text, refField)
+                            state.tokenComparisons.set(decl.name.text, { field: refField, capturedAtAwait: state.awaitCount })
+                        }
+                        const snapKey = canonicalSnapshotExpr(decl.initializer)
+                        if (snapKey) {
+                            state.snapshotExprs.set(decl.name.text, { key: snapKey, capturedAtAwait: state.awaitCount })
                         }
                     }
-
-                    evalExpr(decl.initializer, state)
                 }
                 return { state, terminated: false }
             }
@@ -2210,14 +2414,14 @@ function analyzeStaleWritesInContainer(
 
             if (ts.isIfStatement(stmt)) {
                 evalExpr(stmt.expression, state)
-                const isGuardCond = exprChecksGuard(stmt.expression, guardCtx(state))
+                const guardPolarity = exprGuardPolarity(stmt.expression, guardCtx(state))
                 const thenTerminatesStatic = definitelyTerminates(stmt.thenStatement)
                 const elseTerminatesStatic = stmt.elseStatement ? definitelyTerminates(stmt.elseStatement) : false
 
                 const thenIn = cloneFlowState(state)
                 const elseIn = cloneFlowState(state)
 
-                if (isGuardCond) {
+                if (guardPolarity === 'any') {
                     if (thenTerminatesStatic && !elseTerminatesStatic) {
                         // Pattern: `if (this.closed) return; ...` -> fallthrough / else is guarded!
                         elseIn.afterAwaitUnguarded = false
@@ -2228,6 +2432,23 @@ function analyzeStaleWritesInContainer(
                     }
                     else if (!thenTerminatesStatic && !elseTerminatesStatic) {
                         // Pattern: `if (!this.closed) { this.data = res }` -> then is guarded, fallthrough stays unguarded
+                        thenIn.afterAwaitUnguarded = false
+                    }
+                }
+                else if (guardPolarity === 'stale') {
+                    // Truthy when stale/cancelled (`token.isCancellationRequested`, `tok !== this._cts`, `ver !== model.getVersionId()`):
+                    // early-exit `then` guards fallthrough; non-terminating `then` with `else` guards `else`.
+                    if (thenTerminatesStatic && !elseTerminatesStatic) {
+                        elseIn.afterAwaitUnguarded = false
+                    }
+                    else if (!thenTerminatesStatic && !elseTerminatesStatic && stmt.elseStatement) {
+                        elseIn.afterAwaitUnguarded = false
+                    }
+                }
+                else if (guardPolarity === 'fresh') {
+                    // Truthy when still current (`!token.isCancellationRequested`, `tok === this._cts`, `ver === model.getVersionId()`):
+                    // non-terminating `then` is guarded (and if `else` terminates, fallthrough inherits `then`).
+                    if (!thenTerminatesStatic) {
                         thenIn.afterAwaitUnguarded = false
                     }
                 }
@@ -2259,6 +2480,7 @@ function analyzeStaleWritesInContainer(
                     if (tryHadAwait || tryRes.state.afterAwaitUnguarded) {
                         catchIn.afterAwaitUnguarded = true
                         catchIn.lastAwaitLine = tryRes.state.lastAwaitLine || lineOf(sf, stmt.tryBlock)
+                        catchIn.awaitCount = Math.max(catchIn.awaitCount + 1, tryRes.state.awaitCount)
                     }
                     catchRes = walkBlock(stmt.catchClause.block, catchIn)
                 }
@@ -2286,6 +2508,7 @@ function analyzeStaleWritesInContainer(
                 if (stmt.awaitModifier) {
                     bodyIn.afterAwaitUnguarded = true
                     bodyIn.lastAwaitLine = lineOf(sf, stmt)
+                    bodyIn.awaitCount++
                 }
                 const bodyRes = walkStmt(stmt.statement, bodyIn)
                 return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
@@ -2310,8 +2533,11 @@ function analyzeStaleWritesInContainer(
                 }
                 if (stmt.condition) evalExpr(stmt.condition, state)
                 const bodyIn = cloneFlowState(state)
-                if (stmt.condition && exprChecksGuard(stmt.condition, guardCtx(state))) {
-                    bodyIn.afterAwaitUnguarded = false
+                if (stmt.condition) {
+                    const condPolarity = exprGuardPolarity(stmt.condition, guardCtx(state))
+                    if (condPolarity === 'any' || condPolarity === 'fresh') {
+                        bodyIn.afterAwaitUnguarded = false
+                    }
                 }
                 const bodyRes = walkStmt(stmt.statement, bodyIn)
                 if (stmt.incrementor) evalExpr(stmt.incrementor, bodyRes.state)
@@ -2321,7 +2547,8 @@ function analyzeStaleWritesInContainer(
             if (ts.isWhileStatement(stmt)) {
                 evalExpr(stmt.expression, state)
                 const bodyIn = cloneFlowState(state)
-                if (exprChecksGuard(stmt.expression, guardCtx(state))) {
+                const condPolarity = exprGuardPolarity(stmt.expression, guardCtx(state))
+                if (condPolarity === 'any' || condPolarity === 'fresh') {
                     bodyIn.afterAwaitUnguarded = false
                 }
                 const bodyRes = walkStmt(stmt.statement, bodyIn)
@@ -2369,10 +2596,12 @@ function analyzeStaleWritesInContainer(
         const initialState: FlowState = {
             afterAwaitUnguarded: false,
             lastAwaitLine: 0,
+            awaitCount: 0,
             inFinally: false,
             snapshotVars: new Set(),
             localGuardFns: new Set(),
             tokenComparisons: new Map(),
+            snapshotExprs: new Map(),
         }
 
         if (ts.isBlock(callable.body)) {
@@ -2789,14 +3018,16 @@ function analyzeUnserializedMutatorsInClass(
         // Walk statements in order to detect:
         //  - data read of `this.<field>` before an `await`
         //  - write of the same `this.<field>` after that `await` (outside `finally`)
-        //  - WITHOUT an epoch/seq/CAS check between the `await` and the write
+        //  - WITHOUT an epoch/seq/CAS/cancellation/identity-token/version-snapshot check between the `await` and the write
         const readBeforeAwait = new Map<string, number>() // field -> first read line
-        const readSnapshotVars = new Map<string, string>() // localVar -> fieldName (for CAS check `this.items !== cur`)
+        const tokenComparisons = new Map<string, TokenRef>() // localVar -> { field, capturedAtAwait }
+        const snapshotExprs = new Map<string, SnapshotExprRef>() // localVar -> { key, capturedAtAwait }
         const epochSnapshots = new Set<string>()
+        const localGuardFns = new Set<string>()
+        let awaitCount = 0
         let seenAwait = false
         let lastAwaitLine = 0
         let epochGuardedSinceAwait = false
-        const casGuardedFields = new Set<string>()
         const rmwHits = new Map<string, { readLine: number, awaitLine: number, writeLine: number }>()
 
         const isCandidateRmwField = (field: string): boolean => {
@@ -2809,40 +3040,93 @@ function analyzeUnserializedMutatorsInClass(
             return true
         }
 
-        const checkIfConditionGuardsRmw = (cond: ts.Expression): { epochGuard: boolean, casFields: string[] } => {
-            let epochGuard = false
-            const casFields: string[] = []
-            walkSameFunction(cond, (n) => {
-                // Counter epoch/seq check (`ep !== this.epoch`, `this.seq !== seq`)
-                if (ts.isExpression(n)) {
-                    const prop = getThisPropertyName(n)
-                    if (prop && isCounterGuardName(prop)) epochGuard = true
+        const checkRmwGuardPolarity = (cond: ts.Node, ignoreAwaitCount = false): GuardPolarity => {
+            const evalNode = (node: ts.Node): GuardPolarity => {
+                if (ts.isTypeNode(node)) return 'none'
+                const u = ts.isExpression(node) ? unwrapExpr(node) : node
+
+                if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.ExclamationToken) {
+                    return flipGuardPolarity(evalNode(u.operand))
                 }
-                if (ts.isIdentifier(n) && epochSnapshots.has(n.text)) {
-                    epochGuard = true
-                }
-                // Guard helper call (`this.isStale(...)`, `this.isCurrent(...)`)
-                if (ts.isCallExpression(n)) {
-                    const calleeName = getCalleeName(n.expression)
-                    if (calleeName && (container.guardHelperMethods.has(calleeName) || GUARD_HELPER_NAME_RE.test(stripLeadingSigil(calleeName)))) {
-                        epochGuard = true
+
+                if (ts.isBinaryExpression(u)) {
+                    const op = u.operatorToken.kind
+                    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+                        return combineGuardPolarity(evalNode(u.left), evalNode(u.right))
+                    }
+
+                    // Identity-token / CAS check (`tok !== this._cts`, `this.items !== cur`)
+                    // and version-snapshot check (`ver !== model.getVersionId()`, `v !== doc.version`)
+                    if (EQUALITY_OPS.has(op)) {
+                        const l = unwrapExpr(u.left)
+                        const r = unwrapExpr(u.right)
+                        const polarity: GuardPolarity = isEqualityMismatchOp(op) ? 'stale' : 'fresh'
+
+                        const checkTokenPair = (a: ts.Expression, b: ts.Expression): boolean => {
+                            if (!ts.isIdentifier(a)) return false
+                            const ref = tokenComparisons.get(a.text)
+                            if (!ref) return false
+                            if (!ignoreAwaitCount && awaitCount <= ref.capturedAtAwait) return false
+                            return getThisPropertyName(b) === ref.field
+                        }
+                        if (checkTokenPair(l, r) || checkTokenPair(r, l)) {
+                            return polarity
+                        }
+
+                        const checkSnapPair = (a: ts.Expression, b: ts.Expression): boolean => {
+                            if (!ts.isIdentifier(a)) return false
+                            const ref = snapshotExprs.get(a.text)
+                            if (!ref) return false
+                            if (!ignoreAwaitCount && awaitCount <= ref.capturedAtAwait) return false
+                            return canonicalSnapshotExpr(b) === ref.key
+                        }
+                        if (checkSnapPair(l, r) || checkSnapPair(r, l)) {
+                            return polarity
+                        }
                     }
                 }
-                // Optimistic CAS check (`this.items !== cur`)
-                if (ts.isBinaryExpression(n) && EQUALITY_OPS.has(n.operatorToken.kind)) {
-                    const l = unwrapExpr(n.left)
-                    const r = unwrapExpr(n.right)
-                    const lProp = getThisPropertyName(l)
-                    const rProp = getThisPropertyName(r)
-                    if (lProp && ts.isIdentifier(r) && readSnapshotVars.get(r.text) === lProp) {
-                        casFields.push(lProp)
-                    }
-                    if (rProp && ts.isIdentifier(l) && readSnapshotVars.get(l.text) === rProp) {
-                        casFields.push(rProp)
-                    }
+
+                // VS Code / Monaco `CancellationToken` `.isCancellationRequested`
+                if (ts.isPropertyAccessExpression(u) && isCancellationRequestedAccess(u)) {
+                    return 'stale'
                 }
-            })
-            return { epochGuard, casFields }
+
+                let foundClassic = false
+                walkSameFunction(u, (n) => {
+                    if (foundClassic) return false
+                    // Counter epoch/seq check (`ep !== this.epoch`, `this.seq !== seq`)
+                    if (ts.isExpression(n)) {
+                        const prop = getThisPropertyName(n)
+                        if (prop && isCounterGuardName(prop)) {
+                            foundClassic = true
+                            return false
+                        }
+                    }
+                    if (ts.isPropertyAccessExpression(n) && isCancellationRequestedAccess(n)) {
+                        foundClassic = true
+                        return false
+                    }
+                    if (ts.isIdentifier(n) && epochSnapshots.has(n.text)) {
+                        foundClassic = true
+                        return false
+                    }
+                    // Guard helper call (`this.isStale(...)`, `this.isCurrent(...)`, local guard closure)
+                    if (ts.isCallExpression(n)) {
+                        const callee = unwrapExpr(n.expression)
+                        if (ts.isIdentifier(callee) && localGuardFns.has(callee.text)) {
+                            foundClassic = true
+                            return false
+                        }
+                        const calleeName = getCalleeName(callee)
+                        if (calleeName && (container.guardHelperMethods.has(calleeName) || GUARD_HELPER_NAME_RE.test(stripLeadingSigil(calleeName)))) {
+                            foundClassic = true
+                            return false
+                        }
+                    }
+                })
+                return foundClassic ? 'any' : 'none'
+            }
+            return evalNode(cond)
         }
 
         const recordFieldRead = (node: ts.PropertyAccessExpression, field: string) => {
@@ -2868,7 +3152,7 @@ function analyzeUnserializedMutatorsInClass(
 
         const recordFieldWrite = (node: ts.Node, field: string, rhs: ts.Expression | undefined, inFinally: boolean) => {
             if (inFinally || !seenAwait) return
-            if (epochGuardedSinceAwait || casGuardedFields.has(field)) return
+            if (epochGuardedSinceAwait) return
             if (!isCandidateRmwField(field)) return
             // Ignore writing a boolean/null literal unless the field was genuinely read as data into a var or used in RHS
             const readLine = readBeforeAwait.get(field)
@@ -2886,9 +3170,37 @@ function analyzeUnserializedMutatorsInClass(
             if (ts.isAwaitExpression(u)) {
                 scanExpr(u.expression, inFinally)
                 seenAwait = true
+                awaitCount++
                 lastAwaitLine = lineOf(sf, u)
                 epochGuardedSinceAwait = false
-                casGuardedFields.clear()
+                return
+            }
+
+            if (ts.isBinaryExpression(u) && (u.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || u.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+                scanExpr(u.left, inFinally)
+                const polarity = checkRmwGuardPolarity(u.left, false)
+                const prev = epochGuardedSinceAwait
+                const guardsRhs = seenAwait && (
+                    polarity === 'any'
+                    || (u.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && polarity === 'fresh')
+                    || (u.operatorToken.kind === ts.SyntaxKind.BarBarToken && polarity === 'stale')
+                )
+                if (guardsRhs) epochGuardedSinceAwait = true
+                scanExpr(u.right, inFinally)
+                if (guardsRhs) epochGuardedSinceAwait = prev
+                return
+            }
+
+            if (ts.isConditionalExpression(u)) {
+                scanExpr(u.condition, inFinally)
+                const polarity = checkRmwGuardPolarity(u.condition, false)
+                const prev = epochGuardedSinceAwait
+                if (seenAwait && (polarity === 'any' || polarity === 'fresh')) epochGuardedSinceAwait = true
+                scanExpr(u.whenTrue, inFinally)
+                epochGuardedSinceAwait = prev
+                if (seenAwait && (polarity === 'any' || polarity === 'stale')) epochGuardedSinceAwait = true
+                scanExpr(u.whenFalse, inFinally)
+                epochGuardedSinceAwait = prev
                 return
             }
 
@@ -2900,6 +3212,33 @@ function analyzeUnserializedMutatorsInClass(
                     if (ts.isPropertyAccessExpression(lhsU)) recordFieldRead(lhsU, lhsProp)
                 }
                 scanExpr(u.right, inFinally)
+                if (u.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+                    const rhsU = unwrapExpr(u.right)
+                    const lhsU = unwrapExpr(u.left)
+                    if (lhsProp && ts.isIdentifier(rhsU)) {
+                        tokenComparisons.set(rhsU.text, { field: lhsProp, capturedAtAwait: awaitCount })
+                    }
+                    if (ts.isIdentifier(lhsU)) {
+                        const refField = getThisPropertyName(rhsU)
+                            ?? extractAssignedStateField(rhsU, 'class', container.stateFields)
+                        if (refField && !isCounterGuardName(refField)) {
+                            tokenComparisons.set(lhsU.text, { field: refField, capturedAtAwait: awaitCount })
+                        }
+                        else {
+                            tokenComparisons.delete(lhsU.text)
+                        }
+                        const snapKey = canonicalSnapshotExpr(rhsU)
+                        if (snapKey) {
+                            snapshotExprs.set(lhsU.text, { key: snapKey, capturedAtAwait: awaitCount })
+                        }
+                        else {
+                            snapshotExprs.delete(lhsU.text)
+                        }
+                        if (checkRmwGuardPolarity(rhsU, false) !== 'none') {
+                            epochSnapshots.add(lhsU.text)
+                        }
+                    }
+                }
                 if (lhsProp) {
                     recordFieldWrite(u, lhsProp, u.right, inFinally)
                     return
@@ -2980,11 +3319,23 @@ function analyzeUnserializedMutatorsInClass(
             if (ts.isVariableStatement(stmt)) {
                 for (const decl of stmt.declarationList.declarations) {
                     if (!decl.initializer) continue
+                    const initU = unwrapExpr(decl.initializer)
+
+                    if (ts.isIdentifier(decl.name) && (ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) && !isAsyncFunction(initU)) {
+                        if (checkRmwGuardPolarity(initU.body, true) !== 'none') {
+                            localGuardFns.add(decl.name.text)
+                        }
+                        continue
+                    }
+
+                    scanExpr(decl.initializer, inFinally)
+
                     if (ts.isIdentifier(decl.name)) {
                         const prop = getThisPropertyName(decl.initializer)
+                            ?? extractAssignedStateField(decl.initializer, 'class', container.stateFields)
                         if (prop) {
                             if (isCounterGuardName(prop)) epochSnapshots.add(decl.name.text)
-                            else readSnapshotVars.set(decl.name.text, prop)
+                            else tokenComparisons.set(decl.name.text, { field: prop, capturedAtAwait: awaitCount })
                         }
                         else {
                             // Also handle `const seq = ++this.epoch`
@@ -2995,8 +3346,14 @@ function analyzeUnserializedMutatorsInClass(
                                 }
                             })
                         }
+                        const snapKey = canonicalSnapshotExpr(decl.initializer)
+                        if (snapKey) {
+                            snapshotExprs.set(decl.name.text, { key: snapKey, capturedAtAwait: awaitCount })
+                        }
+                        if (checkRmwGuardPolarity(decl.initializer, false) !== 'none') {
+                            epochSnapshots.add(decl.name.text)
+                        }
                     }
-                    scanExpr(decl.initializer, inFinally)
                 }
                 return
             }
@@ -3014,48 +3371,77 @@ function analyzeUnserializedMutatorsInClass(
             }
             if (ts.isIfStatement(stmt)) {
                 scanExpr(stmt.expression, inFinally)
-                const guard = checkIfConditionGuardsRmw(stmt.expression)
+                const polarity = checkRmwGuardPolarity(stmt.expression, false)
                 const thenTerm = definitelyTerminates(stmt.thenStatement)
                 const elseTerm = stmt.elseStatement ? definitelyTerminates(stmt.elseStatement) : false
 
-                if (seenAwait && thenTerm) {
-                    if (guard.epochGuard) epochGuardedSinceAwait = true
-                    for (const f of guard.casFields) casGuardedFields.add(f)
+                const guardsFallthroughAfterThenTerm = seenAwait && thenTerm && !elseTerm && (polarity === 'any' || polarity === 'stale')
+                const guardsThenBranch = seenAwait && !thenTerm && (polarity === 'any' || polarity === 'fresh')
+                const guardsElseBranch = seenAwait && !thenTerm && !elseTerm && Boolean(stmt.elseStatement) && polarity === 'stale'
+
+                if (guardsFallthroughAfterThenTerm) {
+                    epochGuardedSinceAwait = true
                 }
 
                 // Reads inside a terminating branch (e.g. `if (this.client) return this.client`)
                 // cannot flow past the `if` into a subsequent `await`.
                 const savedReads = new Map(readBeforeAwait)
-                const savedSnapshots = new Map(readSnapshotVars)
+                const savedTokens = new Map(tokenComparisons)
+                const savedSnapExprs = new Map(snapshotExprs)
                 const prevEpochGuard = epochGuardedSinceAwait
-                if (seenAwait && !thenTerm && guard.epochGuard) {
+                if (guardsThenBranch) {
                     epochGuardedSinceAwait = true
                 }
                 scanStmt(stmt.thenStatement, inFinally)
-                if (!thenTerm) epochGuardedSinceAwait = prevEpochGuard
+                if (!thenTerm && !(elseTerm && guardsThenBranch)) {
+                    epochGuardedSinceAwait = prevEpochGuard
+                }
                 if (thenTerm && !elseTerm) {
                     readBeforeAwait.clear()
                     for (const [k, v] of savedReads) readBeforeAwait.set(k, v)
-                    readSnapshotVars.clear()
-                    for (const [k, v] of savedSnapshots) readSnapshotVars.set(k, v)
+                    tokenComparisons.clear()
+                    for (const [k, v] of savedTokens) tokenComparisons.set(k, v)
+                    snapshotExprs.clear()
+                    for (const [k, v] of savedSnapExprs) snapshotExprs.set(k, v)
                 }
 
                 if (stmt.elseStatement) {
                     const beforeElseReads = new Map(readBeforeAwait)
-                    const beforeElseSnapshots = new Map(readSnapshotVars)
+                    const beforeElseTokens = new Map(tokenComparisons)
+                    const beforeElseSnapExprs = new Map(snapshotExprs)
+                    const beforeElseGuard = epochGuardedSinceAwait
+                    if (guardsElseBranch) {
+                        epochGuardedSinceAwait = true
+                    }
                     scanStmt(stmt.elseStatement, inFinally)
+                    if (guardsElseBranch) {
+                        epochGuardedSinceAwait = beforeElseGuard
+                    }
                     if (elseTerm && !thenTerm) {
                         readBeforeAwait.clear()
                         for (const [k, v] of beforeElseReads) readBeforeAwait.set(k, v)
-                        readSnapshotVars.clear()
-                        for (const [k, v] of beforeElseSnapshots) readSnapshotVars.set(k, v)
+                        tokenComparisons.clear()
+                        for (const [k, v] of beforeElseTokens) tokenComparisons.set(k, v)
+                        snapshotExprs.clear()
+                        for (const [k, v] of beforeElseSnapExprs) snapshotExprs.set(k, v)
                     }
                 }
                 return
             }
             if (ts.isTryStatement(stmt)) {
+                const beforeTryEpochGuard = epochGuardedSinceAwait
                 scanBlock(stmt.tryBlock, inFinally)
-                if (stmt.catchClause) scanBlock(stmt.catchClause.block, inFinally)
+                const afterTryEpochGuard = epochGuardedSinceAwait
+                if (stmt.catchClause) {
+                    epochGuardedSinceAwait = beforeTryEpochGuard
+                    scanBlock(stmt.catchClause.block, inFinally)
+                    if (definitelyTerminates(stmt.catchClause.block)) {
+                        epochGuardedSinceAwait = afterTryEpochGuard
+                    }
+                    else {
+                        epochGuardedSinceAwait = afterTryEpochGuard && epochGuardedSinceAwait
+                    }
+                }
                 if (stmt.finallyBlock) scanBlock(stmt.finallyBlock, true)
                 return
             }
@@ -3063,9 +3449,9 @@ function analyzeUnserializedMutatorsInClass(
                 scanExpr(stmt.expression, inFinally)
                 if (stmt.awaitModifier) {
                     seenAwait = true
+                    awaitCount++
                     lastAwaitLine = lineOf(sf, stmt)
                     epochGuardedSinceAwait = false
-                    casGuardedFields.clear()
                 }
                 scanStmt(stmt.statement, inFinally)
                 return

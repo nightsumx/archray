@@ -227,6 +227,7 @@ interface ImportBinding {
     importedName: string // 'default' for default imports, '*' for namespace
     spec: string
     targetFile: string | null
+    isTypeOnly: boolean
 }
 
 interface TopLevelFnInfo {
@@ -341,8 +342,9 @@ function indexFile(
             const targetFile = resolveImportPath(file, spec, edgeByFromSpec, fileSet)
             const clause = stmt.importClause
             if (clause) {
+                const clauseTypeOnly = Boolean(clause.isTypeOnly)
                 if (clause.name) {
-                    imports.set(clause.name.text, { importedName: 'default', spec, targetFile })
+                    imports.set(clause.name.text, { importedName: 'default', spec, targetFile, isTypeOnly: clauseTypeOnly })
                 }
                 const nb = clause.namedBindings
                 if (nb) {
@@ -352,11 +354,12 @@ function indexFile(
                                 importedName: el.propertyName ? el.propertyName.text : el.name.text,
                                 spec,
                                 targetFile,
+                                isTypeOnly: clauseTypeOnly || Boolean(el.isTypeOnly),
                             })
                         }
                     }
                     else if (ts.isNamespaceImport(nb)) {
-                        imports.set(nb.name.text, { importedName: '*', spec, targetFile })
+                        imports.set(nb.name.text, { importedName: '*', spec, targetFile, isTypeOnly: clauseTypeOnly })
                     }
                 }
             }
@@ -650,6 +653,12 @@ function detectBroadcastSubscribeFns(indices: ReadonlyMap<string, FileIndex>): S
 
 // ─── Pass 3: Reactive Store Detection & Field Extraction ─────────────────────
 
+interface MobxStoreMeta {
+    isAutoObservable: boolean
+    disabledAutoActions: Set<string>
+    explicitActions: Set<string>
+}
+
 interface DetectedStoreInternal {
     id: string // `${file}::${name}`
     file: string
@@ -662,6 +671,157 @@ interface DetectedStoreInternal {
     instanceNames: Set<string> // e.g. 'appStore' for `const appStore = new AppStore()`
     batchMethodNames: Set<string>
     subscriberCount: number
+    mobx?: MobxStoreMeta
+}
+
+function hasValueMobxImport(imports: ReadonlyMap<string, ImportBinding>): boolean {
+    for (const imp of imports.values()) {
+        if (imp.spec === 'mobx' && !imp.isTypeOnly) return true
+    }
+    return false
+}
+
+function resolveMobxImportedName(
+    expr: ts.Expression,
+    imports: ReadonlyMap<string, ImportBinding>,
+): string | null {
+    const u = unwrapExpr(expr)
+    if (ts.isIdentifier(u)) {
+        const imp = imports.get(u.text)
+        if (imp && imp.spec === 'mobx' && !imp.isTypeOnly) {
+            return imp.importedName
+        }
+        return null
+    }
+    if (ts.isPropertyAccessExpression(u)) {
+        const base = resolveMobxImportedName(u.expression, imports)
+        if (!base) return null
+        if (base === '*' || base === 'default') return u.name.text
+        return `${base}.${u.name.text}`
+    }
+    return null
+}
+
+function isMobxActionAnnotationName(mobxName: string | null): boolean {
+    return mobxName === 'action'
+        || mobxName === 'action.bound'
+        || mobxName === 'autoAction'
+        || mobxName === 'autoAction.bound'
+        || mobxName === 'flow'
+        || mobxName === 'flow.bound'
+        || mobxName === 'override'
+}
+
+function isMobxActionAnnotation(expr: ts.Expression, imports: ReadonlyMap<string, ImportBinding>): boolean {
+    const u = unwrapExpr(expr)
+    const target = ts.isCallExpression(u) ? unwrapExpr(u.expression) : u
+    return isMobxActionAnnotationName(resolveMobxImportedName(target, imports))
+}
+
+function getMobxDecoratorKind(
+    member: ts.ClassElement,
+    imports: ReadonlyMap<string, ImportBinding>,
+): 'action' | 'observable' | null {
+    if (!ts.canHaveDecorators(member)) return null
+    const decorators = ts.getDecorators(member)
+    if (!decorators) return null
+    let kind: 'action' | 'observable' | null = null
+    for (const dec of decorators) {
+        const u = unwrapExpr(dec.expression)
+        const target = ts.isCallExpression(u) ? unwrapExpr(u.expression) : u
+        const mobxName = resolveMobxImportedName(target, imports)
+        if (!mobxName) continue
+        if (isMobxActionAnnotationName(mobxName)) return 'action'
+        if (mobxName === 'observable' || mobxName.startsWith('observable.')) {
+            kind = 'observable'
+        }
+    }
+    return kind
+}
+
+function isMobxActionCall(
+    call: ts.CallExpression,
+    imports: ReadonlyMap<string, ImportBinding>,
+): boolean {
+    const mobxName = resolveMobxImportedName(call.expression, imports)
+    return mobxName === 'action'
+        || mobxName === 'action.bound'
+        || mobxName === 'autoAction'
+        || mobxName === 'autoAction.bound'
+}
+
+function isMobxBatchCall(
+    call: ts.CallExpression,
+    imports: ReadonlyMap<string, ImportBinding>,
+): boolean {
+    const mobxName = resolveMobxImportedName(call.expression, imports)
+    return mobxName === 'runInAction'
+        || mobxName === 'transaction'
+        || mobxName === 'action'
+        || mobxName === 'action.bound'
+        || mobxName === 'autoAction'
+        || mobxName === 'autoAction.bound'
+        || mobxName === 'flow'
+        || mobxName === 'flow.bound'
+}
+
+function isAsyncFunctionLike(node: ts.Node): boolean {
+    if (!ts.canHaveModifiers(node)) return false
+    const mods = ts.getModifiers(node)
+    return Boolean(mods?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
+}
+
+function resolveObjectLiteralExpr(
+    expr: ts.Expression,
+    idx?: FileIndex,
+    localVars?: ReadonlyMap<string, ts.VariableDeclaration>,
+    depth = 0,
+): ts.ObjectLiteralExpression | null {
+    if (depth > 4) return null
+    const u = unwrapExpr(expr)
+    if (ts.isObjectLiteralExpression(u)) return u
+    if (ts.isIdentifier(u)) {
+        const decl = localVars?.get(u.text) ?? idx?.variables.get(u.text)
+        if (decl?.initializer) {
+            return resolveObjectLiteralExpr(decl.initializer, idx, localVars, depth + 1)
+        }
+    }
+    return null
+}
+
+function extractMobxOverrideAnnotations(
+    overrideArg: ts.Expression | undefined,
+    idx: FileIndex,
+    localVars?: ReadonlyMap<string, ts.VariableDeclaration>,
+): { disabledActions: Set<string>, explicitActions: Set<string> } {
+    const disabledActions = new Set<string>()
+    const explicitActions = new Set<string>()
+    if (!overrideArg) return { disabledActions, explicitActions }
+
+    const visitObj = (obj: ts.ObjectLiteralExpression, depth: number) => {
+        if (depth > 4) return
+        for (const prop of obj.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+                const name = getPropertyNameText(prop.name)
+                if (!name) continue
+                const init = unwrapExpr(prop.initializer)
+                if (init.kind === ts.SyntaxKind.FalseKeyword) {
+                    disabledActions.add(name)
+                }
+                else if (isMobxActionAnnotation(init, idx.imports)) {
+                    explicitActions.add(name)
+                }
+            }
+            else if (ts.isSpreadAssignment(prop)) {
+                const spreadObj = resolveObjectLiteralExpr(prop.expression, idx, localVars, depth + 1)
+                if (spreadObj) visitObj(spreadObj, depth + 1)
+            }
+        }
+    }
+
+    const obj = resolveObjectLiteralExpr(overrideArg, idx, localVars)
+    if (obj) visitObj(obj, 0)
+    return { disabledActions, explicitActions }
 }
 
 function extractFieldsFromTypeNode(
@@ -892,17 +1052,20 @@ function extractClassBatchMethods(
 function extractAutoObservableClassFields(
     cls: ts.ClassDeclaration | ts.ClassExpression,
     overrideArg?: ts.Expression,
+    idx?: FileIndex,
+    localVars?: ReadonlyMap<string, ts.VariableDeclaration>,
 ): Set<string> {
     const excluded = new Set<string>()
     if (overrideArg) {
-        const u = unwrapExpr(overrideArg)
-        if (ts.isObjectLiteralExpression(u)) {
+        const u = resolveObjectLiteralExpr(overrideArg, idx, localVars)
+        if (u) {
             for (const prop of u.properties) {
                 if (ts.isPropertyAssignment(prop)) {
                     const name = getPropertyNameText(prop.name)
                     const init = unwrapExpr(prop.initializer)
                     if (name && (init.kind === ts.SyntaxKind.FalseKeyword
-                        || (ts.isIdentifier(init) && MOBX_NON_STATE_ANNOTATIONS.has(init.text)))) {
+                        || (ts.isIdentifier(init) && MOBX_NON_STATE_ANNOTATIONS.has(init.text))
+                        || (ts.isPropertyAccessExpression(init) && ts.isIdentifier(init.expression) && MOBX_NON_STATE_ANNOTATIONS.has(init.expression.text)))) {
                         excluded.add(name)
                     }
                 }
@@ -941,11 +1104,17 @@ function detectReactiveStores(
 
     for (const idx of indices.values()) {
         if (isTestFile(idx.file)) continue
+        const fileHasMobx = hasValueMobxImport(idx.imports)
 
-        // 1. Inspect classes calling a reactive factory
+        // 1. Inspect classes calling a reactive factory (or using MobX decorators)
         for (const [className, cls] of idx.classes) {
             let matchedFactory: string | null = null
             const fields = new Set<string>()
+            let mobxIsAutoObservable = false
+            let mobxIsObservable = false
+            let hasMobxDecorators = false
+            const mobxDisabledActions = new Set<string>()
+            const mobxExplicitActions = new Set<string>()
 
             const inspectCall = (call: ts.CallExpression, localVars?: ReadonlyMap<string, ts.VariableDeclaration>) => {
                 const factoryName = isCalleeNamed(call.expression, reactiveFactories, idx.imports)
@@ -956,23 +1125,55 @@ function detectReactiveStores(
                 if (firstArg.kind !== ts.SyntaxKind.ThisKeyword) return
 
                 matchedFactory = factoryName
-                const isMakeObservable = factoryName === 'makeObservable'
+                const isMobxAnnotations = factoryName === 'makeObservable' || factoryName === 'makeAutoObservable'
 
                 if (call.typeArguments && call.typeArguments.length > 0) {
                     extractFieldsFromTypeNode(call.typeArguments[0], idx.file, indices, fields, new Set())
                 }
                 if (call.arguments.length >= 2) {
-                    extractFieldsFromExpr(call.arguments[1], idx.file, indices, fields, isMakeObservable, false, new Set(), localVars)
+                    extractFieldsFromExpr(call.arguments[1], idx.file, indices, fields, isMobxAnnotations, false, new Set(), localVars)
                 }
                 if (factoryName === 'makeAutoObservable') {
-                    for (const f of extractAutoObservableClassFields(cls, call.arguments[1])) {
+                    for (const f of extractAutoObservableClassFields(cls, call.arguments[1], idx, localVars)) {
                         fields.add(f)
+                    }
+                }
+
+                if (fileHasMobx) {
+                    const mobxCallee = resolveMobxImportedName(call.expression, idx.imports)
+                    if (mobxCallee === 'makeAutoObservable') {
+                        mobxIsAutoObservable = true
+                        const overrides = extractMobxOverrideAnnotations(call.arguments[1], idx, localVars)
+                        for (const d of overrides.disabledActions) mobxDisabledActions.add(d)
+                        for (const a of overrides.explicitActions) mobxExplicitActions.add(a)
+                    }
+                    else if (mobxCallee === 'makeObservable') {
+                        mobxIsObservable = true
+                        const annotations = extractMobxOverrideAnnotations(call.arguments[1], idx, localVars)
+                        for (const a of annotations.explicitActions) mobxExplicitActions.add(a)
                     }
                 }
             }
 
-            // Scan class property initializers and constructor for reactive factory calls
+            // Scan class property initializers, decorators, and constructor for reactive factory calls
             for (const member of cls.members) {
+                if (fileHasMobx && (ts.isPropertyDeclaration(member) || ts.isMethodDeclaration(member)) && member.name) {
+                    const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
+                    if (!mods?.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) {
+                        const decKind = getMobxDecoratorKind(member, idx.imports)
+                        const memberName = getPropertyNameText(member.name)
+                        if (decKind && memberName) {
+                            hasMobxDecorators = true
+                            if (decKind === 'observable' && ts.isPropertyDeclaration(member)) {
+                                fields.add(memberName)
+                            }
+                            else if (decKind === 'action') {
+                                mobxExplicitActions.add(memberName)
+                            }
+                        }
+                    }
+                }
+
                 if (ts.isConstructorDeclaration(member) && member.body) {
                     const ctorVars = new Map<string, ts.VariableDeclaration>()
                     const collectVars = (n: ts.Node) => {
@@ -999,6 +1200,9 @@ function detectReactiveStores(
                 }
             }
 
+            if (!matchedFactory && hasMobxDecorators && fields.size > 0) {
+                matchedFactory = '@observable'
+            }
             if (!matchedFactory) continue
 
             // Fallback: if factory matched (e.g. plainStore(this, importedInit)) and no fields extracted yet,
@@ -1025,6 +1229,14 @@ function detectReactiveStores(
                 }
             }
 
+            const mobx: MobxStoreMeta | undefined = (mobxIsAutoObservable || mobxIsObservable || hasMobxDecorators)
+                ? {
+                    isAutoObservable: mobxIsAutoObservable,
+                    disabledAutoActions: mobxDisabledActions,
+                    explicitActions: mobxExplicitActions,
+                }
+                : undefined
+
             const sortedFields = [...fields]
             stores.push({
                 id: `${idx.file}::${className}`,
@@ -1038,6 +1250,7 @@ function detectReactiveStores(
                 instanceNames,
                 batchMethodNames: extractClassBatchMethods(cls, batchWrappers, idx.imports),
                 subscriberCount: 0,
+                mobx,
             })
         }
 
@@ -1439,10 +1652,11 @@ interface SyncSegment {
     writes: Array<{ field: string, line: number }>
     uniqueFields: Set<string>
     terminated: boolean
+    batched: boolean
 }
 
-function createSegment(): SyncSegment {
-    return { writes: [], uniqueFields: new Set(), terminated: false }
+function createSegment(batched = false): SyncSegment {
+    return { writes: [], uniqueFields: new Set(), terminated: false, batched }
 }
 
 function cloneSegment(seg: SyncSegment): SyncSegment {
@@ -1450,6 +1664,7 @@ function cloneSegment(seg: SyncSegment): SyncSegment {
         writes: [...seg.writes],
         uniqueFields: new Set(seg.uniqueFields),
         terminated: seg.terminated,
+        batched: seg.batched,
     }
 }
 
@@ -1505,6 +1720,7 @@ function isBatchCall(
     batchNames: ReadonlySet<string>,
     fileAliases: ReadonlyMap<string, ImportBinding>,
 ): boolean {
+    if (isMobxBatchCall(call, fileAliases)) return true
     const callee = unwrapExpr(call.expression)
     if (ts.isIdentifier(callee)) {
         if (batchNames.has(callee.text)) return true
@@ -1524,11 +1740,12 @@ function analyzeThisWritesInBody(
     reactiveFields: ReadonlySet<string>,
     batchNames: ReadonlySet<string>,
     fileAliases: ReadonlyMap<string, ImportBinding>,
+    initialSegmentBatched = false,
 ): BurstRecord | null {
     const bursts: BurstRecord[] = []
 
-    const analyzeNestedCallback = (fn: ts.ArrowFunction | ts.FunctionExpression) => {
-        const nestedSeg = createSegment()
+    const analyzeNestedCallback = (fn: ts.ArrowFunction | ts.FunctionExpression, batched = false) => {
+        const nestedSeg = createSegment(batched)
         if (ts.isBlock(fn.body)) {
             walkBlock(fn.body, nestedSeg)
         }
@@ -1551,12 +1768,37 @@ function analyzeThisWritesInBody(
         if (ts.isAwaitExpression(expr)) {
             walkExpr(expr.expression, seg)
             flushSegment(seg, bursts, 2, 2)
+            seg.batched = false
             return
         }
 
         if (ts.isCallExpression(expr)) {
+            if (isMobxActionCall(expr, fileAliases)) {
+                // Synchronous MobX action(...) callbacks are batched; async action callbacks
+                // are batched only before their first await.
+                for (const arg of expr.arguments) {
+                    const u = unwrapExpr(arg)
+                    if ((ts.isArrowFunction(u) || ts.isFunctionExpression(u)) && isAsyncFunctionLike(u)) {
+                        analyzeNestedCallback(u, true)
+                    }
+                }
+                return
+            }
             if (isBatchCall(expr, batchNames, fileAliases)) {
                 // Skip arguments of batch(...) wrapper — writes inside are batched!
+                return
+            }
+            if (seg.batched && isIterationCall(expr)) {
+                walkExpr(expr.expression, seg)
+                for (const arg of expr.arguments) {
+                    const u = unwrapExpr(arg)
+                    if ((ts.isArrowFunction(u) || ts.isFunctionExpression(u)) && !isAsyncFunctionLike(u)) {
+                        analyzeNestedCallback(u, true)
+                    }
+                    else {
+                        walkExpr(arg, seg)
+                    }
+                }
                 return
             }
             walkExpr(expr.expression, seg)
@@ -1570,10 +1812,12 @@ function analyzeThisWritesInBody(
                 walkExpr(expr.right, seg)
                 const targets = extractThisFieldTarget(expr.left, reactiveFields)
                 if (targets.length > 0) {
-                    const line = lineOf(sf, expr)
-                    for (const field of targets) {
-                        seg.writes.push({ field, line })
-                        seg.uniqueFields.add(field)
+                    if (!seg.batched) {
+                        const line = lineOf(sf, expr)
+                        for (const field of targets) {
+                            seg.writes.push({ field, line })
+                            seg.uniqueFields.add(field)
+                        }
                     }
                 }
                 else {
@@ -1589,6 +1833,7 @@ function analyzeThisWritesInBody(
                 const branch = cloneSegment(seg)
                 walkExpr(expr.right, branch)
                 recordBurstIfOffending(branch, bursts, 2, 2)
+                if (!branch.batched) seg.batched = false
                 return
             }
             walkExpr(expr.left, seg)
@@ -1604,6 +1849,7 @@ function analyzeThisWritesInBody(
             walkExpr(expr.whenFalse, whenFalse)
             recordBurstIfOffending(whenTrue, bursts, 2, 2)
             recordBurstIfOffending(whenFalse, bursts, 2, 2)
+            if (!whenTrue.batched || !whenFalse.batched) seg.batched = false
             return
         }
 
@@ -1611,10 +1857,12 @@ function analyzeThisWritesInBody(
             && (expr.operator === ts.SyntaxKind.PlusPlusToken || expr.operator === ts.SyntaxKind.MinusMinusToken)) {
             const targets = extractThisFieldTarget(expr.operand, reactiveFields)
             if (targets.length > 0) {
-                const line = lineOf(sf, expr)
-                for (const field of targets) {
-                    seg.writes.push({ field, line })
-                    seg.uniqueFields.add(field)
+                if (!seg.batched) {
+                    const line = lineOf(sf, expr)
+                    for (const field of targets) {
+                        seg.writes.push({ field, line })
+                        seg.uniqueFields.add(field)
+                    }
                 }
                 return
             }
@@ -1684,16 +1932,19 @@ function analyzeThisWritesInBody(
                 else if (thenSeg.terminated) {
                     seg.writes = elseSeg.writes
                     seg.uniqueFields = elseSeg.uniqueFields
+                    seg.batched = elseSeg.batched
                 }
                 else if (elseSeg.terminated) {
                     seg.writes = thenSeg.writes
                     seg.uniqueFields = thenSeg.uniqueFields
+                    seg.batched = thenSeg.batched
                 }
                 else if (thenSeg.writes.length > 0 && elseSeg.writes.length > 0) {
                     // Both mutually exclusive branches wrote at least once and survived; carry one feasible path
                     const chosen = thenSeg.uniqueFields.size <= elseSeg.uniqueFields.size ? thenSeg : elseSeg
                     seg.writes = chosen.writes
                     seg.uniqueFields = chosen.uniqueFields
+                    seg.batched = thenSeg.batched && elseSeg.batched
                 }
                 else {
                     // At least one branch cleared (e.g. via await) — keep only writes that survived both
@@ -1701,12 +1952,16 @@ function analyzeThisWritesInBody(
                         seg.writes = []
                         seg.uniqueFields = new Set()
                     }
+                    seg.batched = thenSeg.batched && elseSeg.batched
                 }
             }
             else {
                 // No else branch: if `then` terminated, fallthrough keeps pre-if `seg`.
                 // If `then` did not terminate, keep pre-if `seg` (already checked inside `thenSeg`)
                 // so unrelated sequential `if (a)` / `if (!a)` blocks never merge falsely.
+                if (!thenSeg.terminated && !thenSeg.batched) {
+                    seg.batched = false
+                }
             }
             return
         }
@@ -1715,6 +1970,7 @@ function analyzeThisWritesInBody(
             walkExpr(stmt.expression, seg)
             let hasDefault = false
             let allTerminated = true
+            let anyClauseUnbatched = false
             let fallthrough: SyncSegment | null = null
             for (const clause of stmt.caseBlock.clauses) {
                 if (ts.isDefaultClause(clause)) hasDefault = true
@@ -1723,6 +1979,7 @@ function analyzeThisWritesInBody(
                     walkStmt(s, clauseSeg)
                 }
                 recordBurstIfOffending(clauseSeg, bursts, 2, 2)
+                if (!clauseSeg.batched) anyClauseUnbatched = true
                 if (clauseSeg.terminated) {
                     fallthrough = null
                 }
@@ -1736,6 +1993,9 @@ function analyzeThisWritesInBody(
                 seg.uniqueFields = new Set()
                 seg.terminated = true
             }
+            else if (anyClauseUnbatched) {
+                seg.batched = false
+            }
             return
         }
 
@@ -1745,19 +2005,22 @@ function analyzeThisWritesInBody(
             recordBurstIfOffending(trySeg, bursts, 2, 2)
 
             if (stmt.catchClause) {
-                const catchSeg = createSegment()
+                const catchSeg = createSegment(seg.batched && trySeg.batched)
                 walkBlock(stmt.catchClause.block, catchSeg)
                 recordBurstIfOffending(catchSeg, bursts, 2, 2)
             }
 
             if (stmt.finallyBlock) {
-                const finSeg = trySeg.terminated ? createSegment() : cloneSegment(trySeg)
+                const finSeg = trySeg.terminated
+                    ? createSegment(seg.batched && trySeg.batched)
+                    : cloneSegment(trySeg)
                 walkBlock(stmt.finallyBlock, finSeg)
                 recordBurstIfOffending(finSeg, bursts, 2, 2)
                 if (!trySeg.terminated) {
                     seg.writes = finSeg.writes
                     seg.uniqueFields = finSeg.uniqueFields
                     seg.terminated = finSeg.terminated
+                    seg.batched = finSeg.batched
                 }
                 else {
                     seg.terminated = true
@@ -1766,6 +2029,7 @@ function analyzeThisWritesInBody(
             else if (!trySeg.terminated) {
                 seg.writes = trySeg.writes
                 seg.uniqueFields = trySeg.uniqueFields
+                seg.batched = trySeg.batched
             }
             return
         }
@@ -1798,6 +2062,9 @@ function analyzeThisWritesInBody(
                 walkExpr(stmt.expression, bodySeg)
                 recordBurstIfOffending(bodySeg, bursts, 2, 2)
             }
+            if (!bodySeg.terminated && !bodySeg.batched) {
+                seg.batched = false
+            }
             return
         }
 
@@ -1815,7 +2082,7 @@ function analyzeThisWritesInBody(
         }
     }
 
-    const rootSeg = createSegment()
+    const rootSeg = createSegment(initialSegmentBatched)
     if (ts.isBlock(body)) walkBlock(body, rootSeg)
     else walkExpr(body, rootSeg)
     flushSegment(rootSeg, bursts, 2, 2)
@@ -2121,11 +2388,13 @@ function detectUnbatchedWrites(
 
             let methodName: string | null = null
             let body: ts.Block | ts.Expression | undefined
+            let isAsync = false
             if (ts.isMethodDeclaration(member) && member.body && member.name) {
                 const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
                 if (mods?.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) continue
                 methodName = getPropertyNameText(member.name)
                 body = member.body
+                isAsync = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
             }
             else if (ts.isPropertyDeclaration(member) && member.initializer && member.name) {
                 const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
@@ -2134,16 +2403,39 @@ function detectUnbatchedWrites(
                 if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
                     methodName = getPropertyNameText(member.name)
                     body = init.body
+                    isAsync = isAsyncFunctionLike(init)
                 }
             }
 
             if (!methodName || !body) continue
             if (store.batchMethodNames.has(methodName)) continue
 
-            const burst = analyzeThisWritesInBody(body, idx.sf, store.fieldSet, store.batchMethodNames, idx.imports)
+            // In MobX, synchronous methods on `makeAutoObservable` classes (unless overridden to `false`)
+            // and methods marked `@action` / `action` / `action.bound` / `flow` are already wrapped in a
+            // MobX transaction. Async MobX action methods are batched only before their first `await`.
+            const isMobxActionMethod = Boolean(
+                store.mobx
+                && (store.mobx.explicitActions.has(methodName)
+                    || (store.mobx.isAutoObservable && !store.mobx.disabledAutoActions.has(methodName))),
+            )
+            if (isMobxActionMethod && !isAsync) continue
+
+            const burst = analyzeThisWritesInBody(
+                body,
+                idx.sf,
+                store.fieldSet,
+                store.batchMethodNames,
+                idx.imports,
+                isMobxActionMethod && isAsync,
+            )
             if (!burst) continue
 
             const amplification = burst.writeCount * Math.max(1, store.subscriberCount)
+            const fix = store.mobx
+                ? (isMobxActionMethod && isAsync
+                    ? `Wrap the post-await writes (${burst.fields.join(', ')}) in runInAction(() => { ... }) so MobX batches them into a single transaction.`
+                    : `Wrap the synchronous writes (${burst.fields.join(', ')}) in runInAction(() => { ... }) or mark ${store.name}.${methodName} as a MobX action.`)
+                : `Wrap the synchronous writes (${burst.fields.join(', ')}) in this.batch(() => { ... }) or a single batched transaction.`
             issues.push({
                 kind: 'unbatched-multi-write',
                 file: store.file,
@@ -2155,7 +2447,7 @@ function detectUnbatchedWrites(
                 subscriberCount: store.subscriberCount,
                 amplification,
                 detail: `${store.name}.${methodName} performs ${burst.writeCount} unbatched synchronous reactive writes (${burst.fields.join(', ')}), notifying ${store.subscriberCount} subscriber(s) ${burst.writeCount}x (amplification ${amplification}).`,
-                fix: `Wrap the synchronous writes (${burst.fields.join(', ')}) in this.batch(() => { ... }) or a single batched transaction.`,
+                fix,
             })
         }
     }
@@ -2175,6 +2467,10 @@ function detectUnbatchedWrites(
                 const subscriberCount = matchedStore?.subscriberCount ?? 0
                 const amplification = burst.writeCount * Math.max(1, subscriberCount)
                 const fieldSummary = burst.fields.length > 0 ? ` (${burst.fields.join(', ')})` : ''
+                const isMobxTarget = matchedStore ? Boolean(matchedStore.mobx) : hasValueMobxImport(idx.imports)
+                const fix = isMobxTarget
+                    ? `Merge the consecutive ${burst.storeTarget}.setState calls into a single update or wrap them in runInAction(() => { ... }).`
+                    : `Merge the consecutive ${burst.storeTarget}.setState calls into a single setState update or wrap them in batch(() => { ... }).`
                 issues.push({
                     kind: 'unbatched-multi-write',
                     file: idx.file,
@@ -2186,7 +2482,7 @@ function detectUnbatchedWrites(
                     subscriberCount,
                     amplification,
                     detail: `${fn.name} calls ${burst.storeTarget}.setState ${burst.writeCount} times synchronously without batching${fieldSummary} (amplification ${amplification}).`,
-                    fix: `Merge the consecutive ${burst.storeTarget}.setState calls into a single setState update or wrap them in batch(() => { ... }).`,
+                    fix,
                 })
             }
         }

@@ -201,6 +201,14 @@ export const DEFAULT_SKIP_DIRS = [
     'fixtures',
 ] as const
 
+export const DEFAULT_PROD_SKIP_DIRS = [
+    '__tests__',
+    '__mocks__',
+    '__fixtures__',
+    '__parity__',
+    '__snapshots__',
+] as const
+
 export const DEFAULT_TEST_ROOTS = ['test', 'tests', '__tests__'] as const
 
 export const DEFAULT_LIMITS: ResolvedArchrayLimits = {

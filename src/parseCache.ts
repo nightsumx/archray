@@ -8,7 +8,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
-export const PARSE_CACHE_VERSION = 10
+export const PARSE_CACHE_VERSION = 12
 
 export interface ParseCacheEntry<T> {
     hash: string

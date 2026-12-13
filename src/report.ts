@@ -255,13 +255,21 @@ export function printCompactSummary(report: ArchReport, elapsedMs: number) {
         { label: 'testHygiene', value: s.testHygiene ?? 0 },
     )
 
-    let zeroCount = 0
-    for (const m of metrics) {
-        if (m.value > 0) {
-            console.log(`  ${m.label.padEnd(24)} ${String(m.value).padStart(5)} !`)
+    const nonZero = metrics.filter(m => m.value > 0)
+    const zeroCount = metrics.length - nonZero.length
+    if (nonZero.length > 6) {
+        const half = Math.ceil(nonZero.length / 2)
+        for (let i = 0; i < half; i++) {
+            const left = nonZero[i]
+            const right = nonZero[i + half]
+            const lStr = `${left.label.padEnd(23)} ${String(left.value).padStart(5)} !`
+            const rStr = right ? `    ${right.label.padEnd(23)} ${String(right.value).padStart(5)} !` : ''
+            console.log(`  ${lStr}${rStr}`)
         }
-        else {
-            zeroCount++
+    }
+    else {
+        for (const m of nonZero) {
+            console.log(`  ${m.label.padEnd(24)} ${String(m.value).padStart(5)} !`)
         }
     }
     console.log(`  (${zeroCount} other checks at 0; pass --verbose for full table)`)
@@ -378,6 +386,27 @@ function printReactGraphFindings(
     }
 }
 
+function compactDetail(detail: string, maxLen: number = 96): string {
+    const trimmed = detail.trim()
+    if (trimmed.length <= maxLen) return trimmed
+    const semi = trimmed.indexOf('; ')
+    if (semi >= 24 && semi <= maxLen) return trimmed.slice(0, semi)
+    // Match a real sentence boundary (". " followed by an uppercase letter, avoiding "e.g. " / "i.e. ")
+    const sentenceMatch = /\.\s+[A-Z]/.exec(trimmed)
+    if (sentenceMatch && sentenceMatch.index >= 24 && sentenceMatch.index <= maxLen) {
+        return trimmed.slice(0, sentenceMatch.index)
+    }
+    const slice = trimmed.slice(0, maxLen - 1)
+    const lastSpace = slice.lastIndexOf(' ')
+    const cut = lastSpace >= Math.floor(maxLen * 0.6) ? slice.slice(0, lastSpace) : slice
+    return `${cut.replace(/[\s,;:(]+$/, '')}…`
+}
+
+function compactChain(nodes: readonly string[], sep: string = ' -> ', maxNodes: number = 4): string {
+    if (nodes.length <= maxNodes) return nodes.join(sep)
+    return `${nodes[0]}${sep}…(${nodes.length - 2} hops)…${sep}${nodes[nodes.length - 1]}`
+}
+
 function printFrontendFindings(
     renderBugs: readonly FrontendRenderBug[],
     memoLeaks: readonly FrontendMemoLeak[],
@@ -385,13 +414,15 @@ function printFrontendFindings(
     perfBugs: readonly FrontendPerfBug[],
     showFile: boolean,
     maxPerKind?: number,
+    compact: boolean = false,
 ) {
+    const fmtDetail = (d: string) => (compact ? compactDetail(d) : d)
     if (renderBugs.length > 0) {
         const cap = maxPerKind ?? renderBugs.length
         console.log(`\nReact Render & Reconciliation Bugs (${renderBugs.length}):`)
         for (const r of renderBugs.slice(0, cap)) {
             const loc = showFile ? `${r.file}:${r.line}` : `:${r.line}`
-            console.log(`  [${r.kind}]  ${loc}  ${r.component}  — ${r.detail}`)
+            console.log(`  [${r.kind}]  ${loc}  ${r.component}  — ${fmtDetail(r.detail)}`)
         }
         if (renderBugs.length > cap) console.log(`  ... (+${renderBugs.length - cap} more; run \`--rule frontend\`)`)
     }
@@ -400,7 +431,7 @@ function printFrontendFindings(
         console.log(`\nReact Memoization & Stability Leaks (${memoLeaks.length}):`)
         for (const m of memoLeaks.slice(0, cap)) {
             const loc = showFile ? `${m.file}:${m.line}` : `:${m.line}`
-            console.log(`  [${m.kind}]  ${loc}  ${m.component}  — ${m.detail}`)
+            console.log(`  [${m.kind}]  ${loc}  ${m.component}  — ${fmtDetail(m.detail)}`)
         }
         if (memoLeaks.length > cap) console.log(`  ... (+${memoLeaks.length - cap} more; run \`--rule frontend\`)`)
     }
@@ -409,7 +440,7 @@ function printFrontendFindings(
         console.log(`\nReact Effect Concurrency & Cleanup Hazards (${effectHazards.length}):`)
         for (const e of effectHazards.slice(0, cap)) {
             const loc = showFile ? `${e.file}:${e.line}` : `:${e.line}`
-            console.log(`  [${e.kind}]  ${loc}  ${e.component}  — ${e.detail}`)
+            console.log(`  [${e.kind}]  ${loc}  ${e.component}  — ${fmtDetail(e.detail)}`)
         }
         if (effectHazards.length > cap) console.log(`  ... (+${effectHazards.length - cap} more; run \`--rule frontend\`)`)
     }
@@ -418,7 +449,7 @@ function printFrontendFindings(
         console.log(`\nBrowser Pipeline, A11y & Bundle Split Hazards (${perfBugs.length}):`)
         for (const p of perfBugs.slice(0, cap)) {
             const loc = showFile ? `${p.file}:${p.line}` : `:${p.line}`
-            console.log(`  [${p.kind}]  ${loc}  — ${p.detail}`)
+            console.log(`  [${p.kind}]  ${loc}  — ${fmtDetail(p.detail)}`)
         }
         if (perfBugs.length > cap) console.log(`  ... (+${perfBugs.length - cap} more; run \`--rule frontend\`)`)
     }
@@ -731,35 +762,75 @@ function renderBudgetTree(nodes: readonly DirTreeNode[], indent: string = '') {
     }
 }
 
+function formatHubRules(rules: readonly string[], compact: boolean): string {
+    if (!compact || rules.length <= 4) return rules.join(', ')
+    const grouped = new Map<string, { first: string, count: number }>()
+    for (const r of rules) {
+        const paren = r.indexOf('(')
+        const base = paren > 0 ? r.slice(0, paren) : r
+        const prev = grouped.get(base)
+        if (prev) prev.count++
+        else grouped.set(base, { first: r, count: 1 })
+    }
+    const tags = [...grouped.entries()].map(([base, info]) =>
+        info.count > 1 ? `${base}×${info.count}` : info.first,
+    )
+    if (tags.length <= 4) return tags.join(', ')
+    return `${tags.slice(0, 4).join(', ')}, +${tags.length - 4} more`
+}
+
 function printHubs(hubs: readonly RootCauseHub[], limit?: number, compact: boolean = false) {
     if (hubs.length === 0) return
     const shown = limit && hubs.length > limit ? hubs.slice(0, limit) : hubs
     const suffix = limit && hubs.length > limit ? ` (top ${shown.length} of ${hubs.length}; \`--all\` for all)` : ''
     console.log(`\nRoot-Cause Leverage Hubs${suffix}:`)
+    const seenHints = new Set<string>()
     for (const h of shown) {
         const churnTag = h.commits !== undefined ? ` | ${String(h.commits).padStart(3)}c` : ''
-        console.log(`  [${String(h.impactCount).padStart(2)} pts | ${h.role.padEnd(6)}${churnTag}] ${h.file}  (${h.rules.join(', ')})`)
+        const rulesStr = formatHubRules(h.rules, compact)
+        console.log(`  [${String(h.impactCount).padStart(2)} pts | ${h.role.padEnd(6)}${churnTag}] ${h.file}  (${rulesStr})`)
         if (h.sampleCallers.length > 0) {
-            const maxCallers = compact ? 5 : 8
+            const maxCallers = compact ? 4 : 8
             const callers = h.sampleCallers.length > maxCallers
                 ? `${h.sampleCallers.slice(0, maxCallers).join(', ')} (+${h.sampleCallers.length - maxCallers} more)`
                 : h.sampleCallers.join(', ')
             console.log(`      Callers: ${callers}`)
         }
-        if (!compact || !h.hint.startsWith('Source of ')) {
+        if (!compact || (!h.hint.startsWith('Source of ') && !seenHints.has(h.hint))) {
+            seenHints.add(h.hint)
             console.log(`      Design:  ${h.hint}`)
         }
     }
 }
 
-function printFileCycles(cycles: readonly CycleWithEdges[]) {
+interface FileCyclePrintOpts {
+    maxCycles?: number
+    maxEdgesPerCycle?: number
+    cmd?: string
+}
+
+function printFileCycles(cycles: readonly CycleWithEdges[], opts?: FileCyclePrintOpts) {
     if (cycles.length === 0) return
+    const maxCycles = opts?.maxCycles
+    const maxEdges = opts?.maxEdgesPerCycle
+    const shown = maxCycles && cycles.length > maxCycles ? cycles.slice(0, maxCycles) : cycles
     console.log(`\nFile Cycles (${cycles.length}):`)
-    for (const c of cycles) {
-        console.log(`  - [${c.kind}] ${c.files.join(' <-> ')}`)
-        for (const e of c.edges) {
+    for (const c of shown) {
+        const chain = maxCycles && c.files.length > 5
+            ? `${c.files.slice(0, 4).join(' <-> ')} <-> … (+${c.files.length - 4} files)`
+            : c.files.join(' <-> ')
+        console.log(`  - [${c.kind}] ${chain}`)
+        const edges = maxEdges && c.edges.length > maxEdges ? c.edges.slice(0, maxEdges) : c.edges
+        for (const e of edges) {
             console.log(`      ${e.from}:${e.line} -> ${e.to} [${e.kind}]`)
         }
+        if (maxEdges && c.edges.length > maxEdges) {
+            console.log(`      ... (+${c.edges.length - maxEdges} more edges)`)
+        }
+    }
+    if (maxCycles && cycles.length > maxCycles) {
+        const cmd = opts?.cmd ?? 'archray'
+        console.log(`  ... (+${cycles.length - maxCycles} more cycles; run \`${cmd} --rule cycle\`)`)
     }
 }
 
@@ -791,7 +862,7 @@ function printTestImpact(tests?: TestImpact) {
     console.log(`\nVerify Tests (${label}): \`bunx vitest run ${cmdFiles}\`${extra}`)
 }
 
-function printInternalAnatomy(file: string, anatomy: readonly InternalSymbolDetail[], limit?: number) {
+function printInternalAnatomy(file: string, anatomy: readonly InternalSymbolDetail[], limit?: number, cmd: string = 'archray') {
     const shown = limit && anatomy.length > limit ? anatomy.slice(0, limit) : anatomy
     for (const sym of shown) {
         const tag = sym.mutable ? `${sym.kind}:mut` : sym.kind
@@ -799,7 +870,7 @@ function printInternalAnatomy(file: string, anatomy: readonly InternalSymbolDeta
         console.log(`      ${sym.name.padEnd(24)} [${tag.padEnd(9)} :${String(sym.line).padStart(4)}] deg=${String(sym.degree).padStart(2)} (in=${sym.inCount}, out=${sym.outCount})${targets}`)
     }
     if (limit && anatomy.length > limit) {
-        console.log(`      ... (+${anatomy.length - limit} more symbols; run \`bun run arch ${file}\` for full SCC graph)`)
+        console.log(`      ... (+${anatomy.length - limit} more symbols; run \`${cmd} ${file}\` for full SCC graph)`)
     }
 }
 
@@ -828,17 +899,24 @@ function printModuleCycle(c: ModuleCycleInfo, detailed: boolean) {
     }
 }
 
-function printContainerDetail(c: ContainerCohesion) {
+function printContainerDetail(c: ContainerCohesion, compact: boolean = false) {
     console.log(`  LCOM4=${c.lcom4}  ${c.kind} ${c.file}:${c.line}::${c.name} (${c.fields}f/${c.methods}m)`)
-    for (let i = 0; i < c.clusters.length; i++) {
-        const cl = c.clusters[i]
+    const maxClusters = compact ? 4 : c.clusters.length
+    const shown = c.clusters.slice(0, maxClusters)
+    const fmtList = (items: readonly string[], max: number) =>
+        compact && items.length > max ? `${items.slice(0, max).join(', ')}, +${items.length - max}` : items.join(', ')
+    for (let i = 0; i < shown.length; i++) {
+        const cl = shown[i]
         if (i === 0 && cl.methods.length > 15) {
             console.log(`    cluster 1 (dominant): ${cl.fields.length} fields, ${cl.methods.length} methods`)
         }
         else {
-            const fStr = cl.fields.length > 0 ? `fields=[${cl.fields.join(', ')}] ` : ''
-            console.log(`    cluster ${i + 1} (isolated): ${fStr}methods=[${cl.methods.join(', ')}]`)
+            const fStr = cl.fields.length > 0 ? `fields=[${fmtList(cl.fields, 6)}] ` : ''
+            console.log(`    cluster ${i + 1} (isolated): ${fStr}methods=[${fmtList(cl.methods, 6)}]`)
         }
+    }
+    if (c.clusters.length > maxClusters) {
+        console.log(`    ... (+${c.clusters.length - maxClusters} more clusters)`)
     }
 }
 
@@ -968,7 +1046,7 @@ function printGroupedViolations(
     }
 }
 
-function printDeadByFile(exportsList: readonly DeadItem[], typesList: readonly DeadItem[], fileLimit?: number) {
+function printDeadByFile(exportsList: readonly DeadItem[], typesList: readonly DeadItem[], fileLimit?: number, cmd: string = 'archray') {
     if (exportsList.length === 0 && typesList.length === 0) return
     const byFile = new Map<string, string[]>()
     for (const e of [...exportsList, ...typesList]) {
@@ -983,7 +1061,7 @@ function printDeadByFile(exportsList: readonly DeadItem[], typesList: readonly D
         console.log(`    ${String(names.length).padStart(3)}  ${f}: ${names.join(', ')}`)
     }
     if (fileLimit && entries.length > fileLimit) {
-        console.log(`    ... (+${entries.length - fileLimit} more files; drill into a subdir or run \`bun run arch --rule dead\`)`)
+        console.log(`    ... (+${entries.length - fileLimit} more files; drill into a subdir or run \`${cmd} --rule dead\`)`)
     }
 }
 
@@ -1069,7 +1147,7 @@ function printGlobalRuntimeOverview(report: ArchReport, cmd: string, cap: number
         )
         printCappedLines(
             'Platform Hygiene',
-            sorted.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.symbol} — ${f.detail}`),
+            sorted.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.symbol} — ${compactDetail(f.detail)}`),
             'platformHygiene',
             cmd,
             cap,
@@ -1087,7 +1165,7 @@ function printGlobalRuntimeOverview(report: ArchReport, cmd: string, cap: number
     if (ioErrors.length > 0) {
         printCappedLines(
             'I/O Resilience',
-            ioErrors.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.symbol} — ${f.detail}`),
+            ioErrors.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.symbol} — ${compactDetail(f.detail)}`),
             'ioResilience',
             cmd,
             cap,
@@ -1103,7 +1181,7 @@ function printGlobalRuntimeOverview(report: ArchReport, cmd: string, cap: number
         )
         printCappedLines(
             'Lifecycle & Teardown Leaks',
-            sorted.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.owner}.${f.resource} — ${f.detail}`),
+            sorted.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.owner}.${f.resource} — ${compactDetail(f.detail)}`),
             'lifecycleLeak',
             cmd,
             cap,
@@ -1113,13 +1191,13 @@ function printGlobalRuntimeOverview(report: ArchReport, cmd: string, cap: number
     // 4. Boot-Graph Leaks
     const bootLines: string[] = [
         ...report.bootLeak.vendorLeaks.map(v =>
-            `[${v.kind}] ${v.culpritFile}:${v.line}  ${v.vendor} (chain: ${v.chain.join(' -> ')})`,
+            `[${v.kind}] ${v.culpritFile}:${v.line}  ${v.vendor} (${compactChain(v.chain)})`,
         ),
         ...report.bootLeak.lazyBarrelLeaks.map(l =>
             `[lazy-barrel-static-leak] ${l.barrelFile}:${l.line}  -> ${l.targetFile} (${l.subtreeFileCount} files)`,
         ),
         ...report.bootLeak.startupWaterfalls.map(w =>
-            `[${w.kind}] ${w.file}:${w.line}  ${w.detail}`,
+            `[${w.kind}] ${w.file}:${w.line}  ${compactDetail(w.detail)}`,
         ),
     ]
     if (bootLines.length > 0) {
@@ -1133,11 +1211,12 @@ function printGlobalRuntimeOverview(report: ArchReport, cmd: string, cap: number
         ),
         ...[...report.reactiveStorm.unbatchedWrites]
             .sort((a, b) => b.amplification - a.amplification || a.file.localeCompare(b.file) || a.line - b.line)
-            .map(u =>
-                `[unbatched-multi-write] ${u.file}:${u.line}  ${u.container}.${u.method}() (${u.writeCount}w x ${u.subscriberCount} subs)`,
-            ),
+            .map(u => {
+                const subTag = u.subscriberCount > 0 ? `${u.writeCount}w x ${u.subscriberCount} subs` : `${u.writeCount}w unbatched`
+                return `[unbatched-multi-write] ${u.file}:${u.line}  ${u.container}.${u.method}() (${subTag})`
+            }),
         ...report.reactiveStorm.selectorCollectionLeaks.map(s =>
-            `[selector-collection-alloc] ${s.file}:${s.line}  ${s.component} (${s.hookName}) — ${s.detail}`,
+            `[selector-collection-alloc] ${s.file}:${s.line}  ${s.component} (${s.hookName}) — ${compactDetail(s.detail)}`,
         ),
     ]
     if (reactiveLines.length > 0) {
@@ -1203,7 +1282,7 @@ function printGlobalRuntimeOverview(report: ArchReport, cmd: string, cap: number
     if (testHygieneErrors.length > 0) {
         printCappedLines(
             'Test & CI Hygiene',
-            testHygieneErrors.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.detail}`),
+            testHygieneErrors.map(f => `[${f.kind}] ${f.file}:${f.line}  ${compactDetail(f.detail)}`),
             'testHygiene',
             cmd,
             cap,
@@ -1247,21 +1326,35 @@ export function printOverviewReport(
         ...report.staticFileCycles.map(files => ({ kind: 'static' as const, files, edges: extractCycleEdges(report, files) })),
         ...report.dynamicFileCycles.map(files => ({ kind: 'dynamic' as const, files, edges: extractCycleEdges(report, files) })),
     ]
-    printFileCycles(fileCycles)
+    printFileCycles(fileCycles, { maxCycles: 3, maxEdgesPerCycle: 6, cmd })
 
     if (report.crossFileSymbolCycles.length > 0) {
+        const cap = 3
         console.log(`\nCross-File Function Cycles (${report.crossFileSymbolCycles.length}):`)
-        for (const c of report.crossFileSymbolCycles) {
-            console.log(`  - [${c.symbols.length} symbols] ${c.symbols.join(' <-> ')}`)
+        for (const c of report.crossFileSymbolCycles.slice(0, cap)) {
+            const symList = c.symbols.length > 6
+                ? `${c.symbols.slice(0, 6).join(' <-> ')} (+${c.symbols.length - 6} more)`
+                : c.symbols.join(' <-> ')
+            console.log(`  - [${c.symbols.length} symbols] ${symList}`)
+        }
+        if (report.crossFileSymbolCycles.length > cap) {
+            console.log(`  ... (+${report.crossFileSymbolCycles.length - cap} more cycles; run \`${cmd} --rule symbolCycle\`)`)
         }
     }
 
     if (report.internalSymbolCycles.length > 0) {
-        console.log(`\nInternal Symbol Hairballs (${report.internalSymbolCycles.length}, top glue symbols):`)
-        for (const c of report.internalSymbolCycles) {
+        const cap = 4
+        const sorted = [...report.internalSymbolCycles].sort((a, b) =>
+            b.symbols.length - a.symbols.length || (a.file ?? '').localeCompare(b.file ?? ''),
+        )
+        console.log(`\nInternal Symbol Hairballs (${sorted.length}, top glue symbols):`)
+        for (const c of sorted.slice(0, cap)) {
             console.log(`  - ${c.file} (${c.symbols.length} symbols in SCC):`)
             printOptimalSccCut(report, c)
-            printInternalAnatomy(c.file!, extractInternalCycleAnatomy(report, c), 4)
+            printInternalAnatomy(c.file!, extractInternalCycleAnatomy(report, c), 3, cmd)
+        }
+        if (sorted.length > cap) {
+            console.log(`  ... (+${sorted.length - cap} more hairballs; run \`${cmd} --rule internalCycle\`)`)
         }
     }
 
@@ -1271,8 +1364,15 @@ export function printOverviewReport(
     }
 
     if (report.splitContainers.length > 0) {
-        console.log(`\nLow-Cohesion Classes/Stores (LCOM4 > ${CONTAINER_LCOM4_LIMIT}, ${report.splitContainers.length}):`)
-        for (const c of report.splitContainers) printContainerDetail(c)
+        const cap = 4
+        const sorted = [...report.splitContainers].sort((a, b) =>
+            b.lcom4 - a.lcom4 || a.file.localeCompare(b.file) || a.line - b.line,
+        )
+        console.log(`\nLow-Cohesion Classes/Stores (LCOM4 > ${CONTAINER_LCOM4_LIMIT}, ${sorted.length}):`)
+        for (const c of sorted.slice(0, cap)) printContainerDetail(c, true)
+        if (sorted.length > cap) {
+            console.log(`  ... (+${sorted.length - cap} more; run \`${cmd} --rule containerSplit\`)`)
+        }
     }
 
     printReactGraphFindings(
@@ -1291,6 +1391,7 @@ export function printOverviewReport(
         report.frontend.perfBugs,
         true,
         4,
+        true,
     )
     printGlobalRuntimeOverview(report, cmd, 5)
 
@@ -1359,7 +1460,7 @@ export function printDirReport(report: ArchReport, scope: ResolvedScope, elapsed
         for (const { cycle, anatomy } of view.internalSymbolCycles) {
             console.log(`  - ${cycle.file} (${cycle.symbols.length} symbols):`)
             printOptimalSccCut(report, cycle)
-            printInternalAnatomy(cycle.file!, anatomy, isCoarseDir ? 5 : undefined)
+            printInternalAnatomy(cycle.file!, anatomy, isCoarseDir ? 5 : undefined, report.config.commandName)
         }
     }
 
@@ -1443,7 +1544,7 @@ export function printDirReport(report: ArchReport, scope: ResolvedScope, elapsed
         console.log(`\nDead Code in ${dirLabel}/:`)
         for (const f of view.deadFiles) console.log(`  - unused file: ${f}`)
         for (const d of view.duplicateExports) console.log(`  - duplicate export: ${d.file}${d.line ? `:${d.line}` : ''} [${d.names.join(' | ')}]`)
-        printDeadByFile(view.deadExports, view.deadTypes, isCoarseDir ? 10 : hasSubdirs ? 20 : undefined)
+        printDeadByFile(view.deadExports, view.deadTypes, isCoarseDir ? 10 : hasSubdirs ? 20 : undefined, report.config.commandName)
     }
 
     const nextTargets = tree.filter(n => !n.foldedCount).slice(0, 4).map(n => n.path)
@@ -2917,7 +3018,8 @@ function printStateIrReport(ir: StateIrReport): number {
         )
         console.log(`\n  Top Shared State Entities (showing ${Math.min(ranked.length, 20)} of ${ranked.length}):`)
         for (const e of ranked.slice(0, 20)) {
-            console.log(`    [${e.library.padEnd(14)}] ${e.file}:${e.line}  ${e.name}  (R=${readers.get(e.id) ?? 0}, W=${writers.get(e.id) ?? 0})`)
+            const label = [e.library, ...(e.isDerived ? ['derived'] : []), ...(e.isServerState ? ['server'] : [])].join('/')
+            console.log(`    [${label.padEnd(14)}] ${e.file}:${e.line}  ${e.name}  (R=${readers.get(e.id) ?? 0}, W=${writers.get(e.id) ?? 0})`)
         }
     }
     return ir.crossLibraryCycles.length

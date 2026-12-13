@@ -7,6 +7,7 @@ import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ArchrayConfig, ArchrayPreset, ResolvedArchrayConfig } from './config'
 import type { ArchBaseline } from './rules'
+import { writeFileAtomicSync } from './atomicWrite'
 import { applyPreset, isResolvedConfig, loadConfig, resolveConfig } from './config'
 import { computeDelta, readLastSnapshot, shouldUpdateSnapshot, writeLastSnapshot } from './delta'
 import { diffAuditHasFindings, runDiffAudit } from './diffAudit'
@@ -468,7 +469,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
 
     if (cli.update) {
         fs.mkdirSync(path.dirname(baselineFile), { recursive: true })
-        fs.writeFileSync(baselineFile, `${JSON.stringify(report.baseline, null, 4)}\n`)
+        writeFileAtomicSync(baselineFile, `${JSON.stringify(report.baseline, null, 4)}\n`)
         printSummaryTable(report, elapsedMs)
         console.log(`Baseline written to ${path.relative(repoRoot, baselineFile)}`)
         return 0
@@ -491,7 +492,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
 
         if (improvements.length > 0) {
             if (cli.autoRatchet) {
-                fs.writeFileSync(baselineFile, `${JSON.stringify(report.baseline, null, 4)}\n`)
+                writeFileAtomicSync(baselineFile, `${JSON.stringify(report.baseline, null, 4)}\n`)
                 printSummaryTable(report, elapsedMs)
                 console.log(`PASS (--auto-ratchet): locked ${improvements.length} improvement(s) into baseline:`)
                 for (const imp of improvements) console.log(`  - ${imp}`)
@@ -589,6 +590,15 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
             reactGraph: report.reactGraph,
             frontend: report.frontend,
             stateIr: report.stateIr,
+            bootLeak: report.bootLeak,
+            reactiveStorm: report.reactiveStorm,
+            contracts: report.contracts,
+            lifecycleLeak: report.lifecycleLeak,
+            platformHygiene: report.platformHygiene,
+            asyncRace: report.asyncRace,
+            keepAliveLeak: report.keepAliveLeak,
+            ioResilience: report.ioResilience,
+            testHygiene: report.testHygiene,
             apiHygiene: report.apiHygiene,
             testPortability: report.testPortability,
             killSignals: report.killSignals,

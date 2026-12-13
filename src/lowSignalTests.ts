@@ -17,7 +17,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import ts from 'typescript'
 import { DEFAULT_TEST_ROOTS } from './config'
-import { EXTS, PROD_ROOTS, SKIP_DIRS } from './graph'
+import { EXTS, PROD_ROOTS, SKIP_DIRS } from './fileResolve'
 import { hashContent, loadParseCache, saveParseCache } from './parseCache'
 
 export type LowSignalTestCategory =

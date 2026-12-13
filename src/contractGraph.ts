@@ -151,6 +151,7 @@ interface RawIpcOccurrence {
     endpointKind: ContractEndpointKind
     file: string
     line: number
+    devOnly?: boolean
 }
 
 interface RawIpcFileFacts {
@@ -1139,6 +1140,219 @@ function extractExposedIpcBridgeNames(sf: ts.SourceFile): Set<string> {
     return bridgeNames
 }
 
+const DEV_TRUTHY_IDENTS = new Set([
+    'VITE_DEV_SERVER_URL',
+    'ELECTRON_RENDERER_URL',
+    'isDev',
+    'IS_DEV',
+    'isDevelopment',
+    'IS_DEVELOPMENT',
+])
+
+const PROD_TRUTHY_IDENTS = new Set([
+    'isProd',
+    'IS_PROD',
+    'isProduction',
+    'IS_PRODUCTION',
+])
+
+const DEV_TRUTHY_URL_KEYS = new Set([
+    'VITE_DEV_SERVER_URL',
+    'ELECTRON_RENDERER_URL',
+])
+
+function isNodeEnvExpr(expr: ts.Expression): boolean {
+    const u = unwrapExpr(expr)
+    if (ts.isIdentifier(u)) return u.text === 'NODE_ENV'
+    if (ts.isPropertyAccessExpression(u)) {
+        if (u.name.text === 'NODE_ENV') return true
+        if (u.name.text === 'MODE') {
+            const recv = unwrapExpr(u.expression)
+            if (ts.isPropertyAccessExpression(recv) && recv.name.text === 'env') return true
+        }
+    }
+    if (ts.isElementAccessExpression(u) && u.argumentExpression) {
+        return getStringLiteralValue(unwrapExpr(u.argumentExpression)) === 'NODE_ENV'
+    }
+    return false
+}
+
+function isDevUrlExpr(expr: ts.Expression): boolean {
+    const u = unwrapExpr(expr)
+    if (ts.isIdentifier(u)) return DEV_TRUTHY_URL_KEYS.has(u.text)
+    if (ts.isPropertyAccessExpression(u)) return DEV_TRUTHY_URL_KEYS.has(u.name.text)
+    if (ts.isElementAccessExpression(u) && u.argumentExpression) {
+        const key = getStringLiteralValue(unwrapExpr(u.argumentExpression))
+        return key !== undefined && DEV_TRUTHY_URL_KEYS.has(key)
+    }
+    return false
+}
+
+function flipDevMode(mode: 'dev' | 'prod' | null): 'dev' | 'prod' | null {
+    if (mode === 'dev') return 'prod'
+    if (mode === 'prod') return 'dev'
+    return null
+}
+
+function classifyDevModeCondition(expr: ts.Expression): 'dev' | 'prod' | null {
+    const u = unwrapExpr(expr)
+
+    if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.ExclamationToken) {
+        return flipDevMode(classifyDevModeCondition(u.operand))
+    }
+
+    if (ts.isCallExpression(u)) {
+        const callee = unwrapExpr(u.expression)
+        if (ts.isIdentifier(callee) && callee.text === 'Boolean' && u.arguments.length === 1) {
+            return classifyDevModeCondition(u.arguments[0])
+        }
+        if (u.arguments.length === 0 && ts.isIdentifier(callee)) {
+            if (DEV_TRUTHY_IDENTS.has(callee.text)) return 'dev'
+            if (PROD_TRUTHY_IDENTS.has(callee.text)) return 'prod'
+        }
+        return null
+    }
+
+    if (ts.isIdentifier(u)) {
+        if (DEV_TRUTHY_IDENTS.has(u.text)) return 'dev'
+        if (PROD_TRUTHY_IDENTS.has(u.text)) return 'prod'
+        return null
+    }
+
+    if (isDevUrlExpr(u)) return 'dev'
+
+    if (ts.isPropertyAccessExpression(u)) {
+        const prop = u.name.text
+        const recv = unwrapExpr(u.expression)
+        if (
+            prop === 'isPackaged'
+            && (
+                (ts.isIdentifier(recv) && recv.text === 'app')
+                || (ts.isPropertyAccessExpression(recv) && recv.name.text === 'app')
+            )
+        ) {
+            return 'prod'
+        }
+        if (ts.isIdentifier(recv) && recv.text === 'is') {
+            if (prop === 'dev') return 'dev'
+            if (prop === 'prod') return 'prod'
+        }
+        if (ts.isPropertyAccessExpression(recv) && recv.name.text === 'env') {
+            if (prop === 'DEV') return 'dev'
+            if (prop === 'PROD') return 'prod'
+        }
+        return null
+    }
+
+    if (ts.isBinaryExpression(u)) {
+        const op = u.operatorToken.kind
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+            const l = classifyDevModeCondition(u.left)
+            const r = classifyDevModeCondition(u.right)
+            if (l === 'dev' || r === 'dev') return 'dev'
+            if (l === 'prod' && r === 'prod') return 'prod'
+            return null
+        }
+        if (op === ts.SyntaxKind.BarBarToken) {
+            const l = classifyDevModeCondition(u.left)
+            const r = classifyDevModeCondition(u.right)
+            if (l === 'prod' || r === 'prod') return 'prod'
+            if (l === 'dev' && r === 'dev') return 'dev'
+            return null
+        }
+
+        const isEq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken
+        const isNeq = op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken
+        if (isEq || isNeq) {
+            const checkPair = (a: ts.Expression, b: ts.Expression): 'dev' | 'prod' | null => {
+                const ua = unwrapExpr(a)
+                const ub = unwrapExpr(b)
+                if (isNodeEnvExpr(ua)) {
+                    const val = getStringLiteralValue(ub)
+                    if (val === 'development' || val === 'dev') return isEq ? 'dev' : 'prod'
+                    if (val === 'production' || val === 'prod') return isEq ? 'prod' : 'dev'
+                }
+                if (ts.isTypeOfExpression(ua) && isDevUrlExpr(ua.expression)) {
+                    const val = getStringLiteralValue(ub)
+                    if (val === 'undefined') return isEq ? 'prod' : 'dev'
+                    if (val === 'string') return isEq ? 'dev' : 'prod'
+                }
+                if (
+                    isDevUrlExpr(ua)
+                    && ((ts.isIdentifier(ub) && ub.text === 'undefined') || ub.kind === ts.SyntaxKind.NullKeyword)
+                ) {
+                    return isEq ? 'prod' : 'dev'
+                }
+                if (ub.kind === ts.SyntaxKind.TrueKeyword || ub.kind === ts.SyntaxKind.FalseKeyword) {
+                    const ca = classifyDevModeCondition(ua)
+                    if (ca) {
+                        const expectTrue = ub.kind === ts.SyntaxKind.TrueKeyword
+                        return (isEq === expectTrue) ? ca : flipDevMode(ca)
+                    }
+                }
+                return null
+            }
+            return checkPair(u.left, u.right) ?? checkPair(u.right, u.left)
+        }
+    }
+
+    return null
+}
+
+function statementUnconditionallyExits(stmt: ts.Statement): boolean {
+    if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
+    if (ts.isBlock(stmt)) {
+        for (const s of stmt.statements) {
+            if (statementUnconditionallyExits(s)) return true
+        }
+    }
+    return false
+}
+
+function isEarlyExitDevGuard(stmt: ts.Statement): boolean {
+    if (!ts.isIfStatement(stmt)) return false
+    if (classifyDevModeCondition(stmt.expression) !== 'prod') return false
+    return statementUnconditionallyExits(stmt.thenStatement)
+}
+
+function isInsideDevOnlyGuard(node: ts.Node): boolean {
+    let cur: ts.Node = node
+    let parent: ts.Node | undefined = cur.parent
+    while (parent) {
+        if (ts.isIfStatement(parent)) {
+            const cond = classifyDevModeCondition(parent.expression)
+            if (cur === parent.thenStatement && cond === 'dev') return true
+            if (cur === parent.elseStatement && cond === 'prod') return true
+        }
+        else if (ts.isConditionalExpression(parent)) {
+            const cond = classifyDevModeCondition(parent.condition)
+            if (cur === parent.whenTrue && cond === 'dev') return true
+            if (cur === parent.whenFalse && cond === 'prod') return true
+        }
+        else if (ts.isBinaryExpression(parent) && cur === parent.right) {
+            const op = parent.operatorToken.kind
+            if (op === ts.SyntaxKind.AmpersandAmpersandToken && classifyDevModeCondition(parent.left) === 'dev') {
+                return true
+            }
+            if (op === ts.SyntaxKind.BarBarToken && classifyDevModeCondition(parent.left) === 'prod') {
+                return true
+            }
+        }
+        else if (
+            (ts.isBlock(parent) || ts.isSourceFile(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent))
+            && !ts.isFunctionDeclaration(cur)
+        ) {
+            for (const s of parent.statements) {
+                if (s === cur) break
+                if (isEarlyExitDevGuard(s)) return true
+            }
+        }
+        cur = parent
+        parent = cur.parent
+    }
+    return false
+}
+
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
 
 function isIpcBridgeReceiver(
@@ -1247,10 +1461,10 @@ function extractRawElectronIpc(
 
                     if (ts.isIdentifier(receiver) && receiver.text === 'ipcMain') {
                         if (method === 'handle' || method === 'handleOnce') {
-                            primary.push({ channel, side: 'server', endpointKind: 'call', file: relPath, line })
+                            primary.push({ channel, side: 'server', endpointKind: 'call', file: relPath, line, devOnly: isInsideDevOnlyGuard(node) || undefined })
                         }
                         else if (method === 'on' || method === 'once') {
-                            primary.push({ channel, side: 'server', endpointKind: 'send', file: relPath, line })
+                            primary.push({ channel, side: 'server', endpointKind: 'send', file: relPath, line, devOnly: isInsideDevOnlyGuard(node) || undefined })
                         }
                     }
                     else if (
@@ -1274,7 +1488,7 @@ function extractRawElectronIpc(
                             || (ts.isIdentifier(receiver) && receiver.text === 'webContents')
                         )
                     ) {
-                        primary.push({ channel, side: 'server', endpointKind: 'push', file: relPath, line })
+                        primary.push({ channel, side: 'server', endpointKind: 'push', file: relPath, line, devOnly: isInsideDevOnlyGuard(node) || undefined })
                     }
                     else if (method === 'send' || method === 'postMessage') {
                         const rootName = ts.isIdentifier(receiver)
@@ -2980,6 +3194,7 @@ export function analyzeContracts(params: {
 
         const rawChannels = new Map<string, RawChannelEntry>()
         const secondaryServerByChannel = new Map<string, Set<string>>()
+        const devOnlyServerByChannel = new Map<string, Set<string>>()
 
         // Pass 1: discover generic IPC bridge names exposed via `contextBridge.exposeInMainWorld`.
         const exposedBridgeNames = new Set<string>()
@@ -3003,6 +3218,10 @@ export function analyzeContracts(params: {
 
             for (const occ of facts.primary) {
                 if (coveredRawChannels.has(occ.channel)) continue
+                if (occ.side === 'server' && occ.devOnly) {
+                    addToMapSet(devOnlyServerByChannel, occ.channel, occ.file)
+                    continue
+                }
                 let entry = rawChannels.get(occ.channel)
                 if (!entry) {
                     entry = {
@@ -3032,6 +3251,14 @@ export function analyzeContracts(params: {
         if (rawChannels.size > 0) {
             let rawDead = 0
             for (const entry of rawChannels.values()) {
+                // Attach dev-only server handlers/emitters when a client calls/listens on that channel.
+                if (entry.serverRefs.size === 0 && entry.clientRefs.size > 0) {
+                    const devServers = devOnlyServerByChannel.get(entry.channel)
+                    if (devServers) {
+                        for (const f of devServers) entry.serverRefs.add(f)
+                    }
+                }
+
                 // Attach secondary server emitters (e.g. `wc.postMessage('ch', ...)` / `e.sender.send('ch', ...)`)
                 // only when a primary client listener already exists for that channel.
                 if (entry.serverRefs.size === 0 && entry.clientRefs.size > 0 && entry.endpointKind === 'push') {
