@@ -874,6 +874,417 @@ describe('analyzePlatformHygiene', () => {
         })
     })
 
+    describe('unsafe-basename-join', () => {
+        const basenameConfig: PlatformHygieneConfig = {
+            checkCrossPlatform: false,
+            checkOpenExternal: false,
+            checkWebContentsSend: false,
+        }
+
+        it('flags inline and variable path.basename() passed to path.join/resolve without dot-dot validation', () => {
+            const files = new Map<string, string>([
+                ['electron/store.ts', [
+                    `import path from 'node:path'`,
+                    `export function inlineDir(base: string, id: string) {`,
+                    `    return path.join(base, path.basename(id), 'images')`,
+                    `}`,
+                    `export function varDir(base: string, id: string) {`,
+                    `    const name = path.basename(id)`,
+                    `    return path.resolve(base, name)`,
+                    `}`,
+                    `export function arrayFlow(base: string, id: string, live: { id: string }[]) {`,
+                    `    const name = path.basename(id)`,
+                    `    const target = live.find(i => i.id === name)`,
+                    `    const ids = target ? [target.id] : [name]`,
+                    `    return ids.map(itemId => path.join(base, itemId))`,
+                    `}`,
+                    `export function partialGuard(base: string, id: string) {`,
+                    `    const name = path.basename(id)`,
+                    `    if (!name || name === '.trash') return null`,
+                    `    return path.join(base, name)`,
+                    `}`,
+                ].join('\n')],
+                ['electron/named.ts', [
+                    `import { basename, join } from 'node:path'`,
+                    `export function load(base: string, id: string) {`,
+                    `    const seg = basename(id)`,
+                    `    return join(base, seg)`,
+                    `}`,
+                ].join('\n')],
+                ['electron/cjs.ts', [
+                    `const { basename, resolve } = require('node:path')`,
+                    `export function load(base: string, id: string) {`,
+                    `    return resolve(base, basename(id))`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, basenameConfig)
+            expect(report.counts['unsafe-basename-join']).toBe(6)
+            expect(report.findings.map(f => ({ file: f.file, line: f.line }))).toEqual([
+                { file: 'electron/cjs.ts', line: 3 },
+                { file: 'electron/named.ts', line: 3 },
+                { file: 'electron/store.ts', line: 3 },
+                { file: 'electron/store.ts', line: 6 },
+                { file: 'electron/store.ts', line: 10 },
+                { file: 'electron/store.ts', line: 16 },
+            ])
+        })
+
+        it('allows validated basenames, safe path idioms, remelt-ok comments, and config toggle', () => {
+            const files = new Map<string, string>([
+                ['electron/safe.ts', [
+                    `import path, { basename, dirname } from 'node:path'`,
+                    `import { realpath } from 'node:fs/promises'`,
+                    `function inRepo(root: string, file: string) {`,
+                    `    const abs = path.resolve(root, file)`,
+                    `    if (!abs.startsWith(root + path.sep)) throw new Error('outside')`,
+                    `    return path.relative(root, abs)`,
+                    `}`,
+                    `export function guardEq(base: string, id: string) {`,
+                    `    const name = path.basename(id)`,
+                    `    if (!name || name === '.' || name === '..') throw new Error('bad')`,
+                    `    return path.join(base, name)`,
+                    `}`,
+                    `export function guardRegexDots(base: string, id: string) {`,
+                    `    const name = path.basename(id)`,
+                    `    if (/^\\.\\.?$/.test(name)) throw new Error('bad')`,
+                    `    return path.join(base, name)`,
+                    `}`,
+                    `export function guardAllowlist(base: string, id: string) {`,
+                    `    const name = path.basename(id)`,
+                    `    if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error('bad')`,
+                    `    return path.join(base, name)`,
+                    `}`,
+                    `export function guardIncludes(base: string, id: string) {`,
+                    `    const name = path.basename(id)`,
+                    `    if (name.includes('..')) throw new Error('bad')`,
+                    `    return path.join(base, name)`,
+                    `}`,
+                    `export function guardArrayIncludes(base: string, id: string) {`,
+                    `    const name = path.basename(id)`,
+                    `    if (['.', '..'].includes(name)) throw new Error('bad')`,
+                    `    return path.join(base, name)`,
+                    `}`,
+                    `export function guardRelative(base: string, id: string) {`,
+                    `    const target = path.join(base, path.basename(id))`,
+                    `    const rel = path.relative(base, target)`,
+                    `    if (rel.startsWith('..')) throw new Error('escape')`,
+                    `    return target`,
+                    `}`,
+                    `export function displayOnly(id: string) {`,
+                    `    const name = path.basename(id)`,
+                    `    return \`Task: \${name}\``,
+                    `}`,
+                    `export function prefixedTemplate(base: string, file: string) {`,
+                    `    return path.join(base, \`\${path.basename(file)}.png\`)`,
+                    `}`,
+                    `export function staticLiteral(base: string) {`,
+                    `    return path.join(base, path.basename('/a/b/c.txt'))`,
+                    `}`,
+                    `export async function realpathRejoin(file: string) {`,
+                    `    const folder = await realpath(path.dirname(file))`,
+                    `    return path.join(folder, path.basename(file))`,
+                    `}`,
+                    `export function promiseRejoin(dir: string) {`,
+                    `    return realpath(path.dirname(dir)).then(r => path.join(r, path.basename(dir)))`,
+                    `}`,
+                    `export function fromUrlPathname(base: string, selfUrl: string) {`,
+                    `    const file = path.basename(new URL(selfUrl).pathname)`,
+                    `    return path.join(base, file)`,
+                    `}`,
+                    `export function fromContainmentHelper(root: string, tmp: string, file: string, origPath?: string) {`,
+                    `    const rel = inRepo(root, file)`,
+                    `    const head = origPath ? inRepo(root, origPath) : rel`,
+                    `    return path.join(tmp, path.basename(head))`,
+                    `}`,
+                    `export function stemAndParent(root: string, sessionFile: string) {`,
+                    `    const session = basename(sessionFile, '.jsonl')`,
+                    `    const project = basename(dirname(sessionFile))`,
+                    `    return path.join(root, project, session)`,
+                    `}`,
+                    `export function suppressed(base: string, id: string) {`,
+                    `    // remelt-ok: pre-validated by caller`,
+                    `    const name = path.basename(id)`,
+                    `    return path.join(base, name)`,
+                    `}`,
+                ].join('\n')],
+                ['src/customBasename.ts', [
+                    `import { basename } from './utils'`,
+                    `import path from 'node:path'`,
+                    `export const p = (dir: string, id: string) => path.join(dir, basename(id))`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, basenameConfig)
+            expect(report.findings).toEqual([])
+
+            const unsafeFile = new Map<string, string>([
+                ['electron/bad.ts', `import path from 'node:path'\nexport const f = (d: string, id: string) => path.join(d, path.basename(id))\n`],
+            ])
+            expect(analyzePlatformHygiene(unsafeFile, { ...basenameConfig, checkUnsafeBasenameJoin: false }).findings).toEqual([])
+        })
+    })
+
+    describe('non-ascii-header-json', () => {
+        const hdrConfig: PlatformHygieneConfig = {
+            checkCrossPlatform: false,
+            checkOpenExternal: false,
+            checkWebContentsSend: false,
+        }
+
+        it('flags headers.set(..., JSON.stringify(...)) for Headers instances and header-named receivers', () => {
+            const files = new Map<string, string>([
+                ['team/src/routes.ts', [
+                    `export function handle(req: Request, user: unknown) {`,
+                    `    const headers = new Headers(req.headers)`,
+                    `    headers.set('x-filo-user', JSON.stringify(user))`,
+                    `    const h = new Headers()`,
+                    `    h.set('x-meta', JSON.stringify(user))`,
+                    `    const payload = JSON.stringify(user)`,
+                    `    reqHeaders.set('x-payload', payload)`,
+                    `    res.headers.set('x-res', JSON.stringify(user))`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, hdrConfig)
+            expect(report.counts['non-ascii-header-json']).toBe(4)
+            expect(report.findings.map(f => f.line)).toEqual([3, 5, 7, 8])
+        })
+
+        it('does not flag ASCII-encoded JSON, non-header Maps, remelt-ok comments, or disabled config', () => {
+            const files = new Map<string, string>([
+                ['team/src/safe.ts', [
+                    `export function handle(req: Request, user: unknown) {`,
+                    `    const headers = new Headers(req.headers)`,
+                    `    headers.set('x-filo-user', encodeURIComponent(JSON.stringify(user)))`,
+                    `    headers.set('x-filo-b64', Buffer.from(JSON.stringify(user)).toString('base64'))`,
+                    `    // remelt-ok: payload is guaranteed ASCII numeric ids`,
+                    `    headers.set('x-ids', JSON.stringify([1, 2, 3]))`,
+                    `    const threadMap = new Map<string, string>()`,
+                    `    threadMap.set('a', JSON.stringify(user))`,
+                    `    const hdrMap = new Map<string, string>()`,
+                    `    hdrMap.set('a', JSON.stringify(user))`,
+                    `    const fakeHeaders = new Map<string, string>()`,
+                    `    fakeHeaders.set('a', JSON.stringify(user))`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            expect(analyzePlatformHygiene(files, hdrConfig).findings).toEqual([])
+
+            const bad = new Map<string, string>([
+                ['team/src/bad.ts', `const headers = new Headers(); headers.set('x', JSON.stringify({ a: '中文' }))\n`],
+            ])
+            expect(analyzePlatformHygiene(bad, { ...hdrConfig, checkNonAsciiHeaderJson: false }).findings).toEqual([])
+        })
+    })
+
+    describe('hardcoded-secret-fallback', () => {
+        const secretConfig: PlatformHygieneConfig = {
+            checkCrossPlatform: false,
+            checkOpenExternal: false,
+            checkWebContentsSend: false,
+        }
+
+        it('flags non-empty hardcoded literal fallbacks for secret env vars', () => {
+            const files = new Map<string, string>([
+                ['team/src/http.ts', [
+                    `export function secrets(env: Record<string, string | undefined>) {`,
+                    `    const a = env.BLOB_SECRET ?? 'filo-team-default-blob-cap-key'`,
+                    `    const b = process.env.JWT_KEY || 'dev-jwt'`,
+                    `    const c = process.env.SIGNING_KEY ?? 'dev-signing'`,
+                    `    const d = env.HMAC_KEY || 'hmac-default'`,
+                    `    const e = env.CAP_KEY ?? 'cap-default'`,
+                    `    const f = env.PRIVATE_KEY || 'priv-default'`,
+                    `    const g = env.AUTH_SECRET?.trim() || 'auth-default'`,
+                    `    return [a, b, c, d, e, f, g]`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, secretConfig)
+            expect(report.counts['hardcoded-secret-fallback']).toBe(7)
+            expect(report.findings.map(f => f.line)).toEqual([2, 3, 4, 5, 6, 7, 8])
+        })
+
+        it('does not flag empty string fallbacks, non-secret env vars, dynamic fallbacks, remelt-ok, or disabled config', () => {
+            const files = new Map<string, string>([
+                ['team/src/safe.ts', [
+                    `export function safe(env: Record<string, string | undefined>, loadKey: () => string) {`,
+                    `    const a = env.BLOB_SECRET ?? ''`,
+                    `    const b = process.env.AUTH_SECRET || ''`,
+                    `    const c = env.APP_NAME ?? 'filo'`,
+                    `    const d = process.env.LOG_LEVEL || 'info'`,
+                    `    const e = env.BLOB_SECRET ?? loadKey()`,
+                    `    const f = maskSecret(env.BLOB_SECRET) ?? '***'`,
+                    `    // remelt-ok: local dev emulator only`,
+                    `    const g = env.JWT_KEY ?? 'local-dev-only'`,
+                    `    return [a, b, c, d, e, f, g]`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            expect(analyzePlatformHygiene(files, secretConfig).findings).toEqual([])
+
+            const bad = new Map<string, string>([
+                ['team/src/bad.ts', `export const k = process.env.AUTH_SECRET ?? 'default-secret'\n`],
+            ])
+            expect(analyzePlatformHygiene(bad, { ...secretConfig, checkHardcodedSecretFallback: false }).findings).toEqual([])
+        })
+    })
+
+    describe('windows-env-path-spread', () => {
+        const pathSpreadConfig: PlatformHygieneConfig = {
+            checkOpenExternal: false,
+            checkWebContentsSend: false,
+            platformPrefixes: ['electron/platform/', 'scripts/'],
+        }
+
+        it('flags { ...process.env, PATH: ... } with any casing or key order', () => {
+            const files = new Map<string, string>([
+                ['electron/runner.ts', [
+                    `export function makeEnvs(p: string) {`,
+                    `    const a = { ...process.env, PATH: p }`,
+                    `    const b = { ...process.env, Path: p }`,
+                    `    const c = { PATH: p, ...process.env }`,
+                    `    const d = {`,
+                    `        ...process.env as Record<string, string>,`,
+                    `        'PATH': p,`,
+                    `    }`,
+                    `    return [a, b, c, d]`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, pathSpreadConfig)
+            expect(report.counts['windows-env-path-spread']).toBe(4)
+            expect(report.findings.map(f => f.line)).toEqual([2, 3, 4, 5])
+        })
+
+        it('skips non-PATH spreads, computed keys, platformPrefixes, tests, remelt-ok, and disabled toggles', () => {
+            const files = new Map<string, string>([
+                ['electron/safe.ts', [
+                    `export function ok(p: string, customEnv: Record<string, string>, pathKey: string) {`,
+                    `    const a = { ...process.env, NODE_ENV: 'test' }`,
+                    `    const b = { ...customEnv, PATH: p }`,
+                    `    const c = { ...process.env, [pathKey]: p }`,
+                    `    // remelt-ok: posix-only branch`,
+                    `    const d = { ...process.env, PATH: p }`,
+                    `    const e = {`,
+                    `        ...process.env,`,
+                    `        PATH: p, // remelt-ok: normalized downstream`,
+                    `    }`,
+                    `    return [a, b, c, d, e]`,
+                    `}`,
+                ].join('\n')],
+                ['electron/platform/posix.ts', `export const env = { ...process.env, PATH: '/usr/bin' }\n`],
+                ['scripts/run.ts', `export const env = { ...process.env, PATH: '/usr/bin' }\n`],
+                ['electron/runner.test.ts', `export const env = { ...process.env, PATH: '/usr/bin' }\n`],
+            ])
+
+            expect(analyzePlatformHygiene(files, pathSpreadConfig).findings).toEqual([])
+
+            const bad = new Map<string, string>([
+                ['electron/bad.ts', `export const env = { ...process.env, PATH: '/usr/bin' }\n`],
+            ])
+            expect(analyzePlatformHygiene(bad, { ...pathSpreadConfig, checkWindowsEnvPathSpread: false }).findings).toEqual([])
+            expect(analyzePlatformHygiene(bad, { ...pathSpreadConfig, checkCrossPlatform: false }).findings).toEqual([])
+        })
+    })
+
+    describe('unsafe-home-path', () => {
+        const homeConfig: PlatformHygieneConfig = {
+            checkOpenExternal: false,
+            checkWebContentsSend: false,
+            platformPrefixes: ['electron/platform/', 'scripts/'],
+        }
+
+        it('flags bare process.env.HOME, unguarded startsWith(homedir()), and dynamic replace(/^~/, home)', () => {
+            const files = new Map<string, string>([
+                ['electron/homeBugs.ts', [
+                    `import os, { homedir } from 'node:os'`,
+                    `import path from 'node:path'`,
+                    `export function traps(p: string, homeArg: string) {`,
+                    `    const a = \`\${process.env.HOME ?? ''}/docs\``,
+                    `    const b = process.env.HOME || ''`,
+                    `    const c = process.env['HOME']`,
+                    `    const d = p.startsWith(homedir()) ? '~' : p`,
+                    `    const e = p.startsWith(os.homedir())`,
+                    `    const home = os.homedir()`,
+                    `    const f = p.startsWith(home)`,
+                    `    const resolvedHome = path.resolve(os.homedir())`,
+                    `    const g = p.startsWith(resolvedHome)`,
+                    `    const h = p.replace(/^~(?=\\/|$)/, homeArg)`,
+                    `    const i = p.replace(/^~(?=\\/)/, process.env.TEST_HOME || os.homedir())`,
+                    `    return [a, b, c, d, e, f, g, h, i]`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, homeConfig)
+            expect(report.counts['unsafe-home-path']).toBe(9)
+            expect(report.findings.map(f => f.line)).toEqual([4, 5, 6, 7, 8, 10, 12, 13, 14])
+        })
+
+        it('allows Windows fallbacks, boundary-guarded startsWith, literal/callback replace, platformPrefixes, tests, remelt-ok, and toggles', () => {
+            const files = new Map<string, string>([
+                ['electron/homeSafe.ts', [
+                    `import os, { homedir } from 'node:os'`,
+                    `import path from 'node:path'`,
+                    `export function safeEnv() {`,
+                    `    const a = process.env.HOME || process.env.USERPROFILE`,
+                    `    const b = process.env.HOME ?? process.env.USERPROFILE`,
+                    `    const c = process.env.HOME ?? os.homedir()`,
+                    `    const d = process.env.HOME || homedir()`,
+                    `    return [a, b, c, d]`,
+                    `}`,
+                    `export function safeStartsWithSep(p: string) {`,
+                    `    const home = os.homedir()`,
+                    `    return p === home || p.startsWith(home + path.sep) || p.startsWith(\`\${home}/\`)`,
+                    `}`,
+                    `export function safeStartsWithCharCheck(p: string) {`,
+                    `    const home = homedir()`,
+                    `    return p.startsWith(home) && (p.length === home.length || p[home.length] === '/')`,
+                    `}`,
+                    `export function safeStartsWithRelative(p: string) {`,
+                    `    const home = os.homedir()`,
+                    `    const rel = path.relative(home, p)`,
+                    `    return p.startsWith(home) && !rel.startsWith('..')`,
+                    `}`,
+                    `export function safeReplace(p: string, home: string) {`,
+                    `    const a = p.replace(/^~(?=\\/)/, '$HOME')`,
+                    `    const b = p.replace(/^~(?=\\/|$)/, () => home)`,
+                    `    const replacer = () => home`,
+                    `    const c = p.replace(/^~/, replacer)`,
+                    `    return [a, b, c]`,
+                    `}`,
+                    `export function suppressed(p: string, home: string) {`,
+                    `    // remelt-ok: intentional`,
+                    `    const a = process.env.HOME`,
+                    `    // remelt-ok: intentional`,
+                    `    const b = p.startsWith(homedir())`,
+                    `    // remelt-ok: intentional`,
+                    `    const c = p.replace(/^~/, home)`,
+                    `    return [a, b, c]`,
+                    `}`,
+                ].join('\n')],
+                ['electron/platform/posix.ts', `export const h = process.env.HOME\n`],
+                ['scripts/dev.ts', `export const h = process.env.HOME\n`],
+                ['electron/home.test.ts', `export const h = process.env.HOME\n`],
+            ])
+
+            expect(analyzePlatformHygiene(files, homeConfig).findings).toEqual([])
+
+            const bad = new Map<string, string>([
+                ['electron/bad.ts', `export const h = process.env.HOME\n`],
+            ])
+            expect(analyzePlatformHygiene(bad, { ...homeConfig, checkUnsafeHomePath: false }).findings).toEqual([])
+            expect(analyzePlatformHygiene(bad, { ...homeConfig, checkCrossPlatform: false }).findings).toEqual([])
+        })
+    })
+
     describe('config flags and empty report', () => {
         it('returns empty report when enabled is false and respects ignoreFiles', () => {
             const files = new Map<string, string>([

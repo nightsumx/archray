@@ -1,6 +1,6 @@
 // Lifecycle Resource Leak, In-Flight Gate / Bool Lock Poisoning & Fanout Isolation Analyzer.
 //
-// Pure TypeScript AST static analyzer (zero regex over source text) detecting four
+// Pure TypeScript AST static analyzer (zero regex over source text) detecting six
 // high-impact runtime lifecycle bugs with strict false-positive suppression:
 //   1. uncleaned-resource:       mutable resources (Map/Set, setTimeout/setInterval,
 //                                AbortController, subscription handles, disposer arrays,
@@ -20,6 +20,12 @@
 //                                `this.flushing`, outer `let syncing`, etc.) set to `true`
 //                                before `await` and reset to `false` only on the normal
 //                                completion path outside `finally`/`catch` recovery.
+//   5. floating-then:            discarded 1-argument `.then(onFulfilled)` chains
+//                                (including `.then(fn).finally(...)` and `void ...`)
+//                                with no trailing `.catch(...)` or 2nd `onRejected` arg.
+//   6. poisoned-promise-map:     module-level or class-field `Map` caches storing a
+//                                Promise (or object containing a Promise) without
+//                                handling rejection or evicting the key on rejection.
 
 import ts from 'typescript'
 
@@ -28,6 +34,8 @@ export interface LifecycleLeakConfig {
     ignoreFiles?: readonly string[]
     checkFanoutIsolation?: boolean
     checkBoolLocks?: boolean
+    checkFloatingThen?: boolean
+    checkPoisonedPromiseMap?: boolean
 }
 
 export type LifecycleLeakKind =
@@ -35,6 +43,8 @@ export type LifecycleLeakKind =
     | 'poisoned-inflight-gate'
     | 'unisolated-fanout'
     | 'poisoned-bool-lock'
+    | 'floating-then'
+    | 'poisoned-promise-map'
 
 export interface LifecycleLeakFinding {
     kind: LifecycleLeakKind
@@ -54,6 +64,8 @@ export interface LifecycleLeakReport {
     poisonedGates: number
     unisolatedFanouts: number
     poisonedBoolLocks: number
+    floatingThens: number
+    poisonedPromiseMaps: number
     byKind: Record<LifecycleLeakKind, number>
 }
 
@@ -63,11 +75,15 @@ export const EMPTY_LIFECYCLE_REPORT: LifecycleLeakReport = {
     poisonedGates: 0,
     unisolatedFanouts: 0,
     poisonedBoolLocks: 0,
+    floatingThens: 0,
+    poisonedPromiseMaps: 0,
     byKind: {
         'uncleaned-resource': 0,
         'poisoned-inflight-gate': 0,
         'unisolated-fanout': 0,
         'poisoned-bool-lock': 0,
+        'floating-then': 0,
+        'poisoned-promise-map': 0,
     },
 }
 
@@ -2778,6 +2794,1231 @@ function analyzeFanoutIsolation(
     walk(sf, null, '<module>', moduleAliases)
 }
 
+// ─── Detector 5: Floating Unhandled `.then(onFulfilled)` ────────────────────
+
+const PROMISE_STATIC_REJECTING_METHODS = new Set(['resolve', 'reject', 'all', 'race', 'any', 'try'])
+const FETCH_CALLEE_NAMES = new Set(['fetch'])
+
+function isNullOrUndefinedExpr(expr: ts.Expression): boolean {
+    const u = unwrapExpr(expr)
+    if (u.kind === ts.SyntaxKind.NullKeyword) return true
+    if (ts.isIdentifier(u) && u.text === 'undefined') return true
+    if (ts.isVoidExpression(u)) return true
+    return false
+}
+
+function unwrapDiscardedPromiseExpr(expr: ts.Expression): ts.Expression {
+    let cur = unwrapExpr(expr)
+    while (ts.isVoidExpression(cur)) {
+        cur = unwrapExpr(cur.expression)
+    }
+    return cur
+}
+
+function extractPromiseChainRootName(expr: ts.Expression): string {
+    let cur = unwrapExpr(expr)
+    while (ts.isCallExpression(cur)) {
+        const callee = unwrapExpr(cur.expression)
+        if (ts.isPropertyAccessExpression(callee)
+            && (callee.name.text === 'then' || callee.name.text === 'catch' || callee.name.text === 'finally')) {
+            cur = unwrapExpr(callee.expression)
+            continue
+        }
+        break
+    }
+    if (ts.isCallExpression(cur)) {
+        if (cur.expression.kind === ts.SyntaxKind.ImportKeyword) return 'import()'
+        const callee = unwrapExpr(cur.expression)
+        if (ts.isIdentifier(callee)) return `${callee.text}()`
+        if (ts.isPropertyAccessExpression(callee)) {
+            const base = unwrapExpr(callee.expression)
+            if (base.kind === ts.SyntaxKind.ThisKeyword) return `this.${callee.name.text}()`
+            return `${callee.name.text}()`
+        }
+    }
+    if (ts.isIdentifier(cur)) return cur.text
+    if (ts.isPropertyAccessExpression(cur)) {
+        const base = unwrapExpr(cur.expression)
+        if (base.kind === ts.SyntaxKind.ThisKeyword) return `this.${cur.name.text}`
+        return cur.name.text
+    }
+    return 'promise'
+}
+
+interface FloatingThenHit {
+    thenCall: ts.CallExpression
+    thenNameNode: ts.MemberName
+    targetName: string
+    hasFinally: boolean
+}
+
+function findFloatingThenInChain(expr: ts.Expression): FloatingThenHit | null {
+    let cur = unwrapDiscardedPromiseExpr(expr)
+    let hasFinally = false
+
+    while (ts.isCallExpression(cur)) {
+        const callee = unwrapExpr(cur.expression)
+        if (!ts.isPropertyAccessExpression(callee)) return null
+        const method = callee.name.text
+        if (method === 'finally') {
+            hasFinally = true
+            cur = unwrapExpr(callee.expression)
+            continue
+        }
+        if (method === 'catch') {
+            // Trailing .catch(...) handles rejections from everything preceding it
+            return null
+        }
+        if (method === 'then') {
+            const arg0 = cur.arguments[0]
+            const arg1 = cur.arguments[1]
+            // 2nd argument provided (and not null/undefined) -> onRejected handles rejection
+            if (cur.arguments.length >= 2 && arg1 && !isNullOrUndefinedExpr(arg1)) {
+                return null
+            }
+            // 1-arg .then(onFulfilled) (or .then(onFulfilled, undefined/null)) -> unhandled!
+            if (arg0 && !isNullOrUndefinedExpr(arg0)) {
+                return {
+                    thenCall: cur,
+                    thenNameNode: callee.name,
+                    targetName: extractPromiseChainRootName(callee.expression),
+                    hasFinally,
+                }
+            }
+            return null
+        }
+        return null
+    }
+
+    return null
+}
+
+function analyzeFloatingThen(
+    sf: ts.SourceFile,
+    file: string,
+    findings: LifecycleLeakFinding[],
+): void {
+    const reportHit = (
+        containerNode: ts.Node,
+        expr: ts.Expression,
+        ownerName: string,
+    ): void => {
+        const hit = findFloatingThenInChain(expr)
+        if (!hit) return
+
+        const stmtLine = lineOf(sf, containerNode)
+        const thenLine = lineOf(sf, hit.thenNameNode)
+        if (isSuppressedByRemeltOk(sf, stmtLine, thenLine)) return
+
+        const chainSuffix = hit.hasFinally ? '.then(...).finally(...)' : '.then(...)'
+        findings.push({
+            kind: 'floating-then',
+            severity: 'error',
+            file,
+            line: thenLine,
+            owner: ownerName,
+            resource: `${hit.targetName}.then`,
+            detail: `Discarded Promise chain \`${hit.targetName}${chainSuffix}\` in \`${ownerName}\` has no rejection handler; a rejection or thrown error inside \`.then()\` will trigger an unhandled rejection.`,
+            fix: `Attach a trailing \`.catch((err) => { ... })\` (or pass a 2nd \`onRejected\` callback to \`.then()\`, or \`await\` / return the Promise).`,
+        })
+    }
+
+    const walk = (
+        node: ts.Node,
+        enclosingClass: string | null,
+        ownerName: string,
+    ): void => {
+        if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+            const clsName = inferClassName(node)
+            ts.forEachChild(node, child => walk(child, clsName, clsName))
+            return
+        }
+
+        if (ts.isConstructorDeclaration(node)) {
+            const nextOwner = enclosingClass ? `${enclosingClass}.constructor` : 'constructor'
+            ts.forEachChild(node, child => walk(child, enclosingClass, nextOwner))
+            return
+        }
+
+        if (ts.isMethodDeclaration(node)) {
+            const mName = inferFunctionName(node)
+            const nextOwner = enclosingClass ? `${enclosingClass}.${mName}` : mName
+            ts.forEachChild(node, child => walk(child, enclosingClass, nextOwner))
+            return
+        }
+
+        if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
+            const fnName = inferFunctionName(node)
+            const nextOwner = fnName !== '<anonymous>'
+                ? (enclosingClass ? `${enclosingClass}.${fnName}` : fnName)
+                : ownerName
+            if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) {
+                const bodyExpr = unwrapExpr(node.body)
+                if (ts.isVoidExpression(bodyExpr)) {
+                    reportHit(node.body, bodyExpr, nextOwner)
+                }
+            }
+            ts.forEachChild(node, child => walk(child, enclosingClass, nextOwner))
+            return
+        }
+
+        if (ts.isExpressionStatement(node)) {
+            reportHit(node, node.expression, ownerName)
+        }
+
+        ts.forEachChild(node, child => walk(child, enclosingClass, ownerName))
+    }
+
+    walk(sf, null, '<module>')
+}
+
+// ─── Detector 6: Poisoned Promise Map Cache ──────────────────────────────────
+
+interface TrackedPromiseMapInfo {
+    name: string
+    scope: 'module' | 'class'
+    className: string | null
+    isStatic: boolean
+    hasDirectPromiseType: boolean
+    promisePropTypeNames: Set<string>
+}
+
+interface PromiseMapFileContext {
+    sf: ts.SourceFile
+    file: string
+    moduleMaps: Map<string, TrackedPromiseMapInfo>
+    fileAsyncFns: Map<string, ts.FunctionLikeDeclaration>
+    fileAllFns: Map<string, ts.FunctionLikeDeclaration>
+}
+
+interface PromiseMapScopeContext {
+    fileCtx: PromiseMapFileContext
+    className: string | null
+    classMaps: ReadonlyMap<string, TrackedPromiseMapInfo>
+    classAsyncMethods: ReadonlyMap<string, ts.FunctionLikeDeclaration>
+    classAllMethods: ReadonlyMap<string, ts.FunctionLikeDeclaration>
+    localAsyncFns: ReadonlyMap<string, ts.FunctionLikeDeclaration>
+    localAllFns: ReadonlyMap<string, ts.FunctionLikeDeclaration>
+    localShadowed: ReadonlySet<string>
+}
+
+function typeNodeContainsPromise(typeNode: ts.TypeNode | undefined): boolean {
+    if (!typeNode) return false
+    if (ts.isParenthesizedTypeNode(typeNode)) return typeNodeContainsPromise(typeNode.type)
+    if (ts.isTypeReferenceNode(typeNode)) {
+        if (ts.isIdentifier(typeNode.typeName) && typeNode.typeName.text === 'Promise') return true
+    }
+    if (ts.isUnionTypeNode(typeNode)) {
+        return typeNode.types.some(t => typeNodeContainsPromise(t))
+    }
+    return false
+}
+
+function inspectMapValueType(typeNode: ts.TypeNode | undefined): { hasDirectPromiseType: boolean, promisePropTypeNames: Set<string> } {
+    const promisePropTypeNames = new Set<string>()
+    if (!typeNode) return { hasDirectPromiseType: false, promisePropTypeNames }
+    if (typeNodeContainsPromise(typeNode)) {
+        return { hasDirectPromiseType: true, promisePropTypeNames }
+    }
+    let cur: ts.TypeNode = typeNode
+    while (ts.isParenthesizedTypeNode(cur)) cur = cur.type
+    if (ts.isTypeLiteralNode(cur)) {
+        for (const member of cur.members) {
+            if (ts.isPropertySignature(member) && member.type && typeNodeContainsPromise(member.type)) {
+                const propName = getPropertyNameText(member.name)
+                if (propName) promisePropTypeNames.add(propName)
+            }
+        }
+    }
+    return { hasDirectPromiseType: false, promisePropTypeNames }
+}
+
+function extractMapValueTypeFromDecl(
+    typeAnnotation: ts.TypeNode | undefined,
+    initializer: ts.Expression | undefined,
+): { hasDirectPromiseType: boolean, promisePropTypeNames: Set<string> } {
+    if (initializer) {
+        const u = unwrapExpr(initializer)
+        if (ts.isNewExpression(u) && u.typeArguments && u.typeArguments.length >= 2) {
+            const res = inspectMapValueType(u.typeArguments[1])
+            if (res.hasDirectPromiseType || res.promisePropTypeNames.size > 0) return res
+        }
+    }
+    if (typeAnnotation) {
+        let cur: ts.TypeNode = typeAnnotation
+        while (ts.isParenthesizedTypeNode(cur)) cur = cur.type
+        if (ts.isTypeReferenceNode(cur)
+            && ts.isIdentifier(cur.typeName)
+            && (cur.typeName.text === 'Map' || cur.typeName.text === 'ReadonlyMap')
+            && cur.typeArguments
+            && cur.typeArguments.length >= 2) {
+            return inspectMapValueType(cur.typeArguments[1])
+        }
+    }
+    return { hasDirectPromiseType: false, promisePropTypeNames: new Set() }
+}
+
+function isMapTargetExpr(
+    expr: ts.Expression,
+    mapInfo: TrackedPromiseMapInfo,
+    localShadowed: ReadonlySet<string>,
+): boolean {
+    const u = unwrapExpr(expr)
+    if (mapInfo.scope === 'module') {
+        return ts.isIdentifier(u) && u.text === mapInfo.name && !localShadowed.has(u.text)
+    }
+    if (ts.isPropertyAccessExpression(u) && u.name.text === mapInfo.name) {
+        const base = unwrapExpr(u.expression)
+        if (base.kind === ts.SyntaxKind.ThisKeyword) return true
+        if (mapInfo.isStatic && mapInfo.className && ts.isIdentifier(base) && base.text === mapInfo.className) {
+            return true
+        }
+    }
+    return false
+}
+
+function matchTrackedMapCall(
+    expr: ts.Expression,
+    scope: PromiseMapScopeContext,
+): TrackedPromiseMapInfo | null {
+    const u = unwrapExpr(expr)
+    if (ts.isPropertyAccessExpression(u)) {
+        const base = unwrapExpr(u.expression)
+        if (base.kind === ts.SyntaxKind.ThisKeyword) {
+            const clsMap = scope.classMaps.get(u.name.text)
+            if (clsMap) return clsMap
+        }
+        if (scope.className && ts.isIdentifier(base) && base.text === scope.className) {
+            const clsMap = scope.classMaps.get(u.name.text)
+            if (clsMap && clsMap.isStatic) return clsMap
+        }
+        return null
+    }
+    if (ts.isIdentifier(u) && !scope.localShadowed.has(u.text)) {
+        return scope.fileCtx.moduleMaps.get(u.text) ?? null
+    }
+    return null
+}
+
+function nodeDeletesFromMap(
+    root: ts.Node,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+    depth = 0,
+): boolean {
+    let found = false
+    const visit = (node: ts.Node): void => {
+        if (found) return
+        if (node !== root && ts.isClassLike(node)) return
+        if (ts.isCallExpression(node)) {
+            const callee = unwrapExpr(node.expression)
+            if (ts.isPropertyAccessExpression(callee)
+                && (callee.name.text === 'delete' || callee.name.text === 'clear')) {
+                if (isMapTargetExpr(callee.expression, mapInfo, scope.localShadowed)) {
+                    found = true
+                    return
+                }
+            }
+            if (depth < 1) {
+                if (ts.isIdentifier(callee)) {
+                    const helper = scope.localAllFns.get(callee.text) ?? scope.fileCtx.fileAllFns.get(callee.text)
+                    if (helper?.body && nodeDeletesFromMap(helper.body, mapInfo, scope, depth + 1)) {
+                        found = true
+                        return
+                    }
+                }
+                else if (ts.isPropertyAccessExpression(callee) && unwrapExpr(callee.expression).kind === ts.SyntaxKind.ThisKeyword) {
+                    const helper = scope.classAllMethods.get(callee.name.text)
+                    if (helper?.body && nodeDeletesFromMap(helper.body, mapInfo, scope, depth + 1)) {
+                        found = true
+                        return
+                    }
+                }
+            }
+        }
+        ts.forEachChild(node, visit)
+    }
+    visit(root)
+    return found
+}
+
+function blockContainsThrow(node: ts.Node): boolean {
+    let hasThrow = false
+    const visit = (n: ts.Node): void => {
+        if (hasThrow) return
+        if (n !== node && (isFunctionLikeNode(n) || ts.isClassLike(n))) return
+        if (ts.isThrowStatement(n)) {
+            hasThrow = true
+            return
+        }
+        ts.forEachChild(n, visit)
+    }
+    visit(node)
+    return hasThrow
+}
+
+function callbackRethrowsOrRejects(cbExpr: ts.Expression): boolean {
+    const u = unwrapExpr(cbExpr)
+    if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+        if (ts.isBlock(u.body)) {
+            return blockContainsThrow(u.body)
+        }
+        const bodyExpr = unwrapExpr(u.body)
+        if (ts.isCallExpression(bodyExpr)) {
+            const callee = unwrapExpr(bodyExpr.expression)
+            if (ts.isPropertyAccessExpression(callee)
+                && callee.name.text === 'reject'
+                && ts.isIdentifier(unwrapExpr(callee.expression))
+                && (unwrapExpr(callee.expression) as ts.Identifier).text === 'Promise') {
+                return true
+            }
+        }
+        return false
+    }
+    // Identifier callback (e.g. `.catch(handleError)`) — assume it handles rejection
+    return false
+}
+
+function asyncBodyEvictsOrNeverRejects(
+    fn: ts.FunctionLikeDeclaration,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+): boolean {
+    if (!fn.body) return false
+    if (!ts.isBlock(fn.body)) return false
+
+    // Check if the body has a try/catch or try/finally that deletes from mapInfo
+    let evictsInErrorOrFinally = false
+    const scanTry = (node: ts.Node): void => {
+        if (evictsInErrorOrFinally) return
+        if (node !== fn.body && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
+        if (ts.isTryStatement(node)) {
+            if (node.catchClause && nodeDeletesFromMap(node.catchClause.block, mapInfo, scope)) {
+                evictsInErrorOrFinally = true
+                return
+            }
+            if (node.finallyBlock && nodeDeletesFromMap(node.finallyBlock, mapInfo, scope)) {
+                evictsInErrorOrFinally = true
+                return
+            }
+        }
+        ts.forEachChild(node, scanTry)
+    }
+    scanTry(fn.body)
+    if (evictsInErrorOrFinally) return true
+
+    // Check if the entire function body is a single try { ... } catch { ... } where catch never throws
+    const stmts = fn.body.statements
+    if (stmts.length === 1 && ts.isTryStatement(stmts[0]!) && stmts[0]!.catchClause && !blockContainsThrow(stmts[0]!.catchClause.block)) {
+        return true
+    }
+    return false
+}
+
+function isSimpleNonRejectingPromiseResolve(expr: ts.CallExpression): boolean {
+    const callee = unwrapExpr(expr.expression)
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'resolve') return false
+    const base = unwrapExpr(callee.expression)
+    if (!ts.isIdentifier(base) || base.text !== 'Promise') return false
+    if (expr.arguments.length === 0) return true
+    const arg0 = unwrapExpr(expr.arguments[0]!)
+    if (ts.isStringLiteral(arg0)
+        || ts.isNumericLiteral(arg0)
+        || ts.isNoSubstitutionTemplateLiteral(arg0)
+        || arg0.kind === ts.SyntaxKind.TrueKeyword
+        || arg0.kind === ts.SyntaxKind.FalseKeyword
+        || arg0.kind === ts.SyntaxKind.NullKeyword
+        || (ts.isIdentifier(arg0) && arg0.text === 'undefined')) {
+        return true
+    }
+    if (ts.isArrayLiteralExpression(arg0)) return true
+    if (ts.isObjectLiteralExpression(arg0)) {
+        // Plain object literal without a `then` property or spread cannot be a rejecting thenable
+        const maybeThenable = arg0.properties.some(p =>
+            ts.isSpreadAssignment(p)
+            || ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isMethodDeclaration(p))
+                && getPropertyNameText(p.name) === 'then'),
+        )
+        return !maybeThenable
+    }
+    return false
+}
+
+function isNonRejectingPromiseExpr(
+    expr: ts.Expression,
+    scope: PromiseMapScopeContext,
+    depth = 0,
+): boolean {
+    const u = unwrapExpr(expr)
+    if (isNewExpressionOf(u, 'Promise') && ts.isNewExpression(u) && u.arguments?.[0]) {
+        const exec = unwrapExpr(u.arguments[0])
+        if ((ts.isArrowFunction(exec) || ts.isFunctionExpression(exec))
+            && exec.parameters.length <= 1
+            && !blockContainsThrow(exec.body)) {
+            return true
+        }
+    }
+    if (ts.isCallExpression(u)) {
+        if (isSimpleNonRejectingPromiseResolve(u)) return true
+        const callee = unwrapExpr(u.expression)
+        // Promise.all([p1, p2, ...]) where every element is non-rejecting
+        if (ts.isPropertyAccessExpression(callee)
+            && callee.name.text === 'all'
+            && ts.isIdentifier(unwrapExpr(callee.expression))
+            && (unwrapExpr(callee.expression) as ts.Identifier).text === 'Promise'
+            && u.arguments[0]) {
+            const arr = unwrapExpr(u.arguments[0])
+            if (ts.isArrayLiteralExpression(arr) && arr.elements.length > 0) {
+                return arr.elements.every(el => !ts.isSpreadElement(el) && isNonRejectingPromiseExpr(el, scope, depth))
+            }
+        }
+        // 1-hop local/file helper returning a non-rejecting Promise (e.g. `const help = () => new Promise(resolve => ...)`)
+        if (depth < 1 && ts.isIdentifier(callee)) {
+            const helper = scope.localAllFns.get(callee.text) ?? scope.fileCtx.fileAllFns.get(callee.text)
+            if (helper && !hasAsyncModifier(helper) && helper.body) {
+                if (!ts.isBlock(helper.body)) {
+                    return isNonRejectingPromiseExpr(helper.body, scope, depth + 1)
+                }
+                if (helper.body.statements.length === 1 && ts.isReturnStatement(helper.body.statements[0]!) && helper.body.statements[0]!.expression) {
+                    return isNonRejectingPromiseExpr(helper.body.statements[0]!.expression, scope, depth + 1)
+                }
+            }
+        }
+    }
+    return false
+}
+
+function thenCallbackCanReject(cbExpr: ts.Expression, scope: PromiseMapScopeContext): boolean {
+    const u = unwrapExpr(cbExpr)
+    if (!(ts.isArrowFunction(u) || ts.isFunctionExpression(u))) return true
+    if (hasAsyncModifier(u)) return true
+    if (ts.isBlock(u.body)) return true
+    if (blockContainsThrow(u.body)) return true
+    if (isClearlyPromiseExpr(u.body, scope, false)) return true
+    return false
+}
+
+function isClearlyPromiseExpr(
+    expr: ts.Expression,
+    scope: PromiseMapScopeContext,
+    mapHintIsPromise: boolean,
+): boolean {
+    const u = unwrapExpr(expr)
+    if (isNewExpressionOf(u, 'Promise')) return true
+
+    if (ts.isCallExpression(u)) {
+        // Dynamic import(...)
+        if (u.expression.kind === ts.SyntaxKind.ImportKeyword) return true
+
+        // fetch(...)
+        if (isSimpleCallee(u.expression, FETCH_CALLEE_NAMES) !== null) return true
+
+        const callee = unwrapExpr(u.expression)
+
+        // Async IIFE: (async () => ...)() or (async function() {})()
+        if ((ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) && hasAsyncModifier(callee)) {
+            return true
+        }
+
+        // Promise.resolve / Promise.all / Promise.race / Promise.any / Promise.reject / Promise.try
+        if (ts.isPropertyAccessExpression(callee)) {
+            const base = unwrapExpr(callee.expression)
+            const method = callee.name.text
+            if (ts.isIdentifier(base) && base.text === 'Promise') {
+                if (method === 'allSettled') return false
+                if (PROMISE_STATIC_REJECTING_METHODS.has(method)) {
+                    return !isSimpleNonRejectingPromiseResolve(u)
+                }
+            }
+
+            // Chained .then / .catch / .finally
+            if (method === 'then' || method === 'catch' || method === 'finally') {
+                return true
+            }
+
+            // Same-class async method: this.asyncMethod(...) or ClassName.asyncMethod(...)
+            if (base.kind === ts.SyntaxKind.ThisKeyword && scope.classAsyncMethods.has(method)) {
+                return true
+            }
+            if (scope.className && ts.isIdentifier(base) && base.text === scope.className && scope.classAsyncMethods.has(method)) {
+                return true
+            }
+
+            // Map value type explicitly says Promise<...>, and this is a non-.get() call
+            if (mapHintIsPromise && method !== 'get') {
+                return true
+            }
+        }
+
+        // Same-file or local async function call
+        if (ts.isIdentifier(callee)) {
+            if (scope.localAsyncFns.has(callee.text) || scope.fileCtx.fileAsyncFns.has(callee.text)) {
+                return true
+            }
+            if (mapHintIsPromise) {
+                return true
+            }
+        }
+    }
+
+    return false
+}
+
+function isPromiseChainProtectedForMap(
+    promiseExpr: ts.Expression,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+): boolean {
+    const calls: Array<{ method: string, node: ts.CallExpression }> = []
+    let cur = unwrapExpr(promiseExpr)
+    while (ts.isCallExpression(cur)) {
+        const callee = unwrapExpr(cur.expression)
+        if (!ts.isPropertyAccessExpression(callee)) break
+        const m = callee.name.text
+        if (m === 'then' || m === 'catch' || m === 'finally') {
+            calls.push({ method: m, node: cur })
+            cur = unwrapExpr(callee.expression)
+        }
+        else {
+            break
+        }
+    }
+
+    // Check if the root expression itself is a safe async IIFE, same-file async helper that evicts / never rejects,
+    // or a statically non-rejecting Promise (e.g. `new Promise(resolve => ...)` / `Promise.all([nonRejecting...])`).
+    let rootSafe = isNonRejectingPromiseExpr(cur, scope)
+    if (!rootSafe && ts.isCallExpression(cur)) {
+        const callee = unwrapExpr(cur.expression)
+        if ((ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) && hasAsyncModifier(callee)) {
+            rootSafe = asyncBodyEvictsOrNeverRejects(callee, mapInfo, scope)
+        }
+        else if (ts.isIdentifier(callee)) {
+            const targetFn = scope.localAsyncFns.get(callee.text) ?? scope.fileCtx.fileAsyncFns.get(callee.text)
+            if (targetFn) rootSafe = asyncBodyEvictsOrNeverRejects(targetFn, mapInfo, scope)
+        }
+        else if (ts.isPropertyAccessExpression(callee)) {
+            const base = unwrapExpr(callee.expression)
+            if (base.kind === ts.SyntaxKind.ThisKeyword || (scope.className && ts.isIdentifier(base) && base.text === scope.className)) {
+                const targetFn = scope.classAsyncMethods.get(callee.name.text)
+                if (targetFn) rootSafe = asyncBodyEvictsOrNeverRejects(targetFn, mapInfo, scope)
+            }
+        }
+    }
+
+    // Walk calls in execution order: earliest -> latest
+    calls.reverse()
+    let handled = rootSafe
+
+    for (const c of calls) {
+        if (c.method === 'finally') {
+            const arg0 = c.node.arguments[0]
+            if (arg0 && nodeDeletesFromMap(arg0, mapInfo, scope)) {
+                return true
+            }
+        }
+        else if (c.method === 'catch') {
+            const arg0 = c.node.arguments[0]
+            if (!arg0) continue
+            if (nodeDeletesFromMap(arg0, mapInfo, scope)) {
+                return true
+            }
+            if (!callbackRethrowsOrRejects(arg0)) {
+                handled = true
+            }
+        }
+        else if (c.method === 'then') {
+            const arg0 = c.node.arguments[0]
+            const arg1 = c.node.arguments[1]
+            if (arg1 && !isNullOrUndefinedExpr(arg1)) {
+                if (nodeDeletesFromMap(arg1, mapInfo, scope)) {
+                    return true
+                }
+                if (!callbackRethrowsOrRejects(arg1)) {
+                    handled = true
+                }
+            }
+            else if (arg0 && !isNullOrUndefinedExpr(arg0)) {
+                // A 1-arg .then(onFulfilled) can still reject if onFulfilled can throw/reject
+                if (handled && thenCallbackCanReject(arg0, scope)) {
+                    handled = false
+                }
+            }
+        }
+    }
+
+    return handled
+}
+
+interface StoredPromiseCandidate {
+    promiseExpr: ts.Expression
+    assignLine: number
+    promiseVarName: string | null
+    holderVarName: string | null
+    propName: string | null
+}
+
+function matchesCandidatePromiseRef(
+    expr: ts.Expression,
+    cand: StoredPromiseCandidate,
+    mapInfo: TrackedPromiseMapInfo,
+    localShadowed: ReadonlySet<string>,
+): boolean {
+    const u = unwrapExpr(expr)
+    if (cand.promiseVarName && ts.isIdentifier(u) && u.text === cand.promiseVarName) {
+        return true
+    }
+    if (cand.holderVarName && cand.propName && ts.isPropertyAccessExpression(u) && u.name.text === cand.propName) {
+        const base = unwrapExpr(u.expression)
+        if (ts.isIdentifier(base) && base.text === cand.holderVarName) {
+            return true
+        }
+    }
+    // Also match map.get(key) or map.get(key).prop
+    if (ts.isCallExpression(u)) {
+        const callee = unwrapExpr(u.expression)
+        if (ts.isPropertyAccessExpression(callee)
+            && callee.name.text === 'get'
+            && isMapTargetExpr(callee.expression, mapInfo, localShadowed)) {
+            return true
+        }
+    }
+    if (cand.propName && ts.isPropertyAccessExpression(u) && u.name.text === cand.propName) {
+        const base = unwrapExpr(u.expression)
+        if (ts.isCallExpression(base)) {
+            const callee = unwrapExpr(base.expression)
+            if (ts.isPropertyAccessExpression(callee)
+                && callee.name.text === 'get'
+                && isMapTargetExpr(callee.expression, mapInfo, localShadowed)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+function hasDetachedRejectionEviction(
+    fnBody: ts.Node,
+    cand: StoredPromiseCandidate,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+): boolean {
+    let safe = false
+
+    const visit = (node: ts.Node): void => {
+        if (safe) return
+        if (node !== fnBody && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
+
+        // 1. Detached p.catch(...) / p.finally(...) / p.then(_, err)
+        if (ts.isCallExpression(node)) {
+            const callee = unwrapExpr(node.expression)
+            if (ts.isPropertyAccessExpression(callee)) {
+                const m = callee.name.text
+                if (m === 'catch' || m === 'finally' || m === 'then') {
+                    // Find base of this chain
+                    let base: ts.Expression = callee.expression
+                    const chainCalls: Array<{ method: string, node: ts.CallExpression }> = [{ method: m, node }]
+                    while (ts.isCallExpression(unwrapExpr(base))) {
+                        const bc = unwrapExpr(base) as ts.CallExpression
+                        const bCallee = unwrapExpr(bc.expression)
+                        if (ts.isPropertyAccessExpression(bCallee)
+                            && (bCallee.name.text === 'then' || bCallee.name.text === 'catch' || bCallee.name.text === 'finally')) {
+                            chainCalls.push({ method: bCallee.name.text, node: bc })
+                            base = bCallee.expression
+                        }
+                        else {
+                            break
+                        }
+                    }
+                    if (matchesCandidatePromiseRef(base, cand, mapInfo, scope.localShadowed)) {
+                        for (const c of chainCalls) {
+                            if (c.method === 'catch' || c.method === 'finally') {
+                                const arg0 = c.node.arguments[0]
+                                if (arg0 && nodeDeletesFromMap(arg0, mapInfo, scope)) {
+                                    safe = true
+                                    return
+                                }
+                            }
+                            else if (c.method === 'then') {
+                                const arg1 = c.node.arguments[1]
+                                if (arg1 && !isNullOrUndefinedExpr(arg1) && nodeDeletesFromMap(arg1, mapInfo, scope)) {
+                                    safe = true
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. try { ... await p ... } catch { map.delete(...) } / finally { map.delete(...) }
+        if (ts.isTryStatement(node)) {
+            const catchDeletes = !!node.catchClause && nodeDeletesFromMap(node.catchClause.block, mapInfo, scope)
+            const finallyDeletes = !!node.finallyBlock && nodeDeletesFromMap(node.finallyBlock, mapInfo, scope)
+            if (catchDeletes || finallyDeletes) {
+                let awaitsCand = false
+                const findAwait = (n: ts.Node): void => {
+                    if (awaitsCand) return
+                    if (n !== node.tryBlock && (isFunctionLikeNode(n) || ts.isClassLike(n))) return
+                    if (ts.isAwaitExpression(n) && matchesCandidatePromiseRef(n.expression, cand, mapInfo, scope.localShadowed)) {
+                        awaitsCand = true
+                        return
+                    }
+                    ts.forEachChild(n, findAwait)
+                }
+                findAwait(node.tryBlock)
+                if (awaitsCand) {
+                    safe = true
+                    return
+                }
+            }
+        }
+
+        ts.forEachChild(node, visit)
+    }
+
+    visit(fnBody)
+    return safe
+}
+
+interface LocalAssignmentRecord {
+    pos: number
+    expr: ts.Expression
+    line: number
+}
+
+function analyzeBodyForPoisonedPromiseMaps(
+    body: ts.Node,
+    ownerName: string,
+    scope: PromiseMapScopeContext,
+    findings: LifecycleLeakFinding[],
+): void {
+    const sf = scope.fileCtx.sf
+    const file = scope.fileCtx.file
+
+    // Collect local variable assignments (both decl initializers and reassignments) in source order
+    const localAssignments = new Map<string, LocalAssignmentRecord[]>()
+    const recordAssignment = (name: string, expr: ts.Expression, node: ts.Node): void => {
+        // Ignore `x = map.get(...)` lookup initializers so we don't clobber or confuse with promise creation
+        const u = unwrapExpr(expr)
+        if (ts.isCallExpression(u)) {
+            const callee = unwrapExpr(u.expression)
+            if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'get' && matchTrackedMapCall(callee.expression, scope)) {
+                return
+            }
+        }
+        let list = localAssignments.get(name)
+        if (!list) {
+            list = []
+            localAssignments.set(name, list)
+        }
+        list.push({ pos: node.getStart(sf), expr, line: lineOf(sf, node) })
+    }
+
+    const setCalls: Array<{ callNode: ts.CallExpression, mapInfo: TrackedPromiseMapInfo, valueExpr: ts.Expression }> = []
+
+    const collectPass = (node: ts.Node): void => {
+        if (node !== body && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
+
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+            recordAssignment(node.name.text, node.initializer, node)
+        }
+        else if (ts.isBinaryExpression(node) && GATE_ASSIGN_OPS.has(node.operatorToken.kind)) {
+            const left = unwrapExpr(node.left)
+            if (ts.isIdentifier(left)) {
+                recordAssignment(left.text, node.right, node)
+            }
+        }
+        else if (ts.isCallExpression(node) && node.arguments.length >= 2) {
+            const callee = unwrapExpr(node.expression)
+            if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'set') {
+                const mapInfo = matchTrackedMapCall(callee.expression, scope)
+                if (mapInfo) {
+                    setCalls.push({ callNode: node, mapInfo, valueExpr: node.arguments[1]! })
+                }
+            }
+        }
+
+        ts.forEachChild(node, collectPass)
+    }
+
+    collectPass(body)
+    if (setCalls.length === 0) return
+
+    const resolveLatestLocal = (varName: string, beforePos: number): LocalAssignmentRecord | null => {
+        const list = localAssignments.get(varName)
+        if (!list || list.length === 0) return null
+        let best: LocalAssignmentRecord | null = null
+        for (const rec of list) {
+            if (rec.pos <= beforePos) best = rec
+            else break
+        }
+        return best
+    }
+
+    for (const { callNode, mapInfo, valueExpr } of setCalls) {
+        const setPos = callNode.getStart(sf)
+        const setLine = lineOf(sf, callNode)
+        const rawVal = unwrapExpr(valueExpr)
+
+        let resolvedVal: ts.Expression = rawVal
+        let valVarName: string | null = null
+        let valAssignLine = setLine
+
+        if (ts.isIdentifier(rawVal)) {
+            valVarName = rawVal.text
+            const rec = resolveLatestLocal(rawVal.text, setPos)
+            if (!rec) continue
+            resolvedVal = unwrapExpr(rec.expr)
+            valAssignLine = rec.line
+        }
+        else if (ts.isBinaryExpression(rawVal) && GATE_ASSIGN_OPS.has(rawVal.operatorToken.kind)) {
+            const left = unwrapExpr(rawVal.left)
+            if (ts.isIdentifier(left)) valVarName = left.text
+            resolvedVal = unwrapExpr(rawVal.right)
+        }
+
+        const candidates: StoredPromiseCandidate[] = []
+
+        if (ts.isObjectLiteralExpression(resolvedVal)) {
+            for (const prop of resolvedVal.properties) {
+                if (ts.isPropertyAssignment(prop)) {
+                    const propName = getPropertyNameText(prop.name)
+                    if (!propName) continue
+                    const initRaw = unwrapExpr(prop.initializer)
+                    let propExpr = initRaw
+                    let propVarName: string | null = null
+                    let propLine = lineOf(sf, prop)
+                    if (ts.isIdentifier(initRaw)) {
+                        propVarName = initRaw.text
+                        const rec = resolveLatestLocal(initRaw.text, setPos)
+                        if (rec) {
+                            propExpr = unwrapExpr(rec.expr)
+                            propLine = rec.line
+                        }
+                    }
+                    const propHint = mapInfo.promisePropTypeNames.has(propName)
+                    if (isClearlyPromiseExpr(propExpr, scope, propHint)) {
+                        candidates.push({
+                            promiseExpr: propExpr,
+                            assignLine: propLine,
+                            promiseVarName: propVarName,
+                            holderVarName: valVarName,
+                            propName,
+                        })
+                    }
+                }
+                else if (ts.isShorthandPropertyAssignment(prop)) {
+                    const propName = prop.name.text
+                    const rec = resolveLatestLocal(propName, setPos)
+                    if (!rec) continue
+                    const propExpr = unwrapExpr(rec.expr)
+                    const propHint = mapInfo.promisePropTypeNames.has(propName)
+                    if (isClearlyPromiseExpr(propExpr, scope, propHint)) {
+                        candidates.push({
+                            promiseExpr: propExpr,
+                            assignLine: rec.line,
+                            promiseVarName: propName,
+                            holderVarName: valVarName,
+                            propName,
+                        })
+                    }
+                }
+            }
+        }
+        else if (isClearlyPromiseExpr(resolvedVal, scope, mapInfo.hasDirectPromiseType)) {
+            candidates.push({
+                promiseExpr: resolvedVal,
+                assignLine: valAssignLine,
+                promiseVarName: valVarName,
+                holderVarName: null,
+                propName: null,
+            })
+        }
+
+        for (const cand of candidates) {
+            if (isSuppressedByRemeltOk(sf, setLine, cand.assignLine)) continue
+            if (isPromiseChainProtectedForMap(cand.promiseExpr, mapInfo, scope)) continue
+            if (hasDetachedRejectionEviction(body, cand, mapInfo, scope)) continue
+
+            const mapDisplay = mapInfo.scope === 'class' ? `this.${mapInfo.name}` : mapInfo.name
+            const propSuffix = cand.propName ? ` (property \`${cand.propName}\`)` : ''
+            findings.push({
+                kind: 'poisoned-promise-map',
+                severity: 'error',
+                file,
+                line: setLine,
+                owner: ownerName,
+                resource: mapInfo.name,
+                detail: `Cached Promise stored in \`${mapDisplay}.set(...)\`${propSuffix} in \`${ownerName}\` has no rejection handler or error-path eviction; a transient rejection will permanently poison the cache entry.`,
+                fix: `Evict the entry on failure (e.g. \`.catch((err) => { ${mapDisplay}.delete(key); throw err })\`, \`.finally(() => ${mapDisplay}.delete(key))\`, or \`try { await p } catch { ${mapDisplay}.delete(key) }\`).`,
+            })
+            break
+        }
+    }
+}
+
+function collectLocalFunctionsInScope(
+    body: ts.Node,
+): { asyncFns: Map<string, ts.FunctionLikeDeclaration>, allFns: Map<string, ts.FunctionLikeDeclaration> } {
+    const asyncFns = new Map<string, ts.FunctionLikeDeclaration>()
+    const allFns = new Map<string, ts.FunctionLikeDeclaration>()
+
+    const visit = (node: ts.Node): void => {
+        if (node !== body && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
+        if (ts.isFunctionDeclaration(node) && node.name && node.body) {
+            allFns.set(node.name.text, node)
+            if (hasAsyncModifier(node)) asyncFns.set(node.name.text, node)
+            return
+        }
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+            const init = unwrapExpr(node.initializer)
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                allFns.set(node.name.text, init)
+                if (hasAsyncModifier(init)) asyncFns.set(node.name.text, init)
+                return
+            }
+        }
+        ts.forEachChild(node, visit)
+    }
+
+    visit(body)
+    return { asyncFns, allFns }
+}
+
+function collectClassPromiseMapContext(
+    cls: ts.ClassLikeDeclaration,
+    clsName: string,
+): {
+    classMaps: Map<string, TrackedPromiseMapInfo>
+    classAsyncMethods: Map<string, ts.FunctionLikeDeclaration>
+    classAllMethods: Map<string, ts.FunctionLikeDeclaration>
+} {
+    const classMaps = new Map<string, TrackedPromiseMapInfo>()
+    const classAsyncMethods = new Map<string, ts.FunctionLikeDeclaration>()
+    const classAllMethods = new Map<string, ts.FunctionLikeDeclaration>()
+
+    for (const member of cls.members) {
+        if (ts.isPropertyDeclaration(member)) {
+            const propName = getPropertyNameText(member.name)
+            if (!propName) continue
+            const isStatic = hasStaticModifier(member)
+            if (member.initializer) {
+                const init = unwrapExpr(member.initializer)
+                if (isNewExpressionOf(init, 'Map')) {
+                    const typeInfo = extractMapValueTypeFromDecl(member.type, member.initializer)
+                    classMaps.set(propName, {
+                        name: propName,
+                        scope: 'class',
+                        className: clsName,
+                        isStatic,
+                        ...typeInfo,
+                    })
+                }
+                else if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                    classAllMethods.set(propName, init)
+                    if (hasAsyncModifier(init)) classAsyncMethods.set(propName, init)
+                }
+            }
+        }
+        else if (ts.isMethodDeclaration(member)) {
+            const mName = getPropertyNameText(member.name)
+            if (!mName) continue
+            classAllMethods.set(mName, member)
+            if (hasAsyncModifier(member)) classAsyncMethods.set(mName, member)
+        }
+        else if (ts.isConstructorDeclaration(member) && member.body) {
+            // Also detect `this.cache = new Map(...)` initialized in constructor
+            const visitCtor = (n: ts.Node): void => {
+                if (n !== member.body && (isFunctionLikeNode(n) || ts.isClassLike(n))) return
+                if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+                    const propName = getThisPropName(n.left)
+                    if (propName && isNewExpressionOf(n.right, 'Map') && !classMaps.has(propName)) {
+                        const typeInfo = extractMapValueTypeFromDecl(undefined, n.right)
+                        classMaps.set(propName, {
+                            name: propName,
+                            scope: 'class',
+                            className: clsName,
+                            isStatic: false,
+                            ...typeInfo,
+                        })
+                    }
+                }
+                ts.forEachChild(n, visitCtor)
+            }
+            visitCtor(member.body)
+        }
+    }
+
+    return { classMaps, classAsyncMethods, classAllMethods }
+}
+
+function analyzePoisonedPromiseMaps(
+    sf: ts.SourceFile,
+    file: string,
+    findings: LifecycleLeakFinding[],
+): void {
+    const moduleMaps = new Map<string, TrackedPromiseMapInfo>()
+    const fileAsyncFns = new Map<string, ts.FunctionLikeDeclaration>()
+    const fileAllFns = new Map<string, ts.FunctionLikeDeclaration>()
+
+    for (const stmt of sf.statements) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+            fileAllFns.set(stmt.name.text, stmt)
+            if (hasAsyncModifier(stmt)) fileAsyncFns.set(stmt.name.text, stmt)
+        }
+        else if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+                if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
+                const init = unwrapExpr(decl.initializer)
+                if (isNewExpressionOf(init, 'Map')) {
+                    const typeInfo = extractMapValueTypeFromDecl(decl.type, decl.initializer)
+                    moduleMaps.set(decl.name.text, {
+                        name: decl.name.text,
+                        scope: 'module',
+                        className: null,
+                        isStatic: false,
+                        ...typeInfo,
+                    })
+                }
+                else if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                    fileAllFns.set(decl.name.text, init)
+                    if (hasAsyncModifier(init)) fileAsyncFns.set(decl.name.text, init)
+                }
+            }
+        }
+    }
+
+    const fileCtx: PromiseMapFileContext = {
+        sf,
+        file,
+        moduleMaps,
+        fileAsyncFns,
+        fileAllFns,
+    }
+
+    const emptyMaps = new Map<string, TrackedPromiseMapInfo>()
+    const emptyFns = new Map<string, ts.FunctionLikeDeclaration>()
+
+    const walk = (
+        node: ts.Node,
+        enclosingClass: string | null,
+        ownerName: string,
+        classMaps: ReadonlyMap<string, TrackedPromiseMapInfo>,
+        classAsyncMethods: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+        classAllMethods: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+        outerAsyncFns: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+        outerAllFns: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+        outerShadowed: ReadonlySet<string>,
+    ): void => {
+        if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+            const clsName = inferClassName(node)
+            const clsCtx = collectClassPromiseMapContext(node, clsName)
+            ts.forEachChild(node, child =>
+                walk(
+                    child,
+                    clsName,
+                    clsName,
+                    clsCtx.classMaps,
+                    clsCtx.classAsyncMethods,
+                    clsCtx.classAllMethods,
+                    outerAsyncFns,
+                    outerAllFns,
+                    outerShadowed,
+                ),
+            )
+            return
+        }
+
+        if (ts.isMethodDeclaration(node) || ts.isConstructorDeclaration(node)
+            || ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
+            let nextOwner = ownerName
+            if (ts.isConstructorDeclaration(node)) {
+                nextOwner = enclosingClass ? `${enclosingClass}.constructor` : 'constructor'
+            }
+            else if (ts.isMethodDeclaration(node)) {
+                const mName = inferFunctionName(node)
+                nextOwner = enclosingClass ? `${enclosingClass}.${mName}` : mName
+            }
+            else {
+                const fnName = inferFunctionName(node)
+                nextOwner = fnName !== '<anonymous>'
+                    ? (enclosingClass ? `${enclosingClass}.${fnName}` : fnName)
+                    : ownerName
+            }
+
+            if (node.body) {
+                const fnLocals = collectSameFunctionLocalVars(node)
+                const mergedShadowed = new Set<string>([...outerShadowed, ...fnLocals])
+                const localFns = collectLocalFunctionsInScope(node.body)
+                const mergedAsyncFns = new Map<string, ts.FunctionLikeDeclaration>([...outerAsyncFns, ...localFns.asyncFns])
+                const mergedAllFns = new Map<string, ts.FunctionLikeDeclaration>([...outerAllFns, ...localFns.allFns])
+
+                // Only analyze if there is at least one tracked module or class Map in scope
+                if (moduleMaps.size > 0 || classMaps.size > 0) {
+                    const scope: PromiseMapScopeContext = {
+                        fileCtx,
+                        className: enclosingClass,
+                        classMaps,
+                        classAsyncMethods,
+                        classAllMethods,
+                        localAsyncFns: mergedAsyncFns,
+                        localAllFns: mergedAllFns,
+                        localShadowed: mergedShadowed,
+                    }
+                    analyzeBodyForPoisonedPromiseMaps(node.body, nextOwner, scope, findings)
+                }
+
+                ts.forEachChild(node, child =>
+                    walk(
+                        child,
+                        enclosingClass,
+                        nextOwner,
+                        classMaps,
+                        classAsyncMethods,
+                        classAllMethods,
+                        mergedAsyncFns,
+                        mergedAllFns,
+                        mergedShadowed,
+                    ),
+                )
+                return
+            }
+        }
+
+        ts.forEachChild(node, child =>
+            walk(
+                child,
+                enclosingClass,
+                ownerName,
+                classMaps,
+                classAsyncMethods,
+                classAllMethods,
+                outerAsyncFns,
+                outerAllFns,
+                outerShadowed,
+            ),
+        )
+    }
+
+    // Also analyze top-level module statements if moduleMaps exist
+    if (moduleMaps.size > 0) {
+        const modScope: PromiseMapScopeContext = {
+            fileCtx,
+            className: null,
+            classMaps: emptyMaps,
+            classAsyncMethods: emptyFns,
+            classAllMethods: emptyFns,
+            localAsyncFns: emptyFns,
+            localAllFns: emptyFns,
+            localShadowed: new Set(),
+        }
+        analyzeBodyForPoisonedPromiseMaps(sf, '<module>', modScope, findings)
+    }
+
+    walk(sf, null, '<module>', emptyMaps, emptyFns, emptyFns, emptyFns, emptyFns, new Set())
+}
+
 // ─── File-Level Driver ───────────────────────────────────────────────────────
 
 function collectMutableVarsFromStatements(stmts: ts.NodeArray<ts.Statement>, out: Set<string>): void {
@@ -2804,6 +4045,8 @@ function analyzeFile(
     const sf = parseSourceFile(file, content)
     const checkFanoutIsolation = config?.checkFanoutIsolation !== false
     const checkBoolLocks = config?.checkBoolLocks !== false
+    const checkFloatingThen = config?.checkFloatingThen !== false
+    const checkPoisonedPromiseMap = config?.checkPoisonedPromiseMap !== false
 
     // Collect top-level helpers in the same file for teardown helper resolution
     const topLevelHelpers = new Map<string, ts.FunctionLikeDeclaration>()
@@ -2883,6 +4126,14 @@ function analyzeFile(
     if (checkFanoutIsolation) {
         analyzeFanoutIsolation(sf, file, findings)
     }
+
+    if (checkFloatingThen) {
+        analyzeFloatingThen(sf, file, findings)
+    }
+
+    if (checkPoisonedPromiseMap) {
+        analyzePoisonedPromiseMaps(sf, file, findings)
+    }
 }
 
 // ─── Public Entry Point ──────────────────────────────────────────────────────
@@ -2898,11 +4149,15 @@ export function analyzeLifecycleLeaks(
             poisonedGates: 0,
             unisolatedFanouts: 0,
             poisonedBoolLocks: 0,
+            floatingThens: 0,
+            poisonedPromiseMaps: 0,
             byKind: {
                 'uncleaned-resource': 0,
                 'poisoned-inflight-gate': 0,
                 'unisolated-fanout': 0,
                 'poisoned-bool-lock': 0,
+                'floating-then': 0,
+                'poisoned-promise-map': 0,
             },
         }
     }
@@ -2937,6 +4192,8 @@ export function analyzeLifecycleLeaks(
         'poisoned-inflight-gate': 0,
         'unisolated-fanout': 0,
         'poisoned-bool-lock': 0,
+        'floating-then': 0,
+        'poisoned-promise-map': 0,
     }
     for (const f of findings) {
         byKind[f.kind]++
@@ -2948,6 +4205,8 @@ export function analyzeLifecycleLeaks(
         poisonedGates: byKind['poisoned-inflight-gate'] + byKind['poisoned-bool-lock'],
         unisolatedFanouts: byKind['unisolated-fanout'],
         poisonedBoolLocks: byKind['poisoned-bool-lock'],
+        floatingThens: byKind['floating-then'],
+        poisonedPromiseMaps: byKind['poisoned-promise-map'],
         byKind,
     }
 }

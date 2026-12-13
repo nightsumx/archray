@@ -1026,11 +1026,332 @@ export class KitchenSink {
             'poisoned-inflight-gate': 1,
             'unisolated-fanout': 1,
             'poisoned-bool-lock': 1,
+            'floating-then': 0,
+            'poisoned-promise-map': 0,
         })
         expect(allFour.uncleanedResources).toBe(1)
         expect(allFour.unisolatedFanouts).toBe(1)
         expect(allFour.poisonedBoolLocks).toBe(1)
+        expect(allFour.floatingThens).toBe(0)
+        expect(allFour.poisonedPromiseMaps).toBe(0)
         expect(allFour.findings).toHaveLength(4)
         expect(allFour.findings.every(f => f.severity === 'error')).toBe(true)
+    })
+})
+
+describe('analyzeLifecycleLeaks — floating .then()', () => {
+    it('flags discarded 1-arg .then(), void .then(), .then().finally(), and .catch().then()', () => {
+        const report = scan(`
+export class Syncer {
+    run(p: Promise<string>) {
+        p.then(v => console.log(v))
+        void fetch('/a').then(r => r.json())
+        void (fetch('/b').then(r => r.text()))
+        void fetch('/c').then(r => r.text()).finally(() => console.log('done'))
+        fetch('/d').catch(() => 'fallback').then(v => console.log(v))
+        fetch('/e').then(r => r.text(), () => 'err').then(v => console.log(v))
+        fetch('/f').then(r => r.text(), undefined)
+        const onClick = () => void fetch('/g').then(r => r.text())
+        return onClick
+    }
+}
+`)
+        expect(report.floatingThens).toBe(8)
+        expect(report.byKind['floating-then']).toBe(8)
+        expect(report.findings).toHaveLength(8)
+        expect(report.findings.every(f => f.kind === 'floating-then' && f.severity === 'error')).toBe(true)
+        expect(report.findings[3]?.detail).toContain('.then(...).finally(...)')
+    })
+
+    it('does NOT flag handled .then().catch(), 2-arg .then(ok, err), void .catch(), void fn(), awaited/returned/assigned chains, or returning arrows', () => {
+        const report = scan(`
+export class SafeCaller {
+    private pending: Promise<unknown> | null = null
+
+    async run(p: Promise<string>, items: Array<{ load: () => Promise<number> }>) {
+        p.then(v => console.log(v)).catch(err => console.error(err))
+        void p.then(v => console.log(v)).catch(() => {})
+        void p.then(v => console.log(v)).catch(() => {}).finally(() => {})
+        p.then(v => console.log(v), err => console.error(err))
+        void p.then(v => console.log(v), () => {})
+        void p.catch(() => {})
+        void p.finally(() => {})
+        void fetch('/fire-and-forget')
+        await p.then(v => v.length)
+        const mapped = items.map(x => x.load().then(n => n + 1))
+        this.pending = p.then(v => v.trim())
+        const arr: Promise<unknown>[] = []
+        arr.push(p.then(v => v))
+        return p.then(v => ({ v, mapped, arr }))
+    }
+}
+`)
+        expect(report.findings).toEqual([])
+        expect(report.floatingThens).toBe(0)
+    })
+
+    it('respects // remelt-ok: suppression on statement or .then line and checkFloatingThen: false toggle', () => {
+        const suppressed = scan(`
+export function boot() {
+    void fetch('/a').then(r => r.text()) // remelt-ok: best-effort warmup
+    // remelt-ok: intentional fire-and-forget
+    fetch('/b')
+        .then(r => r.text())
+    void fetch('/c')
+        .then(r => r.text()) // remelt-ok: handled downstream
+}
+`)
+        expect(suppressed.findings).toEqual([])
+
+        const toggledOff = scan(`
+export function boot() {
+    void fetch('/a').then(r => r.text())
+}
+`, 'src/boot.ts', { checkFloatingThen: false })
+        expect(toggledOff.findings).toEqual([])
+    })
+})
+
+describe('analyzeLifecycleLeaks — poisoned promise map', () => {
+    it('flags module-level Promise Maps storing async calls or dynamic imports without eviction (jsToolsRun.ts patterns)', () => {
+        const report = scan(`
+interface Linter { lintText: (t: string) => Promise<void> }
+interface Prettier { format: (t: string) => Promise<string> }
+
+const linters = new Map<string, { stamp: string, linter: Promise<Linter> }>()
+const prettiers = new Map<string, Promise<Prettier>>()
+
+async function makeLinter(main: string, dir: string): Promise<Linter> {
+    return { lintText: async () => {} }
+}
+
+export async function lint(key: string, stamp: string, main: string, dir: string) {
+    let entry = linters.get(key)
+    if (!entry || entry.stamp !== stamp) {
+        entry = { stamp, linter: makeLinter(main, dir) }
+        linters.set(key, entry)
+        if (linters.size > 64) {
+            const first = linters.keys().next().value
+            if (first !== undefined) linters.delete(first)
+        }
+    }
+    return await entry.linter
+}
+
+export async function format(main: string) {
+    let prettier = prettiers.get(main)
+    if (!prettier) {
+        prettier = import(main).then(m => m.default as Prettier)
+        prettiers.set(main, prettier)
+    }
+    return await prettier
+}
+`)
+        expect(report.poisonedPromiseMaps).toBe(2)
+        expect(report.byKind['poisoned-promise-map']).toBe(2)
+        expect(report.findings.map(f => ({ kind: f.kind, owner: f.owner, resource: f.resource }))).toEqual([
+            { kind: 'poisoned-promise-map', owner: 'lint', resource: 'linters' },
+            { kind: 'poisoned-promise-map', owner: 'format', resource: 'prettiers' },
+        ])
+    })
+
+    it('flags class-field Promise Maps with fetch, new Promise(res, rej), Promise.all, async methods, rethrowing .catch, or .finally without delete', () => {
+        const report = scan(`
+export class CacheHub {
+    private byUrl = new Map<string, Promise<Response>>()
+    private deferred = new Map<string, Promise<string>>()
+    private batched = new Map<string, Promise<unknown>>()
+    private rethrowing = new Map<string, Promise<string>>()
+    private noDeleteFinally = new Map<string, Promise<string>>()
+
+    loadUrl(url: string) {
+        this.byUrl.set(url, fetch(url))
+    }
+
+    loadDeferred(k: string) {
+        const p = new Promise<string>((resolve, reject) => {
+            if (!k) reject(new Error('bad'))
+            else resolve(k)
+        })
+        this.deferred.set(k, p)
+    }
+
+    loadBatched(k: string) {
+        this.batched.set(k, Promise.all([fetch('/a'), fetch('/b')]))
+    }
+
+    loadRethrow(k: string) {
+        const p = this.readRemote(k).catch((err) => {
+            console.error(err)
+            throw err
+        })
+        this.rethrowing.set(k, p)
+    }
+
+    loadFinallyNoDelete(k: string) {
+        const p = this.readRemote(k).finally(() => {
+            console.log('done')
+        })
+        this.noDeleteFinally.set(k, p)
+    }
+
+    private async readRemote(k: string): Promise<string> {
+        return k
+    }
+}
+`)
+        expect(report.poisonedPromiseMaps).toBe(5)
+        expect(report.findings.map(f => f.resource)).toEqual([
+            'byUrl',
+            'deferred',
+            'batched',
+            'rethrowing',
+            'noDeleteFinally',
+        ])
+    })
+
+    it('does NOT flag routes.ts-style .catch().finally(delete), detached .catch(delete), try/catch/finally await eviction, or non-rejecting Promises', () => {
+        const report = scan(`
+const cacheA = new Map<string, Promise<string>>()
+const cacheB = new Map<string, Promise<string>>()
+const cacheC = new Map<string, Promise<string>>()
+const checks = new Map<string, Promise<boolean>>()
+const servers = new Map<string, { ready: Promise<Record<string, unknown>> }>()
+
+export class RouteManager {
+    private adopting = new Map<string, Promise<boolean>>()
+
+    private adopt(agent: string): Promise<boolean> {
+        const running = this.adopting.get(agent)
+        if (running) return running
+        const work = this.adoptConfig(agent).catch(() => {
+            return false
+        }).finally(() => this.adopting.delete(agent))
+        this.adopting.set(agent, work)
+        return work
+    }
+
+    private async adoptConfig(_agent: string): Promise<boolean> {
+        return true
+    }
+}
+
+export async function safePatterns(key: string) {
+    // Detached .catch(() => map.delete(key))
+    const a = fetch('/a').then(r => r.text())
+    cacheA.set(key, a)
+    a.catch(() => cacheA.delete(key))
+
+    // try { await p } catch { map.delete(key) }
+    const b = fetch('/b').then(r => r.text())
+    cacheB.set(key, b)
+    try {
+        await b
+    } catch (err) {
+        cacheB.delete(key)
+        throw err
+    }
+
+    // try { await p } finally { map.delete(key) }
+    const c = fetch('/c').then(r => r.text())
+    cacheC.set(key, c)
+    try {
+        await c
+    } finally {
+        cacheC.delete(key)
+    }
+
+    // Non-rejecting helper + Promise.all (leader.ts / codex.ts regression)
+    const help = (arg: string) => new Promise<string>((resolve) => {
+        resolve(arg)
+    })
+    const check = Promise.all([help('a'), help('b')]).then(([x, y]) => x.includes('a') && y.includes('b'))
+    checks.set(key, check)
+
+    // Pre-resolved plain object literal placeholder (lspHub.ts regression)
+    const server = { ready: Promise.resolve({}) }
+    servers.set(key, server)
+
+    // Function-local Map is not a persistent module/class cache
+    const localMap = new Map<string, Promise<Response>>()
+    localMap.set(key, fetch('/local'))
+}
+`)
+        expect(report.findings).toEqual([])
+        expect(report.poisonedPromiseMaps).toBe(0)
+    })
+
+    it('respects // remelt-ok: suppression and checkPoisonedPromiseMap: false toggle, and populates all 6 byKind counts', () => {
+        const suppressed = scan(`
+const cache = new Map<string, Promise<Response>>()
+export function load(k: string) {
+    cache.set(k, fetch(k)) // remelt-ok: intentional sticky failure
+}
+export function loadPrev(k: string) {
+    // remelt-ok: sticky cache
+    cache.set(k, fetch(k))
+}
+`)
+        expect(suppressed.findings).toEqual([])
+
+        const toggledOff = scan(`
+const cache = new Map<string, Promise<Response>>()
+export function load(k: string) {
+    cache.set(k, fetch(k))
+}
+`, 'src/cache.ts', { checkPoisonedPromiseMap: false })
+        expect(toggledOff.findings).toEqual([])
+
+        const allSix = scan(`
+const pCache = new Map<string, Promise<Response>>()
+export class AllSix {
+    private a = new Map<string, number>()
+    private b = new Map<string, number>()
+    private startPromise: Promise<void> | null = null
+    private flushing = false
+    private listeners = new Set<(x: number) => void>()
+
+    add(k: string) {
+        this.a.set(k, 1)
+        this.b.set(k, 2)
+    }
+
+    close() {
+        this.a.clear()
+    }
+
+    async boot() {
+        this.startPromise = Promise.resolve()
+        await this.startPromise
+        this.startPromise = null
+    }
+
+    async flush() {
+        this.flushing = true
+        await Promise.resolve()
+        this.flushing = false
+    }
+
+    notify(x: number) {
+        for (const fn of this.listeners) fn(x)
+    }
+
+    fire(url: string) {
+        void fetch(url).then(r => r.text())
+        pCache.set(url, fetch(url))
+    }
+}
+`)
+        expect(allSix.byKind).toEqual({
+            'uncleaned-resource': 1,
+            'poisoned-inflight-gate': 1,
+            'unisolated-fanout': 1,
+            'poisoned-bool-lock': 1,
+            'floating-then': 1,
+            'poisoned-promise-map': 1,
+        })
+        expect(allSix.floatingThens).toBe(1)
+        expect(allSix.poisonedPromiseMaps).toBe(1)
+        expect(allSix.findings).toHaveLength(6)
     })
 })

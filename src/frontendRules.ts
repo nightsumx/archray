@@ -29,6 +29,34 @@ const CONTINUOUS_EVENT_PROPS = new Set([
 const INTERACTIVE_HTML_TAGS = new Set(['button', 'a'])
 const NESTED_FORBIDDEN_IN_BUTTON = new Set(['button', 'a', 'input', 'select', 'textarea'])
 const NESTED_FORBIDDEN_IN_LINK = new Set(['button', 'a'])
+const SUPPRESSION_COMMENT_RE = /\bremelt-ok:/i
+const HOOK_NAME_RE = /^use[A-Z]/
+const NON_STORE_HOOKS = new Set([
+    // React built-in hooks
+    'useState', 'useMemo', 'useCallback', 'useEffect', 'useLayoutEffect', 'useRef', 'useReducer',
+    'useImperativeHandle', 'useDebugValue', 'useTransition', 'useDeferredValue', 'useId',
+    'useSyncExternalStore', 'useInsertionEffect', 'useOptimistic', 'useActionState',
+    'useFormStatus', 'useContext',
+    // Common non-store utility / UI / query / form / animation hooks
+    'useEvent', 'useEventCallback', 'useDebounce', 'useDebouncedCallback', 'useThrottle', 'useThrottledCallback',
+    'useHotkeys', 'useKey', 'useKeyDown', 'useKeyPress', 'useShortcut',
+    'useDrag', 'useDrop', 'useVirtualizer', 'useQuery', 'useMutation', 'useInfiniteQuery', 'useSuspenseQuery',
+    'useForm', 'useField', 'useController', 'useWatch',
+    'useSpring', 'useMotionValue', 'useTransform', 'useAnimationFrame',
+    'useResizeObserver', 'useIntersectionObserver', 'useMediaQuery',
+    'useLocalStorage', 'useSessionStorage', 'usePrevious', 'useLatest',
+    'useInterval', 'useTimeout', 'useRaf', 'useClickOutside', 'useOnClickOutside',
+    'useFocusTrap', 'useFloating', 'useInteractions', 'useHover', 'useClick',
+    'useDismiss', 'useRole', 'useListNavigation', 'useTypeahead', 'useShallow',
+])
+const FRESH_ARRAY_METHODS = new Set([
+    'filter', 'map', 'slice', 'concat', 'flat', 'flatMap', 'toSorted', 'toReversed',
+])
+const STRING_ONLY_METHODS = new Set([
+    'trim', 'trimStart', 'trimEnd', 'toLowerCase', 'toUpperCase', 'toLocaleLowerCase', 'toLocaleUpperCase',
+    'join', 'replace', 'replaceAll', 'substring', 'substr', 'padStart', 'padEnd', 'repeat', 'normalize', 'toString',
+])
+const IN_PLACE_ARRAY_METHODS = new Set(['sort', 'reverse'])
 
 export interface LayoutThrashSite {
     line: number
@@ -58,6 +86,22 @@ export interface DynamicImportSite {
     line: number
 }
 
+export interface UnstableStoreSelectorSite {
+    line: number
+    component: string
+    hookName: string
+    reason: string
+    isDirectUseStore: boolean
+}
+
+export interface UncleanedAsyncEffectSite {
+    line: number
+    component: string
+    effectName: 'useEffect' | 'useLayoutEffect'
+    deps: string[]
+    setters: string[]
+}
+
 export interface FrontendFileFacts {
     isSpaEntry: boolean
     layoutThrashes: LayoutThrashSite[]
@@ -65,6 +109,9 @@ export interface FrontendFileFacts {
     blobUrlLeaks: BlobUrlLeakSite[]
     nestedInteractive: NestedInteractiveSite[]
     dynamicImports: DynamicImportSite[]
+    unstableStoreSelectors?: UnstableStoreSelectorSite[]
+    uncleanedAsyncEffects?: UncleanedAsyncEffectSite[]
+    suppressedLines?: number[]
 }
 
 export const EMPTY_FRONTEND_FILE_FACTS: FrontendFileFacts = {
@@ -74,6 +121,9 @@ export const EMPTY_FRONTEND_FILE_FACTS: FrontendFileFacts = {
     blobUrlLeaks: [],
     nestedInteractive: [],
     dynamicImports: [],
+    unstableStoreSelectors: [],
+    uncleanedAsyncEffects: [],
+    suppressedLines: [],
 }
 
 export type FrontendRenderBugKind =
@@ -81,6 +131,7 @@ export type FrontendRenderBugKind =
     | 'unguarded-render-setstate'
     | 'direct-state-mutation'
     | 'stateful-index-key'
+    | 'unstable-store-selector'
 
 export interface FrontendRenderBug {
     kind: FrontendRenderBugKind
@@ -110,6 +161,7 @@ export interface FrontendMemoLeak {
 export type FrontendEffectHazardKind =
     | 'async-effect-no-cancel'
     | 'effect-missing-cleanup'
+    | 'uncleaned-async-effect'
 
 export interface FrontendEffectHazard {
     kind: FrontendEffectHazardKind
@@ -356,11 +408,601 @@ function extractDynamicImports(sf: ts.SourceFile, lineOf: (pos: number) => numbe
     return out
 }
 
+function collectSuppressedLines(sf: ts.SourceFile): Set<number> {
+    const suppressed = new Set<number>()
+    if (!SUPPRESSION_COMMENT_RE.test(sf.text)) return suppressed
+    const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, sf.text)
+    while (true) {
+        const tok = scanner.scan()
+        if (tok === ts.SyntaxKind.EndOfFileToken) break
+        if (tok === ts.SyntaxKind.SingleLineCommentTrivia || tok === ts.SyntaxKind.MultiLineCommentTrivia) {
+            if (!SUPPRESSION_COMMENT_RE.test(scanner.getTokenText())) continue
+            const startLine = sf.getLineAndCharacterOfPosition(scanner.getTokenPos()).line + 1
+            const endLine = sf.getLineAndCharacterOfPosition(scanner.getTextPos()).line + 1
+            for (let ln = startLine; ln <= endLine; ln++) suppressed.add(ln)
+        }
+    }
+    return suppressed
+}
+
+function isSuppressedAtNode(
+    sf: ts.SourceFile,
+    node: ts.Node,
+    suppressedLines: ReadonlySet<number>,
+    lineOf: (pos: number) => number,
+): boolean {
+    if (suppressedLines.size === 0) return false
+    const nodeLine = lineOf(node.getStart(sf))
+    if (suppressedLines.has(nodeLine) || suppressedLines.has(nodeLine - 1)) return true
+    let cur: ts.Node | undefined = node.parent
+    while (cur) {
+        if (
+            ts.isVariableStatement(cur)
+            || ts.isExpressionStatement(cur)
+            || ts.isReturnStatement(cur)
+            || ts.isThrowStatement(cur)
+        ) {
+            const stmtLine = lineOf(cur.getStart(sf))
+            return suppressedLines.has(stmtLine) || suppressedLines.has(stmtLine - 1)
+        }
+        if (
+            ts.isBlock(cur)
+            || ts.isFunctionLike(cur)
+            || ts.isClassLike(cur)
+        ) {
+            break
+        }
+        cur = cur.parent
+    }
+    return false
+}
+
+function getNamedOwnerForFn(node: ts.Node): string | null {
+    if (ts.isFunctionDeclaration(node) && node.name) return node.name.text
+    if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)) return node.name.text
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+        if (ts.isFunctionExpression(node) && node.name) return node.name.text
+        let cur: ts.Node | undefined = node.parent
+        while (cur && (ts.isParenthesizedExpression(cur) || ts.isCallExpression(cur) || ts.isAsExpression(cur))) {
+            if (ts.isCallExpression(cur)) {
+                const callee = unwrapExpr(cur.expression)
+                const cname = ts.isIdentifier(callee)
+                    ? callee.text
+                    : ts.isPropertyAccessExpression(callee) ? callee.name.text : ''
+                if (cname !== 'memo' && cname !== 'forwardRef') break
+            }
+            cur = cur.parent
+        }
+        if (cur && ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name)) {
+            return cur.name.text
+        }
+    }
+    return null
+}
+
+function isDefinitelyStringExpr(expr: ts.Expression): boolean {
+    const u = unwrapExpr(expr)
+    if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u) || ts.isTemplateExpression(u)) {
+        return true
+    }
+    if (ts.isCallExpression(u)) {
+        const callee = unwrapExpr(u.expression)
+        if (ts.isIdentifier(callee) && callee.text === 'String') return true
+        if (ts.isPropertyAccessExpression(callee) && STRING_ONLY_METHODS.has(callee.name.text)) return true
+    }
+    return false
+}
+
+function collectSelectorLocalBindings(body: ts.Block): Map<string, ts.Expression> {
+    const bindings = new Map<string, ts.Expression>()
+    const walk = (n: ts.Node) => {
+        if (n !== body && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+            bindings.set(n.name.text, n.initializer)
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(body)
+    return bindings
+}
+
+function findFreshReturnReason(
+    expr: ts.Expression,
+    localBindings: ReadonlyMap<string, ts.Expression>,
+    visited: Set<string>,
+): string | null {
+    const u = unwrapExpr(expr)
+    if (ts.isJsxElement(u) || ts.isJsxSelfClosingElement(u) || ts.isJsxFragment(u)) return null
+
+    if (ts.isConditionalExpression(u)) {
+        return findFreshReturnReason(u.whenTrue, localBindings, visited)
+            ?? findFreshReturnReason(u.whenFalse, localBindings, visited)
+    }
+    if (ts.isBinaryExpression(u)) {
+        const op = u.operatorToken.kind
+        if (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken) {
+            return findFreshReturnReason(u.left, localBindings, visited)
+                ?? findFreshReturnReason(u.right, localBindings, visited)
+        }
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.CommaToken) {
+            return findFreshReturnReason(u.right, localBindings, visited)
+        }
+        return null
+    }
+    if (ts.isArrayLiteralExpression(u)) return 'fresh array literal ([...])'
+    if (ts.isObjectLiteralExpression(u)) return 'fresh object literal ({...})'
+    if (ts.isNewExpression(u)) {
+        const ctor = unwrapExpr(u.expression)
+        if (ts.isIdentifier(ctor) && (ctor.text === 'Set' || ctor.text === 'Map')) {
+            return `new ${ctor.text}(...)`
+        }
+        return null
+    }
+    if (ts.isCallExpression(u)) {
+        const callee = unwrapExpr(u.expression)
+        if (ts.isPropertyAccessExpression(callee)) {
+            const recv = unwrapExpr(callee.expression)
+            const method = callee.name.text
+            if (ts.isIdentifier(recv) && recv.text === 'Object'
+                && (method === 'keys' || method === 'values' || method === 'entries')) {
+                return `Object.${method}(...)`
+            }
+            if (ts.isIdentifier(recv) && recv.text === 'Array' && method === 'from') {
+                return 'Array.from(...)'
+            }
+            if (FRESH_ARRAY_METHODS.has(method)) {
+                if ((method === 'slice' || method === 'concat') && isDefinitelyStringExpr(recv)) {
+                    return null
+                }
+                return `.${method}(...)`
+            }
+            if (IN_PLACE_ARRAY_METHODS.has(method)) {
+                const inner = findFreshReturnReason(recv, localBindings, visited)
+                if (inner) return `${inner}.${method}(...)`
+            }
+        }
+        return null
+    }
+    if (ts.isIdentifier(u) && localBindings.has(u.text) && !visited.has(u.text)) {
+        visited.add(u.text)
+        const res = findFreshReturnReason(localBindings.get(u.text)!, localBindings, visited)
+        visited.delete(u.text)
+        return res
+    }
+    return null
+}
+
+function inspectUnstableSelectorFn(fn: ts.ArrowFunction | ts.FunctionExpression): string | null {
+    if (fn.parameters.length !== 1) return null
+    if (!ts.isBlock(fn.body)) {
+        return findFreshReturnReason(fn.body, new Map(), new Set())
+    }
+    const localBindings = collectSelectorLocalBindings(fn.body)
+    let reason: string | null = null
+    const walk = (n: ts.Node) => {
+        if (reason) return
+        if (n !== fn.body && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isReturnStatement(n) && n.expression) {
+            reason = findFreshReturnReason(n.expression, localBindings, new Set())
+            if (reason) return
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(fn.body)
+    return reason
+}
+
+function extractUnstableStoreSelectors(
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+    suppressedLines: ReadonlySet<number>,
+): UnstableStoreSelectorSite[] {
+    const out: UnstableStoreSelectorSite[] = []
+
+    const walk = (n: ts.Node, owner: string) => {
+        const nextOwner = getNamedOwnerForFn(n) ?? owner
+        if (ts.isCallExpression(n) && !isSuppressedAtNode(sf, n, suppressedLines, lineOf)) {
+            const callee = unwrapExpr(n.expression)
+            if (ts.isIdentifier(callee)) {
+                const hookName = callee.text
+                if (HOOK_NAME_RE.test(hookName) && !NON_STORE_HOOKS.has(hookName)) {
+                    const isDirectUseStore = hookName === 'useStore'
+                    let selArg: ts.Expression | null = null
+                    if (isDirectUseStore) {
+                        // useStore(store, selector) — skip when a 3rd equalityFn arg is passed
+                        if (n.arguments.length === 2) selArg = unwrapExpr(n.arguments[1])
+                    }
+                    else if (n.arguments.length === 1) {
+                        // use<StoreName>(selector) — skip multi-arg calls (equalityFn or non-store utility hooks)
+                        selArg = unwrapExpr(n.arguments[0])
+                    }
+                    if (selArg && (ts.isArrowFunction(selArg) || ts.isFunctionExpression(selArg))) {
+                        const reason = inspectUnstableSelectorFn(selArg)
+                        if (reason) {
+                            out.push({
+                                line: lineOf(n.getStart(sf)),
+                                component: nextOwner,
+                                hookName,
+                                reason,
+                                isDirectUseStore,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        ts.forEachChild(n, ch => walk(ch, nextOwner))
+    }
+
+    walk(sf, '<module>')
+    return out
+}
+
+function hookCallNameOf(call: ts.CallExpression): string | null {
+    const callee = unwrapExpr(call.expression)
+    if (ts.isIdentifier(callee)) return callee.text
+    if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'React') {
+        return callee.name.text
+    }
+    return null
+}
+
+function collectScopeStateSetters(scopeBody: ts.Node): Set<string> {
+    const setters = new Set<string>()
+    const walk = (n: ts.Node) => {
+        if (n !== scopeBody && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isVariableDeclaration(n) && ts.isArrayBindingPattern(n.name) && n.initializer) {
+            const init = unwrapExpr(n.initializer)
+            if (ts.isCallExpression(init)) {
+                const cname = hookCallNameOf(init)
+                if (cname === 'useState' || cname === 'useReducer') {
+                    const el1 = n.name.elements[1]
+                    if (el1 && !ts.isOmittedExpression(el1) && ts.isIdentifier(el1.name)) {
+                        setters.add(el1.name.text)
+                    }
+                }
+            }
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(scopeBody)
+    return setters
+}
+
+function effectHasCleanupReturn(cb: ts.ArrowFunction | ts.FunctionExpression): boolean {
+    if (!ts.isBlock(cb.body)) {
+        const u = unwrapExpr(cb.body)
+        if (ts.isVoidExpression(u)) return false
+        if (ts.isIdentifier(u) && u.text === 'undefined') return false
+        return true
+    }
+    let hasCleanup = false
+    const walk = (n: ts.Node) => {
+        if (hasCleanup) return
+        if (n !== cb.body && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isReturnStatement(n) && n.expression) {
+            const u = unwrapExpr(n.expression)
+            if (!ts.isVoidExpression(u) && !(ts.isIdentifier(u) && u.text === 'undefined')) {
+                hasCleanup = true
+                return
+            }
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(cb.body)
+    return hasCleanup
+}
+
+function containsAbortController(node: ts.Node): boolean {
+    let found = false
+    const walk = (n: ts.Node) => {
+        if (found || ts.isTypeNode(n)) return
+        if (ts.isNewExpression(n)) {
+            const ctor = unwrapExpr(n.expression)
+            if (ts.isIdentifier(ctor) && ctor.text === 'AbortController') {
+                found = true
+                return
+            }
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(node)
+    return found
+}
+
+function collectSyncGuardsInEffect(cbBody: ts.Node): { writtenRefs: Set<string>, writtenExternalCounters: Set<string> } {
+    const localDecls = new Set<string>()
+    const writtenRefs = new Set<string>()
+    const writtenExternalCounters = new Set<string>()
+
+    const recordWriteTarget = (target: ts.Expression) => {
+        const u = unwrapExpr(target)
+        if (ts.isPropertyAccessExpression(u) && u.name.text === 'current' && ts.isIdentifier(u.expression)) {
+            writtenRefs.add(u.expression.text)
+        }
+        else if (ts.isIdentifier(u) && !localDecls.has(u.text)) {
+            writtenExternalCounters.add(u.text)
+        }
+    }
+
+    const walkDecls = (n: ts.Node) => {
+        if (n !== cbBody && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) localDecls.add(n.name.text)
+        ts.forEachChild(n, walkDecls)
+    }
+    walkDecls(cbBody)
+
+    const walkWrites = (n: ts.Node) => {
+        if (n !== cbBody && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isBinaryExpression(n)) {
+            const op = n.operatorToken.kind
+            if (op === ts.SyntaxKind.EqualsToken || op === ts.SyntaxKind.PlusEqualsToken || op === ts.SyntaxKind.MinusEqualsToken) {
+                recordWriteTarget(n.left)
+            }
+        }
+        else if (
+            (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
+            && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
+        ) {
+            recordWriteTarget(n.operand)
+        }
+        ts.forEachChild(n, walkWrites)
+    }
+    walkWrites(cbBody)
+
+    return { writtenRefs, writtenExternalCounters }
+}
+
+function exprReadsRefOrCounter(
+    expr: ts.Node,
+    writtenRefs: ReadonlySet<string>,
+    writtenExternalCounters: ReadonlySet<string>,
+    anyRefCurrent: boolean,
+): boolean {
+    let found = false
+    const walk = (n: ts.Node) => {
+        if (found || ts.isTypeNode(n)) return
+        if (ts.isPropertyAccessExpression(n) && n.name.text === 'current' && ts.isIdentifier(n.expression)) {
+            if (anyRefCurrent || writtenRefs.has(n.expression.text)) {
+                found = true
+                return
+            }
+        }
+        if (ts.isIdentifier(n) && writtenExternalCounters.has(n.text)) {
+            found = true
+            return
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(expr)
+    return found
+}
+
+function stmtAlwaysExits(stmt: ts.Statement): boolean {
+    if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
+    if (ts.isBlock(stmt)) {
+        return stmt.statements.some(s => ts.isReturnStatement(s) || ts.isThrowStatement(s))
+    }
+    return false
+}
+
+function hasGuardConditionInAsyncBody(
+    asyncBody: ts.Node,
+    writtenRefs: ReadonlySet<string>,
+    writtenExternalCounters: ReadonlySet<string>,
+): boolean {
+    let guarded = false
+    const walk = (n: ts.Node) => {
+        if (guarded || ts.isTypeNode(n)) return
+        if (n !== asyncBody && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isIfStatement(n)) {
+            if (exprReadsRefOrCounter(n.expression, writtenRefs, writtenExternalCounters, true)) {
+                if (stmtAlwaysExits(n.thenStatement) || !n.elseStatement) {
+                    guarded = true
+                    return
+                }
+            }
+        }
+        else if (ts.isConditionalExpression(n)) {
+            if (exprReadsRefOrCounter(n.condition, writtenRefs, writtenExternalCounters, true)) {
+                guarded = true
+                return
+            }
+        }
+        else if (ts.isBinaryExpression(n)
+            && (n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || n.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+            if (exprReadsRefOrCounter(n.left, writtenRefs, writtenExternalCounters, true)) {
+                guarded = true
+                return
+            }
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(asyncBody)
+    return guarded
+}
+
+function collectSettersCalledInNode(
+    node: ts.Node,
+    knownSetters: ReadonlySet<string>,
+    out: Set<string>,
+): void {
+    const walk = (n: ts.Node) => {
+        if (ts.isTypeNode(n)) return
+        if (ts.isCallExpression(n)) {
+            const callee = unwrapExpr(n.expression)
+            if (ts.isIdentifier(callee) && knownSetters.has(callee.text)) {
+                out.add(callee.text)
+            }
+            else if (ts.isPropertyAccessExpression(callee)) {
+                const m = callee.name.text
+                if (m === 'then' || m === 'catch' || m === 'finally') {
+                    for (const arg of n.arguments) {
+                        const u = unwrapExpr(arg)
+                        if (ts.isIdentifier(u) && knownSetters.has(u.text)) out.add(u.text)
+                    }
+                }
+            }
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(node)
+}
+
+function collectSettersAfterAwait(
+    asyncFn: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration,
+    knownSetters: ReadonlySet<string>,
+    out: Set<string>,
+): void {
+    if (!asyncFn.body) return
+    let seenAwait = false
+    const walk = (n: ts.Node) => {
+        if (ts.isTypeNode(n)) return
+        if (n !== asyncFn.body && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isAwaitExpression(n)) {
+            ts.forEachChild(n, walk)
+            seenAwait = true
+            return
+        }
+        if (ts.isCallExpression(n)) {
+            // Evaluate arguments first so `setConfig(await load(cwd))` sets `seenAwait` before checking callee
+            for (const arg of n.arguments) walk(arg)
+            walk(n.expression)
+            if (seenAwait) {
+                const callee = unwrapExpr(n.expression)
+                if (ts.isIdentifier(callee) && knownSetters.has(callee.text)) {
+                    out.add(callee.text)
+                }
+            }
+            return
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(asyncFn.body)
+}
+
+function collectAsyncSettersInEffect(
+    cb: ts.ArrowFunction | ts.FunctionExpression,
+    knownSetters: ReadonlySet<string>,
+    writtenRefs: ReadonlySet<string>,
+    writtenExternalCounters: ReadonlySet<string>,
+): string[] {
+    const hitSetters = new Set<string>()
+    const isAsyncNode = (n: ts.Node): boolean =>
+        Boolean((n as ts.HasModifiers).modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
+
+    // Handle `useEffect(async () => ...)` edge case
+    if (isAsyncNode(cb)) {
+        if (!hasGuardConditionInAsyncBody(cb.body, writtenRefs, writtenExternalCounters)) {
+            collectSettersAfterAwait(cb, knownSetters, hitSetters)
+        }
+    }
+
+    const walk = (n: ts.Node) => {
+        if (ts.isTypeNode(n)) return
+        if (n !== cb.body && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n))) {
+            if (isAsyncNode(n) && n.body) {
+                if (!hasGuardConditionInAsyncBody(n.body, writtenRefs, writtenExternalCounters)) {
+                    collectSettersAfterAwait(n, knownSetters, hitSetters)
+                }
+            }
+        }
+        if (ts.isCallExpression(n)) {
+            const callee = unwrapExpr(n.expression)
+            if (ts.isPropertyAccessExpression(callee)) {
+                const m = callee.name.text
+                if (m === 'then' || m === 'catch' || m === 'finally') {
+                    for (const arg of n.arguments) {
+                        const u = unwrapExpr(arg)
+                        if (ts.isIdentifier(u) && knownSetters.has(u.text)) {
+                            hitSetters.add(u.text)
+                        }
+                        else if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+                            if (!hasGuardConditionInAsyncBody(u.body, writtenRefs, writtenExternalCounters)) {
+                                collectSettersCalledInNode(u.body, knownSetters, hitSetters)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(cb.body)
+    return [...hitSetters].sort()
+}
+
+function collectDepLabels(depsArray: ts.ArrayLiteralExpression): string[] {
+    const out: string[] = []
+    for (const el of depsArray.elements) {
+        if (ts.isOmittedExpression(el)) continue
+        const text = el.getText().trim()
+        if (text) out.push(text)
+    }
+    return out
+}
+
+function extractUncleanedAsyncEffects(
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+    suppressedLines: ReadonlySet<number>,
+): UncleanedAsyncEffectSite[] {
+    const out: UncleanedAsyncEffectSite[] = []
+
+    const walk = (n: ts.Node, owner: string, activeSetters: ReadonlySet<string>) => {
+        let nextOwner = owner
+        let nextSetters = activeSetters
+
+        if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.body) {
+            nextOwner = getNamedOwnerForFn(n) ?? owner
+            const localSetters = collectScopeStateSetters(n.body)
+            if (localSetters.size > 0) {
+                nextSetters = new Set([...activeSetters, ...localSetters])
+            }
+        }
+
+        if (ts.isCallExpression(n) && nextSetters.size > 0 && !isSuppressedAtNode(sf, n, suppressedLines, lineOf)) {
+            const cname = hookCallNameOf(n)
+            if (cname === 'useEffect' || cname === 'useLayoutEffect') {
+                const cbArg = n.arguments[0] ? unwrapExpr(n.arguments[0]) : null
+                const depsArg = n.arguments[1] ? unwrapExpr(n.arguments[1]) : null
+                if (
+                    cbArg
+                    && (ts.isArrowFunction(cbArg) || ts.isFunctionExpression(cbArg))
+                    && depsArg
+                    && ts.isArrayLiteralExpression(depsArg)
+                    && depsArg.elements.length > 0
+                    && !effectHasCleanupReturn(cbArg)
+                    && !containsAbortController(cbArg.body)
+                ) {
+                    const { writtenRefs, writtenExternalCounters } = collectSyncGuardsInEffect(cbArg.body)
+                    const setters = collectAsyncSettersInEffect(cbArg, nextSetters, writtenRefs, writtenExternalCounters)
+                    if (setters.length > 0) {
+                        out.push({
+                            line: lineOf(n.getStart(sf)),
+                            component: nextOwner,
+                            effectName: cname,
+                            deps: collectDepLabels(depsArg),
+                            setters,
+                        })
+                    }
+                }
+            }
+        }
+
+        ts.forEachChild(n, ch => walk(ch, nextOwner, nextSetters))
+    }
+
+    walk(sf, '<module>', new Set())
+    return out
+}
+
 export function extractFrontendFileFacts(rel: string, sf: ts.SourceFile): FrontendFileFacts {
     const isJsx = rel.endsWith('.tsx') || rel.endsWith('.jsx')
     const isTs = rel.endsWith('.ts') || rel.endsWith('.mts') || rel.endsWith('.cts')
     if (!isJsx && !isTs) return EMPTY_FRONTEND_FILE_FACTS
     const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+    const suppressedLines = collectSuppressedLines(sf)
     return {
         isSpaEntry: isSpaEntryFile(rel, sf),
         layoutThrashes: extractLayoutThrashes(sf, lineOf),
@@ -368,6 +1010,9 @@ export function extractFrontendFileFacts(rel: string, sf: ts.SourceFile): Fronte
         blobUrlLeaks: extractBlobUrlLeaks(sf, lineOf),
         nestedInteractive: isJsx ? extractNestedInteractive(sf, lineOf) : [],
         dynamicImports: extractDynamicImports(sf, lineOf),
+        unstableStoreSelectors: extractUnstableStoreSelectors(sf, lineOf, suppressedLines),
+        uncleanedAsyncEffects: extractUncleanedAsyncEffects(sf, lineOf, suppressedLines),
+        suppressedLines: [...suppressedLines].sort((a, b) => a - b),
     }
 }
 
@@ -599,11 +1244,13 @@ function collectUnitMemoLeaks(
 function collectUnitEffectHazards(
     file: string,
     unit: ReactUnitFacts,
+    suppressed: ReadonlySet<number> | undefined,
     out: FrontendEffectHazard[],
 ): void {
     const reactStates = new Set(unit.states.filter(s => s.kind !== 'ref').map(s => s.name))
     for (const b of unit.behaviors) {
         if (b.kind !== 'effect' && b.kind !== 'layoutEffect') continue
+        if (suppressed && (suppressed.has(b.line) || suppressed.has(b.line - 1))) continue
         for (const leak of b.externalSubLeaks ?? []) {
             out.push({
                 kind: 'effect-missing-cleanup',
@@ -730,16 +1377,61 @@ export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrand
     const perfBugs: FrontendPerfBug[] = []
 
     const compMeta = buildComponentMetaIndex(input.reactFiles)
+    const suppressedByFile = new Map<string, Set<number>>()
+    for (const { file, facts } of input.frontendFiles) {
+        if (facts.suppressedLines && facts.suppressedLines.length > 0) {
+            suppressedByFile.set(file, new Set(facts.suppressedLines))
+        }
+    }
+    const knownNonStoreHooks = new Set<string>()
+    for (const { facts } of input.reactFiles) {
+        for (const u of facts.units) {
+            if (u.kind === 'hook' && !Object.prototype.hasOwnProperty.call(input.storeShallowMap, u.name)) {
+                knownNonStoreHooks.add(u.name)
+            }
+        }
+    }
 
     for (const { file, facts } of input.reactFiles) {
+        const suppressed = suppressedByFile.get(file)
         for (const unit of facts.units) {
             collectUnitRenderBugs(file, unit, compMeta, input.staticValueImports, renderBugs)
             collectUnitMemoLeaks(file, unit, compMeta, input.staticValueImports, input.storeShallowMap, memoLeaks)
-            collectUnitEffectHazards(file, unit, effectHazards)
+            collectUnitEffectHazards(file, unit, suppressed, effectHazards)
         }
     }
 
     for (const { file, facts } of input.frontendFiles) {
+        for (const sel of facts.unstableStoreSelectors ?? []) {
+            if (!sel.isDirectUseStore) {
+                if (Object.prototype.hasOwnProperty.call(input.storeShallowMap, sel.hookName)) {
+                    if (input.storeShallowMap[sel.hookName]) continue
+                }
+                else if (knownNonStoreHooks.has(sel.hookName)) {
+                    continue
+                }
+            }
+            renderBugs.push({
+                kind: 'unstable-store-selector',
+                file,
+                component: sel.component,
+                symbol: sel.hookName,
+                line: sel.line,
+                detail: `${sel.hookName} selector can return ${sel.reason} on every snapshot without shallow equality`,
+                fix: `Return a stable store slice or module-level constant (e.g. const EMPTY = []), wrap the selector in useShallow(...), or derive the value in useMemo so React 19 / useSyncExternalStore does not infinite-loop.`,
+            })
+        }
+        for (const eff of facts.uncleanedAsyncEffects ?? []) {
+            effectHazards.push({
+                kind: 'uncleaned-async-effect',
+                file,
+                component: eff.component,
+                symbol: `${eff.effectName}@${eff.line}`,
+                line: eff.line,
+                detail: `Async ${eff.effectName} (deps: [${eff.deps.join(', ')}]) invokes [${eff.setters.join(', ')}] without a cleanup or stale-response guard`,
+                fix: `Add \`let cancelled = false\` (or AbortController) in ${eff.effectName}, guard [${eff.setters.join(', ')}], and return \`() => { cancelled = true }\` so stale responses cannot overwrite newer state.`,
+            })
+        }
         for (const lt of facts.layoutThrashes) {
             perfBugs.push({
                 kind: 'layout-thrashing',

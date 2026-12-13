@@ -302,7 +302,7 @@ describe('ioResilience — 4. unbounded-stream-buffer', () => {
             `}`,
         ].join('\n')
 
-        const findings = scan(code)
+        const findings = scan(code, 'src/service.ts', { checkUtf8ChunkSplit: false })
         expect(findings.map(f => ({ kind: f.kind, line: f.line, symbol: f.symbol }))).toEqual([
             { kind: 'unbounded-stream-buffer', line: 4, symbol: `child.stdout.on('data', ...)` },
             { kind: 'unbounded-stream-buffer', line: 7, symbol: `child.stderr.on('data', ...)` },
@@ -327,20 +327,47 @@ describe('ioResilience — 4. unbounded-stream-buffer', () => {
             `}`,
         ].join('\n')
 
-        const findings = scan(code)
+        const findings = scan(code, 'src/service.ts', { checkUtf8ChunkSplit: false })
         expect(findings).toHaveLength(2)
         expect(findings.map(f => f.line)).toEqual([7, 8])
     })
 
-    it('does NOT flag guarded buffers, streaming line/NDJSON splitters, direct writes, once(), or guarded helpers', () => {
+    it('flags arbitrary stream/req/socket data listeners pushing chunks into local arrays without a cap comparison', () => {
+        const code = [
+            `export function collect(stream: any, req: any, secure: any) {`,
+            `    const outChunks: Buffer[] = []`,
+            `    const chunks: Buffer[] = []`,
+            `    const tlsChunks = []`,
+            `    let up = 0`,
+            `    stream.on('data', (chunk: Buffer) => outChunks.push(chunk))`,
+            `    req.on('data', (chunk: Buffer) => {`,
+            `        up += chunk.length`,
+            `        chunks.push(chunk)`,
+            `    })`,
+            `    secure.on('data', (c: Buffer) => tlsChunks.push(c))`,
+            `    return { outChunks, chunks, tlsChunks, up }`,
+            `}`,
+        ].join('\n')
+
+        const findings = scan(code)
+        expect(findings.map(f => ({ kind: f.kind, line: f.line, symbol: f.symbol }))).toEqual([
+            { kind: 'unbounded-stream-buffer', line: 6, symbol: `stream.on('data', ...)` },
+            { kind: 'unbounded-stream-buffer', line: 7, symbol: `req.on('data', ...)` },
+            { kind: 'unbounded-stream-buffer', line: 11, symbol: `secure.on('data', ...)` },
+        ])
+    })
+
+    it('does NOT flag guarded buffers, streaming line/NDJSON splitters, direct writes, once(), or non-array push receivers', () => {
         const code = [
             `const MAX_BYTES = 1024 * 64`,
-            `export function run(child: any, onLine: (l: string) => void) {`,
+            `export function run(child: any, req: any, onLine: (l: string) => void) {`,
             `    let out = ''`,
             `    let err = ''`,
             `    let ndjson = ''`,
             `    const chunks: Buffer[] = []`,
+            `    const captured: Buffer[] = []`,
             `    let total = 0`,
+            `    let down = 0`,
             `    function trimErr() {`,
             `        if (err.length > MAX_BYTES) err = err.slice(-MAX_BYTES)`,
             `    }`,
@@ -356,6 +383,10 @@ describe('ioResilience — 4. unbounded-stream-buffer', () => {
             `            total += chunk.byteLength`,
             `            chunks.push(chunk)`,
             `        }`,
+            `    })`,
+            `    req.on('data', (chunk: Buffer) => {`,
+            `        down += chunk.length`,
+            `        if (down <= 4096) captured.push(chunk)`,
             `    })`,
             `    child.stdout.on('data', (chunk: Buffer) => {`,
             `        ndjson += chunk.toString()`,
@@ -373,10 +404,17 @@ describe('ioResilience — 4. unbounded-stream-buffer', () => {
             `    const reader = new FrameReader(onLine)`,
             `    child.stdout.on('data', (chunk: Buffer) => splitter.push(chunk))`,
             `    child.stderr.on('data', (chunk: Buffer) => reader.push(chunk))`,
+            `    req.on('data', (chunk: Buffer) => splitter.push(chunk))`,
+            `}`,
+            `export class PassThroughLike {`,
+            `    push(_c: Buffer) {}`,
+            `    attach(src: any) {`,
+            `        src.on('data', (chunk: Buffer) => this.push(chunk))`,
+            `    }`,
             `}`,
         ].join('\n')
 
-        expect(scan(code)).toEqual([])
+        expect(scan(code, 'src/service.ts', { checkUtf8ChunkSplit: false })).toEqual([])
     })
 })
 
@@ -539,8 +577,14 @@ describe('ioResilience — inline suppression, config & multi-file analyzeIoResi
                 'fetch-without-timeout': 1,
                 'spawn-without-error-handler': 0,
                 'non-atomic-json-write': 0,
+                'non-unique-atomic-tmp': 0,
                 'unbounded-stream-buffer': 0,
                 'unbounded-module-cache': 1,
+                'utf8-chunk-split': 0,
+                'post-listen-dropped-error': 0,
+                'unguarded-stream': 0,
+                'boundary-unchecked-parse': 0,
+                'unguarded-ws-send': 0,
             })
             expect(report.findings).toHaveLength(2)
         }
@@ -554,25 +598,619 @@ describe('ioResilience — inline suppression, config & multi-file analyzeIoResi
             `import { spawn } from 'node:child_process'`,
             `import * as fs from 'node:fs'`,
             `const cache = new Map<string, string>()`,
-            `export async function allFive(url: string, p: string, child: any) {`,
+            `export function directJson(p: string) {`,
+            `    fs.writeFileSync(p, JSON.stringify({ a: 1 }))`,
+            `}`,
+            `export async function allRules(url: string, p: string, child: any, server: any, ctx: any) {`,
             `    await fetch(url)`,
             `    spawn('open', [url]).unref()`,
-            `    fs.writeFileSync(p, JSON.stringify({ a: 1 }))`,
+            `    const tmp = p + '.tmp'`,
+            `    fs.writeFileSync(tmp, 'x')`,
+            `    fs.renameSync(tmp, p)`,
             `    let buf = ''`,
             `    child.stdout.on('data', (d: Buffer) => { buf += d.toString() })`,
             `    cache.set(url, buf)`,
+            `    server.once('error', () => {})`,
+            `    server.listen(0, () => { server.off('error', () => {}) })`,
+            `    const out = fs.createWriteStream(p)`,
+            `    await new Promise<void>(resolve => out.once('drain', resolve))`,
+            `    decodeURIComponent(url)`,
+            `    for (const ws of ctx.getWebSockets()) ws.send('hi')`,
             `}`,
         ].join('\n')
 
-        expect(scan(code)).toHaveLength(5)
+        const all = scan(code)
+        expect(new Set(all.map(f => f.kind))).toEqual(new Set([
+            'fetch-without-timeout',
+            'spawn-without-error-handler',
+            'non-atomic-json-write',
+            'non-unique-atomic-tmp',
+            'unbounded-stream-buffer',
+            'unbounded-module-cache',
+            'utf8-chunk-split',
+            'post-listen-dropped-error',
+            'unguarded-stream',
+            'boundary-unchecked-parse',
+            'unguarded-ws-send',
+        ]))
         expect(
             scan(code, 'src/all.ts', {
                 checkFetchTimeout: false,
                 checkSpawnError: false,
                 checkAtomicJsonWrite: false,
+                checkNonUniqueAtomicTmp: false,
                 checkStreamBuffer: false,
                 checkModuleCache: false,
+                checkUtf8ChunkSplit: false,
+                checkPostListenDroppedError: false,
+                checkUnguardedStream: false,
+                checkBoundaryUncheckedParse: false,
+                checkUnguardedWsSend: false,
             }),
         ).toEqual([])
+    })
+})
+
+describe('ioResilience — 6. non-unique-atomic-tmp', () => {
+    it('flags fixed, PID-only, PID+timestamp, chained .then rename, and function-local loop counter .tmp writes', () => {
+        const code = [
+            `import * as fs from 'node:fs'`,
+            `import { writeFile, rename } from 'node:fs/promises'`,
+            `export async function saveAll(file: string, dir: string, data: string) {`,
+            `    fs.writeFileSync(\`\${file}.tmp\`, data)`,
+            `    fs.renameSync(\`\${file}.tmp\`, file)`,
+            `    const fixedPlus = file + '.tmp'`,
+            `    await writeFile(fixedPlus, data)`,
+            `    await rename(fixedPlus, file)`,
+            `    const pidOnly = \`\${file}.\${process.pid}.tmp\``,
+            `    await writeFile(pidOnly, data)`,
+            `    await rename(pidOnly, file)`,
+            `    const pidTs = \`\${file}.\${process.pid}.\${Date.now()}.tmp\``,
+            `    await writeFile(pidTs, data)`,
+            `    await rename(pidTs, file)`,
+            `    const dashTmp = \`\${file}.tmp-\${process.pid}-\${Date.now()}\``,
+            `    await writeFile(dashTmp, data)`,
+            `    await rename(dashTmp, file)`,
+            `    await writeFile(\`\${file}.tmp\`, data).then(() => rename(\`\${file}.tmp\`, file))`,
+            `    let n = 1`,
+            `    while (n < 3) n++`,
+            `    const numbered = \`\${dir}/\${n}.json\``,
+            `    const localLoopTmp = \`\${numbered}.\${process.pid}.\${Date.now()}.tmp\``,
+            `    await writeFile(localLoopTmp, data)`,
+            `    await rename(localLoopTmp, numbered)`,
+            `}`,
+        ].join('\n')
+
+        const findings = scan(code)
+        expect(findings.map(f => ({ kind: f.kind, line: f.line }))).toEqual([
+            { kind: 'non-unique-atomic-tmp', line: 4 },
+            { kind: 'non-unique-atomic-tmp', line: 7 },
+            { kind: 'non-unique-atomic-tmp', line: 10 },
+            { kind: 'non-unique-atomic-tmp', line: 13 },
+            { kind: 'non-unique-atomic-tmp', line: 16 },
+            { kind: 'non-unique-atomic-tmp', line: 18 },
+            { kind: 'non-unique-atomic-tmp', line: 23 },
+        ])
+    })
+
+    it('does NOT flag temp paths with randomUUID, randomBytes, Math.random, module counter++, hrtime, nanoid, crypto.*, mkdtemp, or writes without rename', () => {
+        const code = [
+            `import * as crypto from 'node:crypto'`,
+            `import { randomBytes, randomUUID } from 'node:crypto'`,
+            `import { mkdtemp, rename, writeFile } from 'node:fs/promises'`,
+            `import { nanoid } from 'nanoid'`,
+            `let counter = 0`,
+            `export async function safeWrites(file: string, data: string) {`,
+            `    const a = \`\${file}.\${process.pid}.\${randomUUID().slice(0, 8)}.tmp\``,
+            `    await writeFile(a, data)`,
+            `    await rename(a, file)`,
+            `    const b = \`\${file}.\${randomBytes(6).toString('hex')}.tmp\``,
+            `    await writeFile(b, data)`,
+            `    await rename(b, file)`,
+            `    const c = \`\${file}.\${Math.random().toString(36).slice(2)}.tmp\``,
+            `    await writeFile(c, data)`,
+            `    await rename(c, file)`,
+            `    const d = \`\${file}.\${process.pid}-\${counter++}.tmp\``,
+            `    await writeFile(d, data)`,
+            `    await rename(d, file)`,
+            `    const seq = ++counter`,
+            `    const e = \`\${file}.\${seq}.tmp\``,
+            `    await writeFile(e, data)`,
+            `    await rename(e, file)`,
+            `    const f = \`\${file}.\${process.hrtime.bigint()}.tmp\``,
+            `    await writeFile(f, data)`,
+            `    await rename(f, file)`,
+            `    const g = \`\${file}.\${nanoid()}.tmp\``,
+            `    await writeFile(g, data)`,
+            `    await rename(g, file)`,
+            `    const h = \`\${file}.\${crypto.randomUUID()}.tmp\``,
+            `    await writeFile(h, data)`,
+            `    await rename(h, file)`,
+            `    const id = randomUUID()`,
+            `    const uniqueTarget = \`/tmp/\${id}.jsonl\``,
+            `    const derivedTmp = \`\${uniqueTarget}.tmp-\${process.pid}-\${Date.now()}\``,
+            `    await writeFile(derivedTmp, data)`,
+            `    await rename(derivedTmp, uniqueTarget)`,
+            `    const uniqueDir = await mkdtemp('/tmp/x-')`,
+            `    const inMkdtemp = \`\${uniqueDir}/file.tmp\``,
+            `    await writeFile(inMkdtemp, data)`,
+            `    await rename(inMkdtemp, file)`,
+            `    await writeFile(\`\${file}.tmp\`, data)`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+
+    it('honors // remelt-ok: suppression on either tmp declaration or writeFile line', () => {
+        const code = [
+            `import { rename, writeFile } from 'node:fs/promises'`,
+            `export async function run(file: string, data: string) {`,
+            `    // remelt-ok: serialized by queue`,
+            `    const tmp1 = \`\${file}.tmp\``,
+            `    await writeFile(tmp1, data)`,
+            `    await rename(tmp1, file)`,
+            `    const tmp2 = \`\${file}.\${process.pid}.tmp\``,
+            `    // remelt-ok: single writer lock`,
+            `    await writeFile(tmp2, data)`,
+            `    await rename(tmp2, file)`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+})
+
+describe('ioResilience — 7. utf8-chunk-split', () => {
+    it('flags raw Buffer .on("data") and Writable write/_write calling chunk.toString() for UTF-8', () => {
+        const code = [
+            `import { Writable } from 'node:stream'`,
+            `export function attach(child: any, socket: any) {`,
+            `    let err = ''`,
+            `    child.stdout.on('data', (chunk: Buffer | string) => {`,
+            `        const t = typeof chunk === 'string' ? chunk : chunk.toString('utf8')`,
+            `        err = (err + t).slice(-4000)`,
+            `    })`,
+            `    child.stderr.on('data', (c: Buffer) => {`,
+            `        err = (err + c.toString('utf-8')).slice(-4000)`,
+            `    })`,
+            `    const keep = (chunk: Buffer) => { err = (err + chunk.toString()).slice(-4000) }`,
+            `    socket.on('data', keep)`,
+            `    const out = new Writable({`,
+            `        write(chunk, _encoding, cb) {`,
+            `            for (const line of chunk.toString().split('\\n')) console.log(line)`,
+            `            cb()`,
+            `        },`,
+            `    })`,
+            `    return out`,
+            `}`,
+            `export class CustomWritable extends Writable {`,
+            `    override _write(chunk: Buffer, _encoding: string, cb: () => void) {`,
+            `        console.log(chunk.toString('utf8'))`,
+            `        cb()`,
+            `    }`,
+            `}`,
+        ].join('\n')
+
+        const findings = scan(code)
+        expect(findings.map(f => ({ kind: f.kind, line: f.line, symbol: f.symbol }))).toEqual([
+            { kind: 'utf8-chunk-split', line: 4, symbol: `child.stdout.on('data', ...)` },
+            { kind: 'utf8-chunk-split', line: 8, symbol: `child.stderr.on('data', ...)` },
+            { kind: 'utf8-chunk-split', line: 12, symbol: `socket.on('data', ...)` },
+            { kind: 'utf8-chunk-split', line: 15, symbol: 'Writable.write(chunk, ...)' },
+            { kind: 'utf8-chunk-split', line: 23, symbol: 'CustomWritable._write(...)' },
+        ])
+    })
+
+    it('does NOT flag setEncoding, StringDecoder, streaming TextDecoder, non-UTF-8 encodings, binary Buffer.concat parsers, string-typed callbacks, or objectMode Writable', () => {
+        const code = [
+            `import { Writable } from 'node:stream'`,
+            `import { StringDecoder } from 'node:string_decoder'`,
+            `export function safeWithEncoding(child: any, s2: any) {`,
+            `    let out = ''`,
+            `    child.stdout.setEncoding('utf8')`,
+            `    child.stdout.on('data', (chunk: Buffer | string) => { out = (out + chunk.toString()).slice(-100) })`,
+            `    s2.setEncoding('utf8').on('data', (chunk: any) => { out = (out + chunk.toString()).slice(-100) })`,
+            `}`,
+            `export function safeWithDecoders(s1: any, s2: any) {`,
+            `    const dec = new StringDecoder('utf8')`,
+            `    s1.on('data', (chunk: Buffer) => { dec.write(chunk) })`,
+            `    const td = new TextDecoder('utf-8')`,
+            `    s2.on('data', (chunk: Buffer) => { td.decode(chunk, { stream: true }) })`,
+            `}`,
+            `export function safeNonUtf8AndBinary(sock: any, emitter: any) {`,
+            `    let buf = Buffer.alloc(0)`,
+            `    sock.on('data', (chunk: Buffer) => {`,
+            `        console.log(chunk.toString('hex'), chunk.toString('base64'), chunk.toString('latin1'), chunk.toString('ascii'))`,
+            `        buf = Buffer.concat([buf, chunk])`,
+            `        const head = buf.subarray(0, 4).toString('utf8')`,
+            `        if (head.length > 0) buf = buf.subarray(4)`,
+            `    })`,
+            `    emitter.on('data', (text: string) => { console.log(text.toString()) })`,
+            `    return new Writable({`,
+            `        objectMode: true,`,
+            `        write(chunk, _enc, cb) { console.log(chunk.toString()); cb() },`,
+            `    })`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+
+    it('honors // remelt-ok: suppression', () => {
+        const code = [
+            `export function run(child: any) {`,
+            `    let err = ''`,
+            `    // remelt-ok: ASCII-only status stream`,
+            `    child.stderr.on('data', (c: Buffer) => { err = (err + c.toString()).slice(-100) })`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+})
+
+describe('ioResilience — 8. post-listen-dropped-error', () => {
+    it('flags server.once("error") removed via off/removeListener after listen() without a persistent on("error")', () => {
+        const code = [
+            `import * as net from 'node:net'`,
+            `export async function startUnix(sock: string) {`,
+            `    const server = net.createServer()`,
+            `    await new Promise<void>((resolve, reject) => {`,
+            `        server.once('error', reject)`,
+            `        server.listen(sock, () => {`,
+            `            server.off('error', reject)`,
+            `            resolve()`,
+            `        })`,
+            `    })`,
+            `    return server`,
+            `}`,
+            `export class ProxyServer {`,
+            `    private server = net.createServer()`,
+            `    start() {`,
+            `        return new Promise<void>((resolve, reject) => {`,
+            `            const onErr = (e: Error) => reject(e)`,
+            `            const onListen = () => {`,
+            `                this.server.removeListener('error', onErr)`,
+            `                resolve()`,
+            `            }`,
+            `            this.server.once('error', onErr)`,
+            `            this.server.once('listening', onListen)`,
+            `            this.server.listen(0, '127.0.0.1')`,
+            `        })`,
+            `    }`,
+            `}`,
+        ].join('\n')
+
+        const findings = scan(code)
+        expect(findings.map(f => ({ kind: f.kind, line: f.line, symbol: f.symbol }))).toEqual([
+            { kind: 'post-listen-dropped-error', line: 7, symbol: `server.off('error', ...)` },
+            { kind: 'post-listen-dropped-error', line: 19, symbol: `this.server.removeListener('error', ...)` },
+        ])
+    })
+
+    it('does NOT flag servers registering persistent on("error"), ephemeral port probes closing in listen cb, or non-listening client sockets', () => {
+        const code = [
+            `import * as net from 'node:net'`,
+            `export async function startSafe(port: number) {`,
+            `    const server = net.createServer()`,
+            `    await new Promise<void>((resolve, reject) => {`,
+            `        server.once('error', reject)`,
+            `        server.listen(port, '127.0.0.1', () => {`,
+            `            server.off('error', reject)`,
+            `            server.on('error', err => console.error(err))`,
+            `            resolve()`,
+            `        })`,
+            `    })`,
+            `}`,
+            `export function allocatePort() {`,
+            `    return new Promise<number>((resolve, reject) => {`,
+            `        const server = net.createServer()`,
+            `        server.once('error', reject)`,
+            `        server.listen(0, '127.0.0.1', () => {`,
+            `            server.off('error', reject)`,
+            `            server.close(() => resolve(1234))`,
+            `        })`,
+            `    })`,
+            `}`,
+            `export function dialClient(port: number) {`,
+            `    return new Promise<net.Socket>((resolve, reject) => {`,
+            `        const socket = net.connect(port)`,
+            `        const fail = (e: Error) => reject(e)`,
+            `        socket.once('error', fail)`,
+            `        socket.once('connect', () => {`,
+            `            socket.off('error', fail)`,
+            `            resolve(socket)`,
+            `        })`,
+            `    })`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+
+    it('honors // remelt-ok: suppression', () => {
+        const code = [
+            `import * as net from 'node:net'`,
+            `export async function startSuppressed(sock: string) {`,
+            `    const server = net.createServer()`,
+            `    await new Promise<void>((resolve, reject) => {`,
+            `        server.once('error', reject)`,
+            `        server.listen(sock, () => {`,
+            `            server.off('error', reject) // remelt-ok: caller attaches error handler`,
+            `            resolve()`,
+            `        })`,
+            `    })`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+})
+
+describe('ioResilience — 9. unguarded-stream', () => {
+    it('flags createWriteStream without error listener/pipeline/return and drain Promise without error/close listener', () => {
+        const code = [
+            `import * as fs from 'node:fs'`,
+            `import { createWriteStream } from 'node:fs'`,
+            `export async function download(file: string, chunks: Buffer[], readable: any) {`,
+            `    const out = fs.createWriteStream(file)`,
+            `    for (const chunk of chunks) {`,
+            `        if (!out.write(chunk))`,
+            `            await new Promise<void>(resolve => out.once('drain', resolve))`,
+            `    }`,
+            `    const piped = createWriteStream(file + '.2')`,
+            `    readable.pipe(piped)`,
+            `    await new Promise<void>((resolve) => {`,
+            `        piped.once('drain', () => resolve())`,
+            `    })`,
+            `}`,
+        ].join('\n')
+
+        const findings = scan(code)
+        expect(findings.map(f => ({ kind: f.kind, line: f.line, symbol: f.symbol }))).toEqual([
+            { kind: 'unguarded-stream', line: 4, symbol: 'fs.createWriteStream(...)' },
+            { kind: 'unguarded-stream', line: 7, symbol: `out.once('drain', ...)` },
+            { kind: 'unguarded-stream', line: 9, symbol: 'createWriteStream(...)' },
+            { kind: 'unguarded-stream', line: 11, symbol: `piped.once('drain', ...)` },
+        ])
+    })
+
+    it('does NOT flag createWriteStream with error listener, pipeline(), finished(), returned, or drain Promise paired with error/close', () => {
+        const code = [
+            `import * as fs from 'node:fs'`,
+            `import { pipeline } from 'node:stream/promises'`,
+            `export function openOut(file: string) {`,
+            `    return fs.createWriteStream(file)`,
+            `}`,
+            `export async function safeDownload(file: string, src: any, buf: Buffer) {`,
+            `    await pipeline(src, fs.createWriteStream(file))`,
+            `    const out = fs.createWriteStream(file)`,
+            `    out.on('error', () => {})`,
+            `    if (!out.write(buf)) {`,
+            `        await new Promise<void>((resolve, reject) => {`,
+            `            out.once('drain', resolve)`,
+            `            out.once('error', reject)`,
+            `        })`,
+            `    }`,
+            `    await new Promise<void>((resolve) => {`,
+            `        out.once('drain', resolve)`,
+            `        out.once('close', resolve)`,
+            `    })`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+
+    it('honors // remelt-ok: suppression', () => {
+        const code = [
+            `import * as fs from 'node:fs'`,
+            `export async function run(file: string) {`,
+            `    // remelt-ok: error handled externally`,
+            `    const out = fs.createWriteStream(file)`,
+            `    // remelt-ok: bounded test stream`,
+            `    await new Promise<void>(resolve => out.once('drain', resolve))`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+})
+
+describe('ioResilience — 10. boundary-unchecked-parse', () => {
+    it('flags unguarded JSON.parse at boundaries, request.json(), decodeURI*, fileURLToPath, and risky new URL()', () => {
+        const code = [
+            `import { readFile } from 'node:fs/promises'`,
+            `import { fileURLToPath } from 'node:url'`,
+            `import * as http from 'node:http'`,
+            `declare function createStore<T>(): (fn: () => T) => T`,
+            `export const store = createStore<{ x: unknown }>()(() => ({`,
+            `    x: JSON.parse(globalThis.localStorage?.getItem('k') ?? '{}'),`,
+            `}))`,
+            `export async function readLog(p: string) {`,
+            `    const raw = await readFile(p, 'utf8').catch(() => null)`,
+            `    return raw ? JSON.parse(raw) : null`,
+            `}`,
+            `export function attachWs(ws: any) {`,
+            `    ws.onmessage = (e: MessageEvent) => {`,
+            `        const msg = JSON.parse(String(e.data))`,
+            `        return msg`,
+            `    }`,
+            `}`,
+            `export async function handlePublicRoute(request: Request, parts: string[]) {`,
+            `    const id = decodeURIComponent(parts[1]!)`,
+            `    const body = await request.json()`,
+            `    return { id, body }`,
+            `}`,
+            `export function parseFile(u: string, parsed: URL) {`,
+            `    const p = fileURLToPath(u)`,
+            `    const d = decodeURI(u)`,
+            `    const inner = new URL(parsed.pathname)`,
+            `    return { p, d, inner }`,
+            `}`,
+            `export function startServer() {`,
+            `    const s = http.createServer((req, res) => {`,
+            `        const u = new URL(req.url ?? '/', 'http://127.0.0.1')`,
+            `        res.end(u.pathname)`,
+            `    })`,
+            `    return s`,
+            `}`,
+        ].join('\n')
+
+        const findings = scan(code)
+        expect(findings.map(f => ({ kind: f.kind, line: f.line, symbol: f.symbol }))).toEqual([
+            { kind: 'boundary-unchecked-parse', line: 6, symbol: 'JSON.parse(...)' },
+            { kind: 'boundary-unchecked-parse', line: 10, symbol: 'JSON.parse(...)' },
+            { kind: 'boundary-unchecked-parse', line: 14, symbol: 'JSON.parse(...)' },
+            { kind: 'boundary-unchecked-parse', line: 19, symbol: 'decodeURIComponent(...)' },
+            { kind: 'boundary-unchecked-parse', line: 20, symbol: 'request.json()' },
+            { kind: 'boundary-unchecked-parse', line: 24, symbol: 'fileURLToPath(...)' },
+            { kind: 'boundary-unchecked-parse', line: 25, symbol: 'decodeURI(...)' },
+            { kind: 'boundary-unchecked-parse', line: 26, symbol: 'new URL(...)' },
+            { kind: 'boundary-unchecked-parse', line: 31, symbol: 'new URL(...)' },
+        ])
+    })
+
+    it('does NOT flag try/catch, safe* wrappers, JSON.parse(JSON.stringify), request.json().catch(), selective ENOENT rethrow, import.meta.url, URL.canParse, static URL, or DB parse in webSocketMessage', () => {
+        const code = [
+            `import { readFile, readFileSync } from 'node:fs/promises'`,
+            `import { fileURLToPath } from 'node:url'`,
+            `import * as http from 'node:http'`,
+            `const pkg = JSON.parse(readFileSync('package.json', 'utf8'))`,
+            `const selfPath = fileURLToPath(import.meta.url)`,
+            `const siblingPath = fileURLToPath(new URL('./a.js', import.meta.url))`,
+            `function safeStorage<T>(fn: () => T, fallback: T): T {`,
+            `    try { return fn() } catch { return fallback }`,
+            `}`,
+            `function fromFileUri(uri: string) {`,
+            `    return decodeURIComponent(uri.slice(7))`,
+            `}`,
+            `export function safeCaller(uri: string) {`,
+            `    try { return fromFileUri(uri) } catch { return '' }`,
+            `}`,
+            `export function safePatterns(raw: string, u: string, parsed: URL) {`,
+            `    const cloned = JSON.parse(JSON.stringify({ raw }))`,
+            `    const stored = safeStorage(() => JSON.parse(localStorage.getItem('k') ?? '{}'), {})`,
+            `    const staticUrl = new URL('https://example.com')`,
+            `    const checked = URL.canParse(parsed.pathname) ? new URL(parsed.pathname) : null`,
+            `    let decoded = ''`,
+            `    try { decoded = decodeURIComponent(raw) } catch {}`,
+            `    return { pkg, selfPath, siblingPath, cloned, stored, staticUrl, checked, decoded, u }`,
+            `}`,
+            `export async function readStrict(file: string) {`,
+            `    const text = await readFile(file, 'utf8').catch((e: any) => {`,
+            `        if (e.code === 'ENOENT') return '[]'`,
+            `        throw e`,
+            `    })`,
+            `    return JSON.parse(text)`,
+            `}`,
+            `export async function handlePublicRoute(request: Request) {`,
+            `    const body = await request.json().catch(() => null)`,
+            `    return body`,
+            `}`,
+            `export class Room {`,
+            `    db: any`,
+            `    fetch(request: Request) {`,
+            `        return new URL(request.url).pathname`,
+            `    }`,
+            `    webSocketMessage(_ws: WebSocket, _raw: string) {`,
+            `        const existing = this.db.get()`,
+            `        return JSON.parse(existing.json)`,
+            `    }`,
+            `}`,
+            `export function safeServer() {`,
+            `    return http.createServer((req, res) => {`,
+            `        try { res.end(new URL(req.url ?? '/', 'http://127.0.0.1').pathname) } catch { res.end() }`,
+            `    })`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+
+    it('honors // remelt-ok: suppression', () => {
+        const code = [
+            `export function parse(s: string) {`,
+            `    // remelt-ok: pre-validated percent encoding`,
+            `    return decodeURIComponent(s)`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+})
+
+describe('ioResilience — 11. unguarded-ws-send', () => {
+    it('flags *.send() inside getWebSockets() for..of and .forEach loops without per-iteration try/catch', () => {
+        const code = [
+            `export class Room {`,
+            `    ctx: any`,
+            `    forward(to: string, message: string) {`,
+            `        for (const peer of this.ctx.getWebSockets(to))`,
+            `            peer.send(message)`,
+            `    }`,
+            `    tell(host: boolean) {`,
+            `        this.ctx.getWebSockets('phone').forEach((phone: any) => {`,
+            `            phone.send(JSON.stringify({ host }))`,
+            `        })`,
+            `    }`,
+            `    outerTryStillUnsafe(msg: string) {`,
+            `        try {`,
+            `            for (const ws of this.ctx.getWebSockets()) ws.send(msg)`,
+            `        }`,
+            `        catch {}`,
+            `    }`,
+            `}`,
+        ].join('\n')
+
+        const findings = scan(code)
+        expect(findings.map(f => ({ kind: f.kind, line: f.line, symbol: f.symbol }))).toEqual([
+            { kind: 'unguarded-ws-send', line: 5, symbol: 'peer.send(...)' },
+            { kind: 'unguarded-ws-send', line: 9, symbol: 'phone.send(...)' },
+            { kind: 'unguarded-ws-send', line: 14, symbol: 'ws.send(...)' },
+        ])
+    })
+
+    it('does NOT flag ws.send() wrapped in try/catch inside the loop body, ws.close(), or non-getWebSockets loops', () => {
+        const code = [
+            `export class SafeRoom {`,
+            `    ctx: any`,
+            `    broadcast(data: string, except?: WebSocket) {`,
+            `        for (const ws of this.ctx.getWebSockets()) {`,
+            `            if (ws === except) continue`,
+            `            try {`,
+            `                ws.send(data)`,
+            `            }`,
+            `            catch {`,
+            `                ws.close()`,
+            `            }`,
+            `        }`,
+            `    }`,
+            `    kickOld() {`,
+            `        for (const old of this.ctx.getWebSockets('host'))`,
+            `            old.close(1000, 'replaced')`,
+            `    }`,
+            `    localList(sockets: any[], data: string) {`,
+            `        for (const s of sockets) s.send(data)`,
+            `    }`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
+    })
+
+    it('honors // remelt-ok: suppression', () => {
+        const code = [
+            `export class SuppressedRoom {`,
+            `    ctx: any`,
+            `    tell(msg: string) {`,
+            `        for (const ws of this.ctx.getWebSockets())`,
+            `            ws.send(msg) // remelt-ok: single test peer`,
+            `    }`,
+            `}`,
+        ].join('\n')
+
+        expect(scan(code)).toEqual([])
     })
 })
