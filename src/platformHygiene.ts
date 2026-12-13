@@ -1,19 +1,24 @@
 // Platform Hygiene & Boundary Static Analyzer.
 //
 // Pure TypeScript AST checks (zero regex scanning of raw source text):
-//   1. forbidden-global      Configurable dot-path global/boundary access (`process.platform`,
-//                            `window.localStorage`, etc.) via property access, element access,
-//                            or object destructuring, skipping type-only positions.
-//   2. posix-tmp-hardcode    Hardcoded `/tmp` or `/tmp/...` string/template-head literals outside
-//                            URL contexts and exempt platform prefixes (suggests `os.tmpdir()`).
-//   3. unsafe-shell-spawn    `spawn`/`execFile`/`spawnSync`/`execFileSync` with `{ shell: true }`
-//                            and dynamic command/arg interpolation (`TemplateExpression` or `+`).
-//   4. unguarded-stdin-write `*.stdin.write(...)` or `*.stdin.end(data)` on a child process
-//                            without a matching `*.stdin.on('error', ...)` listener in scope.
-//   5. Optional ratchet rules (opt-in, default false):
-//      - empty-catch         Empty `catch {}` block.
-//      - sentinel-catch      `.catch(() => null/false/''/[]/{}/undefined/0)` silent fallback.
-//      - unreasoned-interval `setInterval(...)` without an adjacent reason comment (`poll-ok:`).
+//   1. forbidden-global           Configurable dot-path global/boundary access (`process.platform`,
+//                                 `window.localStorage`, etc.) via property access, element access,
+//                                 or object destructuring, skipping type-only positions.
+//   2. forbidden-call             Configurable forbidden function/member calls (`fileURLToPath`,
+//                                 `app.focus`, etc.) with prefix/file exemptions and optional `allowInTry`.
+//   3. posix-tmp-hardcode         Hardcoded `/tmp` or `/tmp/...` string/template-head literals outside
+//                                 URL contexts and exempt platform prefixes (suggests `os.tmpdir()`).
+//   4. unsafe-shell-spawn         `spawn`/`execFile`/`spawnSync`/`execFileSync` with `{ shell: true }`
+//                                 and dynamic command/arg interpolation (`TemplateExpression` or `+`).
+//   5. unguarded-stdin-write      `*.stdin.write(...)` or `*.stdin.end(data)` on a child process
+//                                 without a matching `*.stdin.on('error', ...)` listener in scope.
+//   6. unvalidated-open-external  Electron `shell.openExternal(url)` without URL scheme validation.
+//   7. unguarded-webcontents-send Electron `*.webContents.send(...)` without a destroyed-window guard
+//                                 or enclosing `try { ... } catch`.
+//   8. Optional ratchet rules (opt-in, default false):
+//      - empty-catch              Empty `catch {}` block.
+//      - sentinel-catch           `.catch(() => null/false/''/[]/{}/undefined/0)` silent fallback.
+//      - unreasoned-interval      `setInterval(...)` without an adjacent reason comment (`poll-ok:`).
 import ts from 'typescript'
 
 export interface ForbiddenGlobalRule {
@@ -29,13 +34,39 @@ export interface ForbiddenGlobalRule {
     fix?: string
 }
 
+export interface ForbiddenCallRule {
+    /** Function name or member expression, e.g. 'fileURLToPath' or 'app.focus'. */
+    call: string
+    /** Only enforce under these repo-relative path prefixes (empty = all files). */
+    enforceInPrefixes?: readonly string[]
+    /** Allow inside these repo-relative path prefixes (e.g. ['electron/platform/']). */
+    allowInPrefixes?: readonly string[]
+    /** Allow specific files. */
+    allowFiles?: readonly string[]
+    /** Optional: if true, skip when call is directly inside a try { ... } block. */
+    allowInTry?: boolean
+    /** Whether to also check test files (default false). */
+    includeTests?: boolean
+    detail: string
+    fix: string
+}
+
 export interface PlatformHygieneConfig {
     enabled?: boolean
     /** Prefixes exempt from POSIX path / shell checks (e.g. ['electron/platform/', 'scripts/', 'site/']). */
     platformPrefixes?: readonly string[]
     forbiddenGlobals?: readonly ForbiddenGlobalRule[]
+    forbiddenCalls?: readonly ForbiddenCallRule[]
     /** Enable default cross-platform checks (posix-tmp-hardcode, unsafe-shell-spawn, unguarded-stdin-write). Default: true. */
     checkCrossPlatform?: boolean
+    /** Check Electron shell.openExternal calls for URL validation. Default: true. */
+    checkOpenExternal?: boolean
+    /** Helper function names treated as validating external URLs for shell.openExternal. */
+    safeExternalUrlHelpers?: readonly string[]
+    /** Check Electron *.webContents.send calls for destroyed-window guards. Default: true. */
+    checkWebContentsSend?: boolean
+    /** Guard identifier/method names treated as protecting webContents.send calls. */
+    safeWindowGuards?: readonly string[]
     /** Optional ratchet-style checks (default: false). */
     checkEmptyCatch?: boolean
     checkSentinelCatch?: boolean
@@ -46,9 +77,12 @@ export interface PlatformHygieneConfig {
 
 export type PlatformHygieneKind =
     | 'forbidden-global'
+    | 'forbidden-call'
     | 'posix-tmp-hardcode'
     | 'unsafe-shell-spawn'
     | 'unguarded-stdin-write'
+    | 'unvalidated-open-external'
+    | 'unguarded-webcontents-send'
     | 'empty-catch'
     | 'sentinel-catch'
     | 'unreasoned-interval'
@@ -71,14 +105,31 @@ export const EMPTY_PLATFORM_HYGIENE_REPORT: PlatformHygieneReport = {
     findings: [],
     counts: {
         'forbidden-global': 0,
+        'forbidden-call': 0,
         'posix-tmp-hardcode': 0,
         'unsafe-shell-spawn': 0,
         'unguarded-stdin-write': 0,
+        'unvalidated-open-external': 0,
+        'unguarded-webcontents-send': 0,
         'empty-catch': 0,
         'sentinel-catch': 0,
         'unreasoned-interval': 0,
     },
 }
+
+const DEFAULT_SAFE_EXTERNAL_URL_HELPERS: readonly string[] = [
+    'isSafeExternalUrl',
+    'isSafeUrl',
+    'isHttpUrl',
+    'bugReportUrl',
+]
+
+const DEFAULT_SAFE_WINDOW_GUARDS: readonly string[] = [
+    'isDestroyed',
+    'canReceive',
+]
+
+const REMELT_OK_MARKER = 'remelt-ok:'
 
 const SPAWN_CALLEES: ReadonlySet<string> = new Set([
     'spawn',
@@ -102,9 +153,12 @@ const TEST_DIR_SEGMENTS: ReadonlySet<string> = new Set(['test', 'tests', '__test
 function createEmptyCounts(): Record<PlatformHygieneKind, number> {
     return {
         'forbidden-global': 0,
+        'forbidden-call': 0,
         'posix-tmp-hardcode': 0,
         'unsafe-shell-spawn': 0,
         'unguarded-stdin-write': 0,
+        'unvalidated-open-external': 0,
+        'unguarded-webcontents-send': 0,
         'empty-catch': 0,
         'sentinel-catch': 0,
         'unreasoned-interval': 0,
@@ -149,6 +203,59 @@ function stripSourceExtension(fileName: string): string {
         if (fileName.endsWith(ext)) return fileName.slice(0, -ext.length)
     }
     return fileName
+}
+
+function matchesAnyExactFile(normFile: string, files?: readonly string[]): boolean {
+    if (!files || files.length === 0) return false
+    for (const raw of files) {
+        const target = normalizePath(raw.trim())
+        if (target && normFile === target) return true
+    }
+    return false
+}
+
+function isInsideTryCatchBlock(node: ts.Node): boolean {
+    let prev: ts.Node = node
+    let cur: ts.Node | undefined = node.parent
+    while (cur) {
+        if (ts.isFunctionLike(cur) || ts.isClassLike(cur)) return false
+        if (ts.isTryStatement(cur) && cur.tryBlock === prev && Boolean(cur.catchClause)) {
+            return true
+        }
+        prev = cur
+        cur = cur.parent
+    }
+    return false
+}
+
+function extractTrailingAccessSegments(expr: ts.Expression): string[] {
+    const parts: string[] = []
+    let cur: ts.Expression = unwrapExpr(expr)
+    while (true) {
+        if (ts.isPropertyAccessExpression(cur)) {
+            parts.push(cur.name.text)
+            cur = unwrapExpr(cur.expression)
+            continue
+        }
+        if (ts.isElementAccessExpression(cur)) {
+            const key = getStringLiteralValue(unwrapExpr(cur.argumentExpression))
+            if (key === null) break
+            parts.push(key)
+            cur = unwrapExpr(cur.expression)
+            continue
+        }
+        if (ts.isIdentifier(cur)) {
+            parts.push(cur.text)
+            break
+        }
+        if (cur.kind === ts.SyntaxKind.ThisKeyword) {
+            parts.push('this')
+            break
+        }
+        break
+    }
+    parts.reverse()
+    return parts
 }
 
 function matchesAnyPrefix(normFile: string, prefixes?: readonly string[]): boolean {
@@ -1013,7 +1120,564 @@ function isFactoryOrPropAssignmentGuarded(
     return matchedAssignments > 0 && allGuarded
 }
 
-// --- Rule 5/6/7: Optional Ratchet Rules ---
+// --- Rule 1b: Forbidden Calls ---
+
+interface CompiledForbiddenCallRule {
+    rule: ForbiddenCallRule
+    parts: string[]
+    trimmed: string
+}
+
+function compileForbiddenCallRules(
+    normFile: string,
+    isTest: boolean,
+    rules?: readonly ForbiddenCallRule[],
+): CompiledForbiddenCallRule[] {
+    if (!rules || rules.length === 0) return []
+    const active: CompiledForbiddenCallRule[] = []
+    for (const rule of rules) {
+        const trimmed = rule.call.trim()
+        if (!trimmed) continue
+        if (isTest && !rule.includeTests) continue
+        if (
+            rule.enforceInPrefixes
+            && rule.enforceInPrefixes.length > 0
+            && !matchesAnyPrefix(normFile, rule.enforceInPrefixes)
+        ) {
+            continue
+        }
+        if (matchesAnyPrefix(normFile, rule.allowInPrefixes)) continue
+        if (matchesAnyExactFile(normFile, rule.allowFiles)) continue
+        const parts = trimmed.split('.').map(s => s.trim()).filter(Boolean)
+        if (parts.length === 0) continue
+        active.push({ rule, parts, trimmed })
+    }
+    return active
+}
+
+function matchForbiddenCallRule(
+    callee: ts.Expression,
+    rules: readonly CompiledForbiddenCallRule[],
+): CompiledForbiddenCallRule | null {
+    const segs = extractTrailingAccessSegments(callee)
+    if (segs.length === 0) return null
+    for (const compiled of rules) {
+        if (compiled.parts.length === 1) {
+            if (segs[segs.length - 1] === compiled.parts[0]) return compiled
+        }
+        else if (segs.length >= compiled.parts.length) {
+            const offset = segs.length - compiled.parts.length
+            let allMatch = true
+            for (let i = 0; i < compiled.parts.length; i++) {
+                if (segs[offset + i] !== compiled.parts[i]) {
+                    allMatch = false
+                    break
+                }
+            }
+            if (allMatch) return compiled
+        }
+    }
+    return null
+}
+
+// --- Rule 6: Unvalidated shell.openExternal ---
+
+interface ElectronShellBindings {
+    shellIds: Set<string>
+    electronNsIds: Set<string>
+}
+
+function isElectronModuleExpr(expr: ts.Expression): boolean {
+    let u = unwrapExpr(expr)
+    if (ts.isAwaitExpression(u)) u = unwrapExpr(u.expression)
+    if (!ts.isCallExpression(u) || u.arguments.length === 0) return false
+    const firstArg = getStringLiteralValue(unwrapExpr(u.arguments[0]!))
+    if (firstArg !== 'electron') return false
+    const callee = unwrapExpr(u.expression)
+    if (callee.kind === ts.SyntaxKind.ImportKeyword) return true
+    return ts.isIdentifier(callee) && callee.text === 'require'
+}
+
+function collectElectronShellBindings(sf: ts.SourceFile): ElectronShellBindings {
+    const shellIds = new Set<string>()
+    const electronNsIds = new Set<string>()
+
+    const walk = (node: ts.Node) => {
+        if (
+            ts.isTypeNode(node)
+            || ts.isInterfaceDeclaration(node)
+            || ts.isTypeAliasDeclaration(node)
+            || isAmbientDeclaration(node)
+        ) {
+            return
+        }
+
+        if (
+            ts.isImportDeclaration(node)
+            && ts.isStringLiteral(node.moduleSpecifier)
+            && node.moduleSpecifier.text === 'electron'
+            && node.importClause
+            && !node.importClause.isTypeOnly
+        ) {
+            const ic = node.importClause
+            if (ic.name) electronNsIds.add(ic.name.text)
+            if (ic.namedBindings) {
+                if (ts.isNamespaceImport(ic.namedBindings)) {
+                    electronNsIds.add(ic.namedBindings.name.text)
+                }
+                else if (ts.isNamedImports(ic.namedBindings)) {
+                    for (const el of ic.namedBindings.elements) {
+                        if (el.isTypeOnly) continue
+                        const orig = el.propertyName ? el.propertyName.text : el.name.text
+                        if (orig === 'shell') shellIds.add(el.name.text)
+                    }
+                }
+            }
+            return
+        }
+
+        if (ts.isVariableDeclaration(node) && node.initializer) {
+            const init = unwrapExpr(node.initializer)
+            if (isElectronModuleExpr(init)) {
+                if (ts.isIdentifier(node.name)) {
+                    electronNsIds.add(node.name.text)
+                }
+                else if (ts.isObjectBindingPattern(node.name)) {
+                    for (const el of node.name.elements) {
+                        const propName = el.propertyName
+                            ? getPropertyNameText(el.propertyName)
+                            : (ts.isIdentifier(el.name) ? el.name.text : null)
+                        if (propName === 'shell' && ts.isIdentifier(el.name)) {
+                            shellIds.add(el.name.text)
+                        }
+                    }
+                }
+            }
+            else if (ts.isPropertyAccessExpression(init) && init.name.text === 'shell' && ts.isIdentifier(node.name)) {
+                const base = unwrapExpr(init.expression)
+                if (
+                    isElectronModuleExpr(base)
+                    || (ts.isIdentifier(base) && (electronNsIds.has(base.text) || base.text === 'electron'))
+                ) {
+                    shellIds.add(node.name.text)
+                }
+            }
+        }
+
+        ts.forEachChild(node, walk)
+    }
+
+    walk(sf)
+    return { shellIds, electronNsIds }
+}
+
+function matchElectronOpenExternalCall(
+    call: ts.CallExpression,
+    bindings: ElectronShellBindings,
+): string | null {
+    const callee = unwrapExpr(call.expression)
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'openExternal') return null
+    const recv = unwrapExpr(callee.expression)
+    if (ts.isIdentifier(recv) && bindings.shellIds.has(recv.text)) {
+        return `${recv.text}.openExternal(...)`
+    }
+    if (ts.isPropertyAccessExpression(recv) && recv.name.text === 'shell') {
+        const ns = unwrapExpr(recv.expression)
+        if (ts.isIdentifier(ns) && (bindings.electronNsIds.has(ns.text) || ns.text === 'electron')) {
+            return `${ns.text}.shell.openExternal(...)`
+        }
+        if (isElectronModuleExpr(ns)) {
+            return 'electron.shell.openExternal(...)'
+        }
+    }
+    return null
+}
+
+function isSafeStaticExternalUrl(text: string): boolean {
+    const lower = text.trim().toLowerCase()
+    return lower.startsWith('https://') || lower.startsWith('http://') || lower.startsWith('mailto:')
+}
+
+function isSafeUrlSchemePrefix(text: string): boolean {
+    const lower = text.trim().toLowerCase()
+    return (
+        lower === 'https://'
+        || lower === 'http://'
+        || lower === 'mailto:'
+        || lower === 'https:'
+        || lower === 'http:'
+    )
+}
+
+function isSafeUrlRegexPattern(pattern: string): boolean {
+    return /^\^(?:\(\?:?)?(?:https?\??(?::|\|)|mailto:)/i.test(pattern)
+}
+
+function isCallToSafeHelper(call: ts.CallExpression, safeHelpers: ReadonlySet<string>): boolean {
+    const callee = unwrapExpr(call.expression)
+    if (ts.isIdentifier(callee)) return safeHelpers.has(callee.text)
+    if (ts.isPropertyAccessExpression(callee)) return safeHelpers.has(callee.name.text)
+    return false
+}
+
+function isSafeNewUrlExpr(expr: ts.Expression, safeHelpers: ReadonlySet<string>): boolean {
+    const u = unwrapExpr(expr)
+    if (!ts.isNewExpression(u) || !u.arguments || u.arguments.length === 0) return false
+    const ctor = unwrapExpr(u.expression)
+    if (!ts.isIdentifier(ctor) || ctor.text !== 'URL') return false
+    const first = unwrapExpr(u.arguments[0]!)
+    const lit = getStringLiteralValue(first)
+    if (lit !== null) {
+        if (isSafeStaticExternalUrl(lit)) return true
+        if (!lit.includes(':') && u.arguments[1]) {
+            const baseLit = getStringLiteralValue(unwrapExpr(u.arguments[1]))
+            if (baseLit !== null && isSafeStaticExternalUrl(baseLit)) return true
+        }
+        return false
+    }
+    if (ts.isCallExpression(first) && isCallToSafeHelper(first, safeHelpers)) return true
+    return false
+}
+
+function isSafeOpenExternalArg(
+    arg: ts.Expression,
+    anchorNode: ts.Node,
+    safeHelpers: ReadonlySet<string>,
+): boolean {
+    const u = unwrapExpr(arg)
+    const lit = getStringLiteralValue(u)
+    if (lit !== null) return isSafeStaticExternalUrl(lit)
+
+    if (ts.isCallExpression(u)) {
+        if (isCallToSafeHelper(u, safeHelpers)) return true
+        const callee = unwrapExpr(u.expression)
+        if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'toString' && u.arguments.length === 0) {
+            const recv = unwrapExpr(callee.expression)
+            if (isSafeNewUrlExpr(recv, safeHelpers)) return true
+            if (ts.isCallExpression(recv) && isCallToSafeHelper(recv, safeHelpers)) return true
+        }
+    }
+
+    if (ts.isPropertyAccessExpression(u) && u.name.text === 'href') {
+        const recv = unwrapExpr(u.expression)
+        if (isSafeNewUrlExpr(recv, safeHelpers)) return true
+        if (ts.isCallExpression(recv) && isCallToSafeHelper(recv, safeHelpers)) return true
+    }
+
+    if (isSafeNewUrlExpr(u, safeHelpers)) return true
+
+    if (ts.isIdentifier(u)) {
+        const init = findLocalConstInitializer(anchorNode, u.text)
+        if (init) {
+            const initU = unwrapExpr(init)
+            const initLit = getStringLiteralValue(initU)
+            if (initLit !== null && isSafeStaticExternalUrl(initLit)) return true
+            if (ts.isCallExpression(initU) && isCallToSafeHelper(initU, safeHelpers)) return true
+            if (isSafeNewUrlExpr(initU, safeHelpers)) return true
+        }
+    }
+
+    return false
+}
+
+const GUARD_FILTER_CALLBACK_METHODS: ReadonlySet<string> = new Set([
+    'filter',
+    'find',
+    'some',
+    'every',
+    'flatMap',
+])
+
+const ITERATION_CALLBACK_METHODS: ReadonlySet<string> = new Set([
+    'forEach',
+    'map',
+    'flatMap',
+])
+
+function isCallbackOfMethods(fn: ts.Node, methods: ReadonlySet<string>): boolean {
+    if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false
+    const p = fn.parent
+    if (!p || !ts.isCallExpression(p)) return false
+    const callee = unwrapExpr(p.expression)
+    return ts.isPropertyAccessExpression(callee) && methods.has(callee.name.text)
+}
+
+function scopeValidatesExternalUrl(scope: ts.Node, safeHelpers: ReadonlySet<string>): boolean {
+    let found = false
+    const walk = (n: ts.Node, isRoot: boolean) => {
+        if (found) return
+        if (ts.isTypeNode(n)) return
+        if (!isRoot && ts.isFunctionLike(n) && !isCallbackOfMethods(n, GUARD_FILTER_CALLBACK_METHODS)) {
+            return
+        }
+
+        if (ts.isCallExpression(n)) {
+            if (isCallToSafeHelper(n, safeHelpers)) {
+                found = true
+                return
+            }
+            const callee = unwrapExpr(n.expression)
+            if (
+                ts.isPropertyAccessExpression(callee)
+                && callee.name.text === 'startsWith'
+                && n.arguments[0]
+            ) {
+                const lit = getStringLiteralValue(unwrapExpr(n.arguments[0]))
+                if (lit !== null && isSafeUrlSchemePrefix(lit)) {
+                    found = true
+                    return
+                }
+            }
+        }
+        else if (ts.isPropertyAccessExpression(n) && n.name.text === 'protocol') {
+            found = true
+            return
+        }
+        else if (ts.isBindingElement(n)) {
+            const propName = n.propertyName
+                ? getPropertyNameText(n.propertyName)
+                : (ts.isIdentifier(n.name) ? n.name.text : null)
+            if (propName === 'protocol') {
+                found = true
+                return
+            }
+        }
+        else if (ts.isRegularExpressionLiteral(n)) {
+            const lastSlash = n.text.lastIndexOf('/')
+            if (lastSlash > 1 && isSafeUrlRegexPattern(n.text.slice(1, lastSlash))) {
+                found = true
+                return
+            }
+        }
+        else if (
+            ts.isNewExpression(n)
+            && ts.isIdentifier(unwrapExpr(n.expression))
+            && (unwrapExpr(n.expression) as ts.Identifier).text === 'RegExp'
+            && n.arguments?.[0]
+        ) {
+            const lit = getStringLiteralValue(unwrapExpr(n.arguments[0]))
+            if (lit !== null && isSafeUrlRegexPattern(lit)) {
+                found = true
+                return
+            }
+        }
+
+        ts.forEachChild(n, child => walk(child, false))
+    }
+    walk(scope, true)
+    return found
+}
+
+function getRootIdentifierOfExpr(expr: ts.Expression): string | null {
+    const chain = extractAccessChain(expr)
+    if (chain && chain.length >= 1 && chain[0] !== 'this') return chain[0]!
+    const u = unwrapExpr(expr)
+    if (ts.isCallExpression(u)) {
+        const callee = unwrapExpr(u.expression)
+        if (ts.isPropertyAccessExpression(callee)) {
+            const recvChain = extractAccessChain(callee.expression)
+            if (recvChain && recvChain.length >= 1 && recvChain[0] !== 'this') return recvChain[0]!
+        }
+    }
+    return null
+}
+
+function hasOpenExternalValidationInScope(
+    callNode: ts.CallExpression,
+    arg: ts.Expression,
+    safeHelpers: ReadonlySet<string>,
+): boolean {
+    const argRootIdent = getRootIdentifierOfExpr(arg)
+    let cur: ts.Node | undefined = callNode.parent
+    let checkedFunction = false
+
+    while (cur) {
+        if (ts.isFunctionLike(cur)) {
+            const body = 'body' in cur && cur.body ? cur.body : cur
+            if (scopeValidatesExternalUrl(body, safeHelpers)) return true
+            checkedFunction = true
+            // Stop walking up if this function declares the argument root identifier (or if arg has no captured identifier)
+            if (!argRootIdent || scopeDeclaresIdentifier(cur, argRootIdent)) return false
+            if (ts.isBlock(body) && scopeDeclaresIdentifier(body, argRootIdent)) return false
+        }
+        else if (!checkedFunction && (ts.isBlock(cur) || ts.isSourceFile(cur))) {
+            if (scopeValidatesExternalUrl(cur, safeHelpers)) return true
+            if (ts.isSourceFile(cur)) return false
+        }
+        cur = cur.parent
+    }
+    return false
+}
+
+// --- Rule 7: Unguarded *.webContents.send ---
+
+function matchWebContentsSendCall(call: ts.CallExpression): string | null {
+    const callee = unwrapExpr(call.expression)
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'send') return null
+    const recv = unwrapExpr(callee.expression)
+    if (!ts.isPropertyAccessExpression(recv) || recv.name.text !== 'webContents') return null
+    const chain = extractAccessChain(callee)
+    return chain ? `${chain.join('.')}(...)` : '*.webContents.send(...)'
+}
+
+function findEnclosingClass(node: ts.Node): ts.ClassLikeDeclaration | null {
+    let cur: ts.Node | undefined = node.parent
+    while (cur) {
+        if (ts.isClassLike(cur)) return cur
+        cur = cur.parent
+    }
+    return null
+}
+
+function findClassMemberFunction(
+    cls: ts.ClassLikeDeclaration,
+    memberName: string,
+    gettersOnly = false,
+): ts.FunctionLikeDeclaration | null {
+    for (const member of cls.members) {
+        if (!member.name) continue
+        const name = getPropertyNameText(member.name)
+        if (name !== memberName) continue
+        if (ts.isGetAccessorDeclaration(member) && member.body) return member
+        if (gettersOnly) continue
+        if (ts.isMethodDeclaration(member) && member.body) return member
+        if (ts.isPropertyDeclaration(member) && member.initializer) {
+            const init = unwrapExpr(member.initializer)
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return init
+        }
+    }
+    return null
+}
+
+function findScopedHelperFunction(
+    anchorNode: ts.Node,
+    sf: ts.SourceFile,
+    fnName: string,
+): ts.FunctionLikeDeclaration | null {
+    let cur: ts.Node | undefined = anchorNode.parent
+    while (cur) {
+        if (ts.isBlock(cur) || ts.isModuleBlock(cur) || ts.isSourceFile(cur)) {
+            for (const stmt of cur.statements) {
+                if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === fnName && stmt.body) {
+                    return stmt
+                }
+                if (ts.isVariableStatement(stmt)) {
+                    for (const decl of stmt.declarationList.declarations) {
+                        if (ts.isIdentifier(decl.name) && decl.name.text === fnName && decl.initializer) {
+                            const init = unwrapExpr(decl.initializer)
+                            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                                return init
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = cur.parent
+    }
+    return findLocalFunctionByName(sf, fnName)
+}
+
+function nodeHasWindowGuard(
+    root: ts.Node,
+    safeGuards: ReadonlySet<string>,
+    sf: ts.SourceFile,
+    enclosingClass: ts.ClassLikeDeclaration | null,
+    visited: Set<ts.Node>,
+    depth = 0,
+): boolean {
+    if (visited.has(root)) return false
+    visited.add(root)
+
+    let found = false
+    const walk = (n: ts.Node, isRoot: boolean) => {
+        if (found) return
+        if (ts.isTypeNode(n)) return
+        if (!isRoot && ts.isFunctionLike(n) && !isCallbackOfMethods(n, GUARD_FILTER_CALLBACK_METHODS)) {
+            return
+        }
+
+        if (ts.isPropertyAccessExpression(n) && safeGuards.has(n.name.text)) {
+            found = true
+            return
+        }
+        if (ts.isIdentifier(n) && safeGuards.has(n.text) && isStandaloneValueIdentifier(n)) {
+            found = true
+            return
+        }
+
+        if (depth < 4) {
+            if (ts.isCallExpression(n)) {
+                const callee = unwrapExpr(n.expression)
+                if (ts.isIdentifier(callee)) {
+                    const helper = findScopedHelperFunction(n, sf, callee.text)
+                    if (helper?.body && nodeHasWindowGuard(helper.body, safeGuards, sf, enclosingClass, visited, depth + 1)) {
+                        found = true
+                        return
+                    }
+                }
+                else if (
+                    ts.isPropertyAccessExpression(callee)
+                    && unwrapExpr(callee.expression).kind === ts.SyntaxKind.ThisKeyword
+                    && enclosingClass
+                ) {
+                    const member = findClassMemberFunction(enclosingClass, callee.name.text)
+                    if (member?.body && nodeHasWindowGuard(member.body, safeGuards, sf, enclosingClass, visited, depth + 1)) {
+                        found = true
+                        return
+                    }
+                }
+            }
+            else if (
+                ts.isPropertyAccessExpression(n)
+                && unwrapExpr(n.expression).kind === ts.SyntaxKind.ThisKeyword
+                && enclosingClass
+                && !(n.parent && ts.isCallExpression(n.parent) && n.parent.expression === n)
+            ) {
+                const getter = findClassMemberFunction(enclosingClass, n.name.text, true)
+                if (getter?.body && nodeHasWindowGuard(getter.body, safeGuards, sf, enclosingClass, visited, depth + 1)) {
+                    found = true
+                    return
+                }
+            }
+        }
+
+        ts.forEachChild(n, child => walk(child, false))
+    }
+
+    walk(root, true)
+    return found
+}
+
+function isWebContentsSendGuarded(
+    callNode: ts.CallExpression,
+    safeGuards: ReadonlySet<string>,
+    sf: ts.SourceFile,
+): boolean {
+    if (isInsideTryCatchBlock(callNode)) return true
+
+    const enclosingClass = findEnclosingClass(callNode)
+    const visited = new Set<ts.Node>()
+    let cur: ts.Node | undefined = callNode.parent
+
+    while (cur) {
+        if (ts.isFunctionLike(cur)) {
+            const body = 'body' in cur && cur.body ? cur.body : cur
+            if (nodeHasWindowGuard(body, safeGuards, sf, enclosingClass, visited)) return true
+            // If this send is inside a synchronous `.forEach`/`.map` callback, also check the enclosing function/chain
+            if (!isCallbackOfMethods(cur, ITERATION_CALLBACK_METHODS)) {
+                return false
+            }
+        }
+        else if (ts.isSourceFile(cur)) {
+            return nodeHasWindowGuard(cur, safeGuards, sf, enclosingClass, visited)
+        }
+        cur = cur.parent
+    }
+    return false
+}
+
+// --- Rule 8: Optional Ratchet Rules ---
 
 function isSentinelExpr(expr: ts.Expression): boolean {
     const u = unwrapExpr(expr)
@@ -1048,7 +1712,7 @@ function isSentinelCatchCallback(arg: ts.Expression): boolean {
     return isSentinelExpr(fn.body)
 }
 
-function hasAdjacentIntervalReason(
+function hasAdjacentCommentMarker(
     sf: ts.SourceFile,
     text: string,
     callNode: ts.CallExpression,
@@ -1088,8 +1752,13 @@ function hasAdjacentIntervalReason(
 interface FileCheckOptions {
     normFile: string
     forbiddenRules: readonly CompiledForbiddenRule[]
+    forbiddenCallRules: readonly CompiledForbiddenCallRule[]
     checkPosixAndShell: boolean
     checkStdinWrite: boolean
+    checkOpenExternal: boolean
+    safeExternalUrlHelpers: ReadonlySet<string>
+    checkWebContentsSend: boolean
+    safeWindowGuards: ReadonlySet<string>
     checkEmptyCatch: boolean
     checkSentinelCatch: boolean
     checkUnreasonedInterval: boolean
@@ -1106,6 +1775,7 @@ function analyzeFile(
     const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
 
     const hasOneSegmentForbidden = opts.forbiddenRules.some(r => r.parts.length === 1)
+    const electronBindings = opts.checkOpenExternal ? collectElectronShellBindings(sf) : null
     const scopeStack: Set<string>[] = []
 
     const isShadowed = (ident: string): boolean => {
@@ -1247,8 +1917,27 @@ function analyzeFile(
                 }
             }
 
-            // 3, 4, 6, 7: CallExpression-based checks
+            // CallExpression-based checks
             if (ts.isCallExpression(node)) {
+                // 1b. Forbidden calls
+                if (opts.forbiddenCallRules.length > 0) {
+                    const matchedCall = matchForbiddenCallRule(node.expression, opts.forbiddenCallRules)
+                    if (
+                        matchedCall
+                        && !(matchedCall.rule.allowInTry && isInsideTryCatchBlock(node))
+                        && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                    ) {
+                        out.push({
+                            kind: 'forbidden-call',
+                            file,
+                            line: lineOf(node.getStart(sf)),
+                            symbol: matchedCall.trimmed,
+                            detail: matchedCall.rule.detail,
+                            fix: matchedCall.rule.fix,
+                        })
+                    }
+                }
+
                 // 3. Unsafe shell spawn
                 if (opts.checkPosixAndShell) {
                     const spawnName = getSpawnCalleeName(node.expression)
@@ -1310,7 +1999,48 @@ function analyzeFile(
                     }
                 }
 
-                // 6. Optional ratchet: sentinel catch
+                // 5. Unvalidated Electron shell.openExternal
+                if (opts.checkOpenExternal && electronBindings && node.arguments.length > 0) {
+                    const openExternalSymbol = matchElectronOpenExternalCall(node, electronBindings)
+                    if (openExternalSymbol) {
+                        const firstArg = node.arguments[0]!
+                        if (
+                            !isSafeOpenExternalArg(firstArg, node, opts.safeExternalUrlHelpers)
+                            && !hasOpenExternalValidationInScope(node, firstArg, opts.safeExternalUrlHelpers)
+                            && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                        ) {
+                            out.push({
+                                kind: 'unvalidated-open-external',
+                                file,
+                                line: lineOf(node.getStart(sf)),
+                                symbol: openExternalSymbol,
+                                detail: 'Calling Electron shell.openExternal() without validating the URL scheme can launch arbitrary OS protocol handlers or local executables',
+                                fix: 'Validate the URL scheme (e.g. isSafeExternalUrl(url) or checking new URL(url).protocol against https:/http:/mailto:) before calling shell.openExternal()',
+                            })
+                        }
+                    }
+                }
+
+                // 6. Unguarded Electron *.webContents.send
+                if (opts.checkWebContentsSend) {
+                    const sendSymbol = matchWebContentsSendCall(node)
+                    if (
+                        sendSymbol
+                        && !isWebContentsSendGuarded(node, opts.safeWindowGuards, sf)
+                        && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                    ) {
+                        out.push({
+                            kind: 'unguarded-webcontents-send',
+                            file,
+                            line: lineOf(node.getStart(sf)),
+                            symbol: sendSymbol,
+                            detail: `Calling ${sendSymbol} without checking window/webContents destruction or wrapping in try/catch throws if the window closed during an async turn`,
+                            fix: 'Guard with !win.isDestroyed() / canReceive(win) (or a helper that checks it) or wrap in try { ... } catch before sending',
+                        })
+                    }
+                }
+
+                // 7. Optional ratchet: sentinel catch
                 if (opts.checkSentinelCatch) {
                     const callee = unwrapExpr(node.expression)
                     if (
@@ -1330,12 +2060,12 @@ function analyzeFile(
                     }
                 }
 
-                // 7. Optional ratchet: unreasoned setInterval
+                // 8. Optional ratchet: unreasoned setInterval
                 if (opts.checkUnreasonedInterval) {
                     const callee = unwrapExpr(node.expression)
                     const isSetInterval = (ts.isIdentifier(callee) && callee.text === 'setInterval')
                         || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'setInterval')
-                    if (isSetInterval && !hasAdjacentIntervalReason(sf, text, node, opts.intervalReasonMarker)) {
+                    if (isSetInterval && !hasAdjacentCommentMarker(sf, text, node, opts.intervalReasonMarker)) {
                         out.push({
                             kind: 'unreasoned-interval',
                             file,
@@ -1382,6 +2112,10 @@ export function analyzePlatformHygiene(
     }
 
     const checkCrossPlatform = config?.checkCrossPlatform ?? true
+    const checkOpenExternal = config?.checkOpenExternal ?? true
+    const safeExternalUrlHelpers = new Set(config?.safeExternalUrlHelpers ?? DEFAULT_SAFE_EXTERNAL_URL_HELPERS)
+    const checkWebContentsSend = config?.checkWebContentsSend ?? true
+    const safeWindowGuards = new Set(config?.safeWindowGuards ?? DEFAULT_SAFE_WINDOW_GUARDS)
     const checkEmptyCatch = config?.checkEmptyCatch ?? false
     const checkSentinelCatch = config?.checkSentinelCatch ?? false
     const checkUnreasonedInterval = config?.checkUnreasonedInterval ?? false
@@ -1389,6 +2123,7 @@ export function analyzePlatformHygiene(
     const platformPrefixes = config?.platformPrefixes
     const ignoreFiles = config?.ignoreFiles
     const forbiddenGlobals = config?.forbiddenGlobals
+    const forbiddenCalls = config?.forbiddenCalls
 
     const findings: PlatformHygieneFinding[] = []
 
@@ -1399,18 +2134,24 @@ export function analyzePlatformHygiene(
 
         const isTest = isTestFile(normFile)
         const forbiddenRules = compileForbiddenRules(normFile, isTest, forbiddenGlobals)
+        const forbiddenCallRules = compileForbiddenCallRules(normFile, isTest, forbiddenCalls)
         const inPlatformExempt = matchesAnyPrefix(normFile, platformPrefixes)
 
         const checkPosixAndShell = checkCrossPlatform && !isTest && !inPlatformExempt
         const checkStdinWrite = checkCrossPlatform && !isTest
+        const runOpenExternal = checkOpenExternal && !isTest
+        const runWebContentsSend = checkWebContentsSend && !isTest
         const runEmptyCatch = checkEmptyCatch && !isTest
         const runSentinelCatch = checkSentinelCatch && !isTest
         const runInterval = checkUnreasonedInterval && !isTest
 
         if (
             forbiddenRules.length === 0
+            && forbiddenCallRules.length === 0
             && !checkPosixAndShell
             && !checkStdinWrite
+            && !runOpenExternal
+            && !runWebContentsSend
             && !runEmptyCatch
             && !runSentinelCatch
             && !runInterval
@@ -1424,8 +2165,13 @@ export function analyzePlatformHygiene(
             {
                 normFile,
                 forbiddenRules,
+                forbiddenCallRules,
                 checkPosixAndShell,
                 checkStdinWrite,
+                checkOpenExternal: runOpenExternal,
+                safeExternalUrlHelpers,
+                checkWebContentsSend: runWebContentsSend,
+                safeWindowGuards,
                 checkEmptyCatch: runEmptyCatch,
                 checkSentinelCatch: runSentinelCatch,
                 checkUnreasonedInterval: runInterval,

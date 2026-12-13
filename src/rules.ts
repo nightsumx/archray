@@ -12,6 +12,7 @@ import type { DupeReport } from './dupes'
 import type { FrontendGrandmasterReport } from './frontendRules'
 import type { GitHistoryReport } from './gitHistory'
 import type { GravityReport } from './gravity'
+import type { IoResilienceReport } from './ioResilience'
 import type { KeepAliveLeakReport } from './keepAliveLeak'
 import type { LifecycleLeakReport } from './lifecycleLeak'
 import type { PlatformHygieneReport } from './platformHygiene'
@@ -31,6 +32,7 @@ import type { ReactGraphReport } from './reactGraph'
 import type { ReactHealthReport } from './reactHealth'
 import type { ReactiveStormReport } from './reactiveStorm'
 import type { ShallowDirEntry } from './shallowDirs'
+import type { TestHygieneReport } from './testHygiene'
 import type { TestPortabilityReport } from './testPortability'
 import type { UntestedHotspot } from './untested'
 import {
@@ -50,12 +52,14 @@ import { detectLogicClones } from './dupes'
 import { analyzeGitHistory, EMPTY_GIT_HISTORY } from './gitHistory'
 import { buildFunctionStateGraph, findSCCs, listProdFiles, scanTestImpact } from './graph'
 import { analyzeGravityAndDrift } from './gravity'
+import { analyzeIoResilienceSources } from './ioResilience'
 import { analyzeKeepAliveLeaks } from './keepAliveLeak'
 import { analyzeLifecycleLeaks } from './lifecycleLeak'
-import { analyzeLowSignalTests, EMPTY_LOW_SIGNAL_REPORT } from './lowSignalTests'
+import { analyzeLowSignalTests, EMPTY_LOW_SIGNAL_REPORT, listTestFiles } from './lowSignalTests'
 import { analyzePlatformHygiene } from './platformHygiene'
 import { analyzeReactiveStorm } from './reactiveStorm'
 import { detectShallowDirectories } from './shallowDirs'
+import { analyzeTestHygiene, EMPTY_TEST_HYGIENE_REPORT } from './testHygiene'
 import { analyzeTestPortability, EMPTY_TEST_PORTABILITY_REPORT } from './testPortability'
 import { detectUntestedHotspots } from './untested'
 
@@ -179,6 +183,8 @@ export interface ArchSummary {
     platformHygiene?: number
     asyncRace?: number
     keepAliveLeak?: number
+    ioResilience?: number
+    testHygiene?: number
 }
 
 export const FILE_RULES = [
@@ -215,6 +221,8 @@ export interface ArchBaseline {
     platformHygiene?: Record<string, number>
     asyncRace?: Record<string, number>
     keepAliveLeak?: Record<string, number>
+    ioResilience?: Record<string, number>
+    testHygiene?: Record<string, number>
 }
 
 export interface ArchReport {
@@ -254,6 +262,8 @@ export interface ArchReport {
     platformHygiene: PlatformHygieneReport
     asyncRace: AsyncRaceReport
     keepAliveLeak: KeepAliveLeakReport
+    ioResilience: IoResilienceReport
+    testHygiene: TestHygieneReport
     apiHygiene: ApiHygieneReport
     testPortability: TestPortabilityReport
     killSignals: KillSignalEntry[]
@@ -794,6 +804,7 @@ export function analyzeSources(
     const platformHygiene = analyzePlatformHygiene(sources, config.hygiene)
     const asyncRace = analyzeAsyncRaces(sources, config.asyncRace)
     const keepAliveLeak = analyzeKeepAliveLeaks(sources, fileEdges, graph.reactGraph, config.keepAlive)
+    const ioResilience = analyzeIoResilienceSources(sources, config.ioResilience)
     const reactHookCountByFile = new Map<string, number>()
     for (const fn of graph.functionComplexities) {
         if (fn.react) {
@@ -885,6 +896,14 @@ export function analyzeSources(
     }
     const sortedKeepAliveLeak = Object.fromEntries(Object.keys(keepAliveLeakMap).sort().map(k => [k, keepAliveLeakMap[k]]))
 
+    const ioResilienceMap: Record<string, number> = {}
+    for (const ir of ioResilience.findings) {
+        if (ir.severity !== 'error') continue
+        const key = `${ir.file}::${ir.kind}:${ir.symbol}`
+        ioResilienceMap[key] = (ioResilienceMap[key] ?? 0) + 1
+    }
+    const sortedIoResilience = Object.fromEntries(Object.keys(ioResilienceMap).sort().map(k => [k, ioResilienceMap[k]]))
+
     const summary: ArchSummary = {
         boundaryViolation: violations.filter(v => v.rule === 'boundaryViolation').length,
         staticFileCycle: staticFileCycles.length,
@@ -923,6 +942,8 @@ export function analyzeSources(
         platformHygiene: platformHygiene.findings.length,
         asyncRace: asyncRace.staleWrites + asyncRace.wallClockRaces,
         keepAliveLeak: keepAliveLeak.unguardedEffects,
+        ioResilience: ioResilience.errorCount,
+        testHygiene: 0,
     }
 
     return {
@@ -962,6 +983,8 @@ export function analyzeSources(
         platformHygiene,
         asyncRace,
         keepAliveLeak,
+        ioResilience,
+        testHygiene: EMPTY_TEST_HYGIENE_REPORT,
         apiHygiene,
         testPortability: EMPTY_TEST_PORTABILITY_REPORT,
         killSignals: [],
@@ -992,6 +1015,7 @@ export function analyzeSources(
             ...(Object.keys(sortedPlatformHygiene).length > 0 ? { platformHygiene: sortedPlatformHygiene } : {}),
             ...(Object.keys(sortedAsyncRace).length > 0 ? { asyncRace: sortedAsyncRace } : {}),
             ...(Object.keys(sortedKeepAliveLeak).length > 0 ? { keepAliveLeak: sortedKeepAliveLeak } : {}),
+            ...(Object.keys(sortedIoResilience).length > 0 ? { ioResilience: sortedIoResilience } : {}),
         },
         graph,
         testImpact,
@@ -1051,6 +1075,19 @@ export function analyzeRepo(root: string, opts: AnalyzeRepoOptions = {}): ArchRe
     })
     report.untestedHotspots = detectUntestedHotspots(report.graph.functionComplexities, report.testImpact, report.git)
     report.lowSignalTests = analyzeLowSignalTests(root, { useCache: opts.useCache, ...testScanOpts })
+    const repoTestFiles = listTestFiles(root, testScanOpts)
+    report.testHygiene = analyzeTestHygiene(root, repoTestFiles, config.testHygiene)
+    report.summary.testHygiene = report.testHygiene.errorCount
+    if (report.testHygiene.errorCount > 0) {
+        const thMap: Record<string, number> = {}
+        for (const tf of report.testHygiene.findings) {
+            if (tf.severity !== 'error') continue
+            const key = `${tf.file}::${tf.kind}`
+            thMap[key] = (thMap[key] ?? 0) + 1
+        }
+        report.baseline.testHygiene = Object.fromEntries(Object.keys(thMap).sort().map(k => [k, thMap[k]]))
+    }
+    report.baseline.summary.testHygiene = report.testHygiene.errorCount
     const testImported = scanTestImportedSymbols(root, report.graph.files, { useCache: opts.useCache, ...testScanOpts })
     report.apiHygiene = {
         constantParams: detectConstantParameters(report.graph.callContractFiles, report.graph.resolveSymbolTarget, testImported, config.entrypoints),
@@ -1126,6 +1163,8 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
         'platformHygiene',
         'asyncRace',
         'keepAliveLeak',
+        'ioResilience',
+        'testHygiene',
     ]
     for (const key of summaryKeys) {
         const was = baseline.summary[key] ?? 0
@@ -1167,6 +1206,8 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
     compareCountMap('platformHygiene', baseline.platformHygiene, current.platformHygiene, regressions, improvements)
     compareCountMap('asyncRace', baseline.asyncRace, current.asyncRace, regressions, improvements)
     compareCountMap('keepAliveLeak', baseline.keepAliveLeak, current.keepAliveLeak, regressions, improvements)
+    compareCountMap('ioResilience', baseline.ioResilience, current.ioResilience, regressions, improvements)
+    compareCountMap('testHygiene', baseline.testHygiene, current.testHygiene, regressions, improvements)
 
     return { regressions, improvements }
 }

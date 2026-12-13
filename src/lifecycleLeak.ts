@@ -1,33 +1,48 @@
-// Lifecycle Resource Leak & In-Flight Gate Poisoning Analyzer.
+// Lifecycle Resource Leak, In-Flight Gate / Bool Lock Poisoning & Fanout Isolation Analyzer.
 //
-// Pure TypeScript AST static analyzer (zero regex over source text) detecting two
+// Pure TypeScript AST static analyzer (zero regex over source text) detecting four
 // high-impact runtime lifecycle bugs with strict false-positive suppression:
 //   1. uncleaned-resource:       mutable resources (Map/Set, setTimeout/setInterval,
 //                                AbortController, subscription handles, disposer arrays,
 //                                addEventListener) owned by a class or factory closure
 //                                with teardown methods that are not cleaned in teardown
 //                                (or its 1-2 hop helpers / per-key teardown).
-//   2. poisoned-inflight-gate:   single-flight Promise/boolean gates (`this.xxxPromise`,
-//                                `this.loading`, outer `let xxxLoading`, etc.) set to a
-//                                truthy/Promise value before an `await` (or Promise chain)
-//                                and reset only in the happy path (outside `finally`,
-//                                `.finally()`, or error-handling recovery).
+//   2. poisoned-inflight-gate:   single-flight Promise/gate values (`this.xxxPromise`,
+//                                outer `let xxxLoading`, etc.) set to a truthy/Promise
+//                                value before an `await` (or Promise chain) and reset
+//                                only in the happy path (outside `finally`, `.finally()`,
+//                                or error-handling recovery).
+//   3. unisolated-fanout:        observer/listener broadcast loops (`for...of` / `.forEach`)
+//                                invoking subscriber callbacks without a per-listener
+//                                `try { ... } catch` inside the loop body, allowing one
+//                                throwing subscriber to abort notification for all others.
+//   4. poisoned-bool-lock:       async re-entrancy boolean locks (`this.running`,
+//                                `this.flushing`, outer `let syncing`, etc.) set to `true`
+//                                before `await` and reset to `false` only on the normal
+//                                completion path outside `finally`/`catch` recovery.
 
 import ts from 'typescript'
 
 export interface LifecycleLeakConfig {
     enabled?: boolean
     ignoreFiles?: readonly string[]
+    checkFanoutIsolation?: boolean
+    checkBoolLocks?: boolean
 }
 
-export type LifecycleLeakKind = 'uncleaned-resource' | 'poisoned-inflight-gate'
+export type LifecycleLeakKind =
+    | 'uncleaned-resource'
+    | 'poisoned-inflight-gate'
+    | 'unisolated-fanout'
+    | 'poisoned-bool-lock'
 
 export interface LifecycleLeakFinding {
     kind: LifecycleLeakKind
+    severity: 'error' | 'advisory'
     file: string
     line: number
     owner: string // class name or factory/function name
-    resource: string // field/var name
+    resource: string // field/var/collection name
     teardownMethod?: string
     detail: string
     fix: string
@@ -37,12 +52,23 @@ export interface LifecycleLeakReport {
     findings: LifecycleLeakFinding[]
     uncleanedResources: number
     poisonedGates: number
+    unisolatedFanouts: number
+    poisonedBoolLocks: number
+    byKind: Record<LifecycleLeakKind, number>
 }
 
 export const EMPTY_LIFECYCLE_REPORT: LifecycleLeakReport = {
     findings: [],
     uncleanedResources: 0,
     poisonedGates: 0,
+    unisolatedFanouts: 0,
+    poisonedBoolLocks: 0,
+    byKind: {
+        'uncleaned-resource': 0,
+        'poisoned-inflight-gate': 0,
+        'unisolated-fanout': 0,
+        'poisoned-bool-lock': 0,
+    },
 }
 
 // ─── Constants & Matchers (applied only to AST identifier/path strings) ──────
@@ -56,6 +82,11 @@ const EXPLICIT_ENTITY_TEARDOWN_RE = /^(?:onClosed|dispose|destroy|close|disposeA
 const PER_KEY_TEARDOWN_RE = /^(?:onClosed|remove|delete|unregister|detach|evict|release|close|dispose|destroy|cleanup)$/i
 
 const GATE_NAME_RE = /(?:Promise|Loading|Pending|InFlight|Running|Busy)$|^(?:loading|pending|inFlight|starting|initializing)$/i
+const BOOL_LOCK_NAME_RE = /^(running|busy|flushing|draining|syncing|loading|connecting|starting|reconnecting|refreshing|scanning|polling|inFlight|locked|updating|saving|processing|emitting|sending|compacting|reloading)$/i
+
+const FANOUT_COLLECTION_RE = /(listeners?|subscribers?|handlers?|callbacks?|observers?|watchers?|onChange|hooks)$/i
+const FANOUT_NON_CALLBACK_COLLECTION_RE = /(clients?|sockets?|threads?|entries|sinks?)$/i
+const FANOUT_CALLBACK_PROPS = new Set(['cb', 'fn', 'handler', 'listener'])
 
 const DISPOSER_ARRAY_NAME_RE = /(?:unsub|dispos|cleanup|listener|teardown|sub|abort|cancel|handler|watcher|timer)/i
 const CLEANUP_HELPER_NAME_RE = /^(?:clear|dispose|cleanup|destroy|stop|close|abort|cancel|unsub|remove|reset|drain|flush|release|teardown)/i
@@ -268,6 +299,49 @@ function isTruthyGateValue(expr: ts.Expression): boolean {
     if (ts.isNumericLiteral(u) && u.text === '0') return false
     if ((ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) && u.text === '') return false
     return true
+}
+
+function isTrueLiteral(expr: ts.Expression): boolean {
+    return unwrapExpr(expr).kind === ts.SyntaxKind.TrueKeyword
+}
+
+function isFalseLiteral(expr: ts.Expression): boolean {
+    return unwrapExpr(expr).kind === ts.SyntaxKind.FalseKeyword
+}
+
+function hasRemeltOkCommentOnLine(sf: ts.SourceFile, line1Based: number, commentOnlyLine = false): boolean {
+    const starts = sf.getLineStarts()
+    if (line1Based < 1 || line1Based > starts.length) return false
+    const start = starts[line1Based - 1]!
+    const end = line1Based < starts.length ? starts[line1Based]! : sf.text.length
+    const lineText = sf.text.slice(start, end)
+    if (!lineText.includes('remelt-ok:')) return false
+
+    const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, lineText)
+    let foundComment = false
+    let hasCodeToken = false
+    while (true) {
+        const kind = scanner.scan()
+        if (kind === ts.SyntaxKind.EndOfFileToken) break
+        if (kind === ts.SyntaxKind.SingleLineCommentTrivia || kind === ts.SyntaxKind.MultiLineCommentTrivia) {
+            if (scanner.getTokenText().includes('remelt-ok:')) {
+                foundComment = true
+            }
+        }
+        else if (kind !== ts.SyntaxKind.WhitespaceTrivia && kind !== ts.SyntaxKind.NewLineTrivia) {
+            hasCodeToken = true
+        }
+    }
+    if (!foundComment) return false
+    return commentOnlyLine ? !hasCodeToken : true
+}
+
+function isSuppressedByRemeltOk(sf: ts.SourceFile, ...lines: number[]): boolean {
+    for (const ln of lines) {
+        if (hasRemeltOkCommentOnLine(sf, ln, false)) return true
+        if (hasRemeltOkCommentOnLine(sf, ln - 1, true)) return true
+    }
+    return false
 }
 
 function collectBindingIdentifiers(name: ts.BindingName, out: string[]): void {
@@ -1322,6 +1396,7 @@ function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFi
             }
             findings.push({
                 kind: 'uncleaned-resource',
+                severity: 'error',
                 file: ctx.file,
                 line: res.line,
                 owner: ctx.ownerName,
@@ -1339,6 +1414,7 @@ function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFi
             if (unionSummary.cleanedResources.has(res.name)) continue
             findings.push({
                 kind: 'uncleaned-resource',
+                severity: 'error',
                 file: ctx.file,
                 line: res.line,
                 owner: ctx.ownerName,
@@ -1355,6 +1431,7 @@ function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFi
             if (unionSummary.cleanedResources.has(res.name)) continue
             findings.push({
                 kind: 'uncleaned-resource',
+                severity: 'error',
                 file: ctx.file,
                 line: res.line,
                 owner: ctx.ownerName,
@@ -1371,6 +1448,7 @@ function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFi
             if (unionSummary.cleanedResources.has(res.name)) continue
             findings.push({
                 kind: 'uncleaned-resource',
+                severity: 'error',
                 file: ctx.file,
                 line: res.line,
                 owner: ctx.ownerName,
@@ -1387,6 +1465,7 @@ function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFi
             if (unionSummary.cleanedResources.has(res.name)) continue
             findings.push({
                 kind: 'uncleaned-resource',
+                severity: 'error',
                 file: ctx.file,
                 line: res.line,
                 owner: ctx.ownerName,
@@ -1433,6 +1512,7 @@ function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFi
 
             findings.push({
                 kind: 'uncleaned-resource',
+                severity: 'error',
                 file: ctx.file,
                 line: res.line,
                 owner: ctx.ownerName,
@@ -1764,11 +1844,39 @@ function analyzeFactoryOwner(
     evaluateOwnerLeaks(ctx, findings)
 }
 
-// ─── Detector 2: In-Flight Promise / Gate Poisoning ──────────────────────────
+// ─── Detector 2: In-Flight Promise Gate & Boolean Lock Poisoning ─────────────
 
 interface GateTarget {
     key: string
     resource: string
+}
+
+interface GateMatcher {
+    matchTarget: (
+        expr: ts.Expression,
+        outerMutableVars: ReadonlySet<string>,
+        fnLocals: ReadonlySet<string>,
+    ) => GateTarget | null
+    isSetValue: (expr: ts.Expression) => boolean
+    isResetValue: (expr: ts.Expression) => boolean
+    flagExposedBeforeFinally: boolean
+}
+
+function matchGateTargetByRegex(
+    expr: ts.Expression,
+    regex: RegExp,
+    outerMutableVars: ReadonlySet<string>,
+    fnLocals: ReadonlySet<string>,
+): GateTarget | null {
+    const u = unwrapExpr(expr)
+    const prop = getThisPropName(u)
+    if (prop && regex.test(prop)) {
+        return { key: `this.${prop}`, resource: prop }
+    }
+    if (ts.isIdentifier(u) && regex.test(u.text) && outerMutableVars.has(u.text) && !fnLocals.has(u.text)) {
+        return { key: `var:${u.text}`, resource: u.text }
+    }
+    return null
 }
 
 function matchGateTarget(
@@ -1776,15 +1884,29 @@ function matchGateTarget(
     outerMutableVars: ReadonlySet<string>,
     fnLocals: ReadonlySet<string>,
 ): GateTarget | null {
-    const u = unwrapExpr(expr)
-    const prop = getThisPropName(u)
-    if (prop && GATE_NAME_RE.test(prop)) {
-        return { key: `this.${prop}`, resource: prop }
-    }
-    if (ts.isIdentifier(u) && GATE_NAME_RE.test(u.text) && outerMutableVars.has(u.text) && !fnLocals.has(u.text)) {
-        return { key: `var:${u.text}`, resource: u.text }
-    }
-    return null
+    return matchGateTargetByRegex(expr, GATE_NAME_RE, outerMutableVars, fnLocals)
+}
+
+function matchBoolLockTarget(
+    expr: ts.Expression,
+    outerMutableVars: ReadonlySet<string>,
+    fnLocals: ReadonlySet<string>,
+): GateTarget | null {
+    return matchGateTargetByRegex(expr, BOOL_LOCK_NAME_RE, outerMutableVars, fnLocals)
+}
+
+const INFLIGHT_GATE_MATCHER: GateMatcher = {
+    matchTarget: matchGateTarget,
+    isSetValue: isTruthyGateValue,
+    isResetValue: isFalsyResetValue,
+    flagExposedBeforeFinally: true,
+}
+
+const BOOL_LOCK_MATCHER: GateMatcher = {
+    matchTarget: matchBoolLockTarget,
+    isSetValue: isTrueLiteral,
+    isResetValue: isFalseLiteral,
+    flagExposedBeforeFinally: false,
 }
 
 function exprContainsResetOfGate(
@@ -1792,13 +1914,14 @@ function exprContainsResetOfGate(
     gateKey: string,
     outerMutableVars: ReadonlySet<string>,
     fnLocals: ReadonlySet<string>,
+    matcher: GateMatcher = INFLIGHT_GATE_MATCHER,
 ): boolean {
     let found = false
     const visit = (n: ts.Node): void => {
         if (found) return
         if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-            const target = matchGateTarget(n.left, outerMutableVars, fnLocals)
-            if (target && target.key === gateKey && isFalsyResetValue(n.right)) {
+            const target = matcher.matchTarget(n.left, outerMutableVars, fnLocals)
+            if (target && target.key === gateKey && matcher.isResetValue(n.right)) {
                 found = true
                 return
             }
@@ -1845,6 +1968,7 @@ function stmtsResetGateBeforeAwait(
     gateKey: string,
     outerMutableVars: ReadonlySet<string>,
     fnLocals: ReadonlySet<string>,
+    matcher: GateMatcher = INFLIGHT_GATE_MATCHER,
 ): boolean {
     for (let i = startIdx; i < stmts.length; i++) {
         const stmt = stmts[i]!
@@ -1855,8 +1979,8 @@ function stmtsResetGateBeforeAwait(
         }
         if (ts.isExpressionStatement(stmt) && ts.isBinaryExpression(stmt.expression)
             && stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-            const target = matchGateTarget(stmt.expression.left, outerMutableVars, fnLocals)
-            if (target && target.key === gateKey && isFalsyResetValue(stmt.expression.right)) {
+            const target = matcher.matchTarget(stmt.expression.left, outerMutableVars, fnLocals)
+            if (target && target.key === gateKey && matcher.isResetValue(stmt.expression.right)) {
                 return true
             }
         }
@@ -1881,6 +2005,7 @@ function analyzeAsyncGateFlow(
     sf: ts.SourceFile,
     initialState: GateFlowState,
     continuationResetsGate: boolean,
+    matcher: GateMatcher = INFLIGHT_GATE_MATCHER,
 ): GateFlowState {
     let state: GateFlowState = { ...initialState }
 
@@ -1890,16 +2015,16 @@ function analyzeAsyncGateFlow(
         // Handle assignment expression: order is RHS evaluated first, then LHS assigned!
         if (ts.isBinaryExpression(expr) && GATE_ASSIGN_OPS.has(expr.operatorToken.kind)) {
             scanExprForGateAndAwait(expr.right)
-            const target = matchGateTarget(expr.left, outerMutableVars, fnLocals)
+            const target = matcher.matchTarget(expr.left, outerMutableVars, fnLocals)
             if (target && target.key === gateKey) {
-                if (isFalsyResetValue(expr.right)) {
+                if (matcher.isResetValue(expr.right)) {
                     if (state.exposedAwait && state.poisonedLine === null) {
                         state.poisonedLine = lineOf(sf, expr)
                     }
                     state.active = false
                     state.exposedAwait = false
                 }
-                else if (isTruthyGateValue(expr.right)) {
+                else if (matcher.isSetValue(expr.right)) {
                     state.active = true
                 }
             }
@@ -1922,14 +2047,14 @@ function analyzeAsyncGateFlow(
 
         if (ts.isTryStatement(stmt)) {
             const finallyResets = stmt.finallyBlock
-                ? exprContainsResetOfGate(stmt.finallyBlock, gateKey, outerMutableVars, fnLocals)
+                ? exprContainsResetOfGate(stmt.finallyBlock, gateKey, outerMutableVars, fnLocals, matcher)
                 : false
 
             const catchResets = stmt.catchClause
-                ? exprContainsResetOfGate(stmt.catchClause.block, gateKey, outerMutableVars, fnLocals)
+                ? exprContainsResetOfGate(stmt.catchClause.block, gateKey, outerMutableVars, fnLocals, matcher)
                 : false
 
-            const fallthroughResets = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals)
+            const fallthroughResets = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals, matcher)
                 || continuationResetsGate
 
             const catchSwallowsAndFallsThroughToReset = !!stmt.catchClause
@@ -1939,7 +2064,7 @@ function analyzeAsyncGateFlow(
             if (finallyResets) {
                 // Everything inside try/catch is protected by finally!
                 // However, if there was ALREADY an exposedAwait BEFORE entering try, finally won't run if that earlier await threw!
-                if (state.exposedAwait && state.poisonedLine === null) {
+                if (matcher.flagExposedBeforeFinally && state.exposedAwait && state.poisonedLine === null) {
                     state.poisonedLine = lineOf(sf, stmt.finallyBlock!)
                 }
                 state.active = false
@@ -1959,6 +2084,7 @@ function analyzeAsyncGateFlow(
                     sf,
                     tryInit,
                     fallthroughResets,
+                    matcher,
                 )
                 // Because catch handles errors, try's own awaits aren't poisoned; preserve any earlier exposedAwait
                 if (state.exposedAwait && !afterTry.active && state.poisonedLine === null) {
@@ -1978,9 +2104,10 @@ function analyzeAsyncGateFlow(
                 sf,
                 state,
                 fallthroughResets,
+                matcher,
             )
             state = afterTry
-            if (stmt.catchClause) {
+            if (stmt.catchClause && matcher.flagExposedBeforeFinally) {
                 const afterCatch = analyzeAsyncGateFlow(
                     stmt.catchClause.block.statements,
                     gateKey,
@@ -1989,6 +2116,7 @@ function analyzeAsyncGateFlow(
                     sf,
                     { active: state.active, exposedAwait: false, poisonedLine: null },
                     fallthroughResets,
+                    matcher,
                 )
                 if (afterCatch.poisonedLine !== null && state.poisonedLine === null) {
                     state.poisonedLine = afterCatch.poisonedLine
@@ -1998,16 +2126,16 @@ function analyzeAsyncGateFlow(
         }
 
         if (ts.isBlock(stmt)) {
-            const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals) || continuationResetsGate
-            state = analyzeAsyncGateFlow(stmt.statements, gateKey, outerMutableVars, fnLocals, sf, state, nextCont)
+            const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals, matcher) || continuationResetsGate
+            state = analyzeAsyncGateFlow(stmt.statements, gateKey, outerMutableVars, fnLocals, sf, state, nextCont, matcher)
             continue
         }
 
         if (ts.isIfStatement(stmt)) {
             scanExprForGateAndAwait(stmt.expression)
-            const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals) || continuationResetsGate
+            const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals, matcher) || continuationResetsGate
             const thenStmts = ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement]
-            const afterThen = analyzeAsyncGateFlow(thenStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont)
+            const afterThen = analyzeAsyncGateFlow(thenStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont, matcher)
             const thenExits = ts.isBlock(stmt.thenStatement)
                 ? blockHasAbruptExit(stmt.thenStatement)
                 : (ts.isReturnStatement(stmt.thenStatement) || ts.isThrowStatement(stmt.thenStatement))
@@ -2016,7 +2144,7 @@ function analyzeAsyncGateFlow(
             let elseExits = false
             if (stmt.elseStatement) {
                 const elseStmts = ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement]
-                afterElse = analyzeAsyncGateFlow(elseStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont)
+                afterElse = analyzeAsyncGateFlow(elseStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont, matcher)
                 elseExits = ts.isBlock(stmt.elseStatement)
                     ? blockHasAbruptExit(stmt.elseStatement)
                     : (ts.isReturnStatement(stmt.elseStatement) || ts.isThrowStatement(stmt.elseStatement))
@@ -2051,9 +2179,9 @@ function analyzeAsyncGateFlow(
             else {
                 scanExprForGateAndAwait(stmt.expression)
             }
-            const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals) || continuationResetsGate
+            const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals, matcher) || continuationResetsGate
             const bodyStmts = ts.isBlock(stmt.statement) ? stmt.statement.statements : [stmt.statement]
-            state = analyzeAsyncGateFlow(bodyStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont)
+            state = analyzeAsyncGateFlow(bodyStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont, matcher)
             continue
         }
 
@@ -2161,6 +2289,13 @@ function getEnclosingIifeAssignedGate(
     return null
 }
 
+interface BoolLockUsage {
+    target: GateTarget
+    hasTrueSet: boolean
+    hasNormalFalseReset: boolean
+    hasNonBoolTruthySet: boolean
+}
+
 function analyzeFunctionGatePoisoning(
     fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration,
     ownerName: string,
@@ -2169,22 +2304,32 @@ function analyzeFunctionGatePoisoning(
     outerMutableVars: ReadonlySet<string>,
     parentLocals: ReadonlySet<string>,
     findings: LifecycleLeakFinding[],
+    checkBoolLocks: boolean,
 ): void {
     if (!fn.body) return
     const fnLocals = collectSameFunctionLocalVars(fn)
     const isAsync = hasAsyncModifier(fn)
 
-    // Collect candidate gates touched in this function (without crossing into nested functions except .then/.catch/.finally callbacks)
+    // Collect candidate gates & boolean locks touched in this function (without crossing into nested functions)
     const setGates = new Map<string, { target: GateTarget, line: number }>()
     const resetGates = new Set<string>()
+    const boolLocks = new Map<string, BoolLockUsage>()
 
     const iifeGate = isAsync ? getEnclosingIifeAssignedGate(fn, outerMutableVars, parentLocals) : null
     if (iifeGate) {
         setGates.set(iifeGate.key, { target: iifeGate, line: lineOf(sf, fn) })
     }
 
-    const collectGates = (node: ts.Node): void => {
+    const collectGates = (node: ts.Node, inCatch: boolean, inFinally: boolean): void => {
         if (node !== fn && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
+
+        if (ts.isTryStatement(node)) {
+            collectGates(node.tryBlock, inCatch, inFinally)
+            if (node.catchClause) collectGates(node.catchClause.block, true, inFinally)
+            if (node.finallyBlock) collectGates(node.finallyBlock, inCatch, true)
+            return
+        }
+
         if (ts.isBinaryExpression(node) && GATE_ASSIGN_OPS.has(node.operatorToken.kind)) {
             const target = matchGateTarget(node.left, outerMutableVars, fnLocals)
             if (target) {
@@ -2197,16 +2342,86 @@ function analyzeFunctionGatePoisoning(
                     }
                 }
             }
+
+            const boolTarget = matchBoolLockTarget(node.left, outerMutableVars, fnLocals)
+            if (boolTarget) {
+                let usage = boolLocks.get(boolTarget.key)
+                if (!usage) {
+                    usage = {
+                        target: boolTarget,
+                        hasTrueSet: false,
+                        hasNormalFalseReset: false,
+                        hasNonBoolTruthySet: false,
+                    }
+                    boolLocks.set(boolTarget.key, usage)
+                }
+                if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken && isTrueLiteral(node.right)) {
+                    usage.hasTrueSet = true
+                }
+                else if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken && isFalseLiteral(node.right)) {
+                    if (!inCatch && !inFinally) {
+                        usage.hasNormalFalseReset = true
+                    }
+                }
+                else if (isTruthyGateValue(node.right)) {
+                    usage.hasNonBoolTruthySet = true
+                }
+            }
         }
-        ts.forEachChild(node, collectGates)
+        ts.forEachChild(node, child => collectGates(child, inCatch, inFinally))
     }
-    collectGates(fn.body)
+    collectGates(fn.body, false, false)
 
     const reportedGates = new Set<string>()
+    const boolLockOwnedKeys = new Set<string>()
 
-    // Pattern 1: async/await gate poisoning
+    // Pattern 1a: async/await boolean re-entrancy lock poisoning (`poisoned-bool-lock`)
+    if (isAsync && ts.isBlock(fn.body)) {
+        for (const [lockKey, usage] of boolLocks) {
+            if (!usage.hasTrueSet || usage.hasNonBoolTruthySet) continue
+            // This variable is used strictly as an async boolean lock (not a Promise gate)
+            boolLockOwnedKeys.add(lockKey)
+            // Critical FP prevention: if `x = false` ONLY appears inside `catch` or `finally`
+            // (never on the normal completion path), do NOT flag it (e.g. catch-only rollback on RPC error).
+            if (!usage.hasNormalFalseReset) continue
+            if (!checkBoolLocks) continue
+
+            const initial: GateFlowState = {
+                active: false,
+                exposedAwait: false,
+                poisonedLine: null,
+            }
+            const result = analyzeAsyncGateFlow(
+                fn.body.statements,
+                lockKey,
+                outerMutableVars,
+                fnLocals,
+                sf,
+                initial,
+                false,
+                BOOL_LOCK_MATCHER,
+            )
+            if (result.poisonedLine !== null && !isSuppressedByRemeltOk(sf, result.poisonedLine)) {
+                reportedGates.add(lockKey)
+                const ref = lockKey.startsWith('this.') ? lockKey : usage.target.resource
+                findings.push({
+                    kind: 'poisoned-bool-lock',
+                    severity: 'error',
+                    file,
+                    line: result.poisonedLine,
+                    owner: ownerName,
+                    resource: usage.target.resource,
+                    detail: `Boolean lock \`${ref}\` in \`${ownerName}\` is set to \`true\` before \`await\` and reset to \`false\` only on the normal path; if \`await\` throws, the lock stays permanently \`true\`.`,
+                    fix: `Wrap the \`await\` section in \`try { ... } finally { ${ref} = false }\` (or reset \`${ref} = false\` in a \`catch\` block covering the \`await\`).`,
+                })
+            }
+        }
+    }
+
+    // Pattern 1b: async/await in-flight gate poisoning (`poisoned-inflight-gate`)
     if (isAsync && ts.isBlock(fn.body)) {
         for (const [gateKey, info] of setGates) {
+            if (boolLockOwnedKeys.has(gateKey) || reportedGates.has(gateKey)) continue
             if (!resetGates.has(gateKey)) continue
             const initial: GateFlowState = {
                 active: iifeGate?.key === gateKey,
@@ -2221,12 +2436,14 @@ function analyzeFunctionGatePoisoning(
                 sf,
                 initial,
                 false,
+                INFLIGHT_GATE_MATCHER,
             )
             if (result.poisonedLine !== null) {
                 reportedGates.add(gateKey)
                 const ref = gateKey.startsWith('this.') ? gateKey : info.target.resource
                 findings.push({
                     kind: 'poisoned-inflight-gate',
+                    severity: 'error',
                     file,
                     line: result.poisonedLine,
                     owner: ownerName,
@@ -2253,6 +2470,7 @@ function analyzeFunctionGatePoisoning(
                     const ref = target.key.startsWith('this.') ? target.key : target.resource
                     findings.push({
                         kind: 'poisoned-inflight-gate',
+                        severity: 'error',
                         file,
                         line: chain.resetLine,
                         owner: ownerName,
@@ -2276,6 +2494,7 @@ function analyzeFunctionGatePoisoning(
                         const ref = gateKey.startsWith('this.') ? gateKey : info.target.resource
                         findings.push({
                             kind: 'poisoned-inflight-gate',
+                            severity: 'error',
                             file,
                             line: chain.resetLine,
                             owner: ownerName,
@@ -2292,6 +2511,271 @@ function analyzeFunctionGatePoisoning(
     }
 
     checkPromiseChains(fn.body)
+}
+
+// ─── Detector 3: Unisolated Observer / Listener Fanout ───────────────────────
+
+function extractFanoutCollectionName(
+    expr: ts.Expression,
+    aliases?: ReadonlyMap<string, string>,
+): string | null {
+    const u = unwrapExpr(expr)
+    if (ts.isIdentifier(u)) {
+        return aliases?.get(u.text) ?? u.text
+    }
+    if (ts.isPropertyAccessExpression(u)) {
+        return u.name.text
+    }
+    if (ts.isElementAccessExpression(u)) {
+        return extractFanoutCollectionName(u.expression, aliases)
+    }
+    // [...collectionExpr]
+    if (ts.isArrayLiteralExpression(u) && u.elements.length === 1 && ts.isSpreadElement(u.elements[0]!)) {
+        return extractFanoutCollectionName(u.elements[0]!.expression, aliases)
+    }
+    // collectionExpr.get(...) ?? []  or  collectionExpr || []
+    if (ts.isBinaryExpression(u)
+        && (u.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || u.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+        return extractFanoutCollectionName(u.left, aliases)
+    }
+    if (ts.isCallExpression(u)) {
+        const callee = unwrapExpr(u.expression)
+        if (ts.isPropertyAccessExpression(callee)) {
+            const m = callee.name.text
+            const base = unwrapExpr(callee.expression)
+            // Array.from(x), Object.values(x), Object.entries(x)
+            if (ts.isIdentifier(base)
+                && ((base.text === 'Array' && m === 'from')
+                    || (base.text === 'Object' && (m === 'values' || m === 'entries')))
+                && u.arguments[0]) {
+                return extractFanoutCollectionName(u.arguments[0], aliases)
+            }
+            // x.values() / x.keys() / x.entries() / x.slice() / x.concat() / x.get(...) / x.filter(...)
+            if (m === 'values' || m === 'keys' || m === 'entries' || m === 'slice' || m === 'concat' || m === 'get' || m === 'filter') {
+                return extractFanoutCollectionName(callee.expression, aliases)
+            }
+        }
+    }
+    return null
+}
+
+function classifyFanoutCollection(collectionName: string | null): 'callback-collection' | 'non-callback-collection' | null {
+    if (!collectionName) return null
+    if (FANOUT_COLLECTION_RE.test(collectionName)) return 'callback-collection'
+    if (FANOUT_NON_CALLBACK_COLLECTION_RE.test(collectionName)) return 'non-callback-collection'
+    return null
+}
+
+function findUnisolatedFanoutCall(
+    body: ts.Node,
+    loopVars: ReadonlySet<string>,
+    allowCallbackProp: boolean,
+): { callNode: ts.CallExpression, calleeText: string } | null {
+    let found: { callNode: ts.CallExpression, calleeText: string } | null = null
+    const callbackAliases = new Set<string>()
+
+    const visit = (node: ts.Node, insideTryCatch: boolean): void => {
+        if (found) return
+        if (node !== body && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
+
+        if (ts.isTryStatement(node)) {
+            if (node.catchClause) {
+                visit(node.tryBlock, true)
+                visit(node.catchClause, insideTryCatch)
+                if (node.finallyBlock) visit(node.finallyBlock, insideTryCatch)
+            }
+            else {
+                // try/finally without catch does NOT isolate throwing listeners
+                visit(node.tryBlock, insideTryCatch)
+                if (node.finallyBlock) visit(node.finallyBlock, insideTryCatch)
+            }
+            return
+        }
+
+        if (allowCallbackProp && ts.isVariableDeclaration(node) && node.initializer) {
+            const init = unwrapExpr(node.initializer)
+            if (ts.isIdentifier(node.name)) {
+                if (ts.isIdentifier(init) && loopVars.has(init.text)) {
+                    callbackAliases.add(node.name.text)
+                }
+                else if (ts.isPropertyAccessExpression(init)
+                    && FANOUT_CALLBACK_PROPS.has(init.name.text)
+                    && ts.isIdentifier(unwrapExpr(init.expression))
+                    && loopVars.has((unwrapExpr(init.expression) as ts.Identifier).text)) {
+                    callbackAliases.add(node.name.text)
+                }
+            }
+            else if (ts.isObjectBindingPattern(node.name) && ts.isIdentifier(init) && loopVars.has(init.text)) {
+                for (const el of node.name.elements) {
+                    const propName = el.propertyName
+                        ? getPropertyNameText(el.propertyName)
+                        : (ts.isIdentifier(el.name) ? el.name.text : null)
+                    if (propName && FANOUT_CALLBACK_PROPS.has(propName) && ts.isIdentifier(el.name)) {
+                        callbackAliases.add(el.name.text)
+                    }
+                }
+            }
+        }
+
+        if (!insideTryCatch && ts.isCallExpression(node)) {
+            const callee = unwrapExpr(node.expression)
+            if (ts.isIdentifier(callee) && (loopVars.has(callee.text) || callbackAliases.has(callee.text))) {
+                found = { callNode: node, calleeText: `${callee.text}(...)` }
+                return
+            }
+            if (allowCallbackProp && ts.isPropertyAccessExpression(callee) && FANOUT_CALLBACK_PROPS.has(callee.name.text)) {
+                const obj = unwrapExpr(callee.expression)
+                if (ts.isIdentifier(obj) && loopVars.has(obj.text)) {
+                    found = { callNode: node, calleeText: `${obj.text}.${callee.name.text}(...)` }
+                    return
+                }
+            }
+        }
+
+        ts.forEachChild(node, child => visit(child, insideTryCatch))
+    }
+
+    visit(body, false)
+    return found
+}
+
+function collectFanoutAliasesFromStatements(
+    stmts: readonly ts.Statement[],
+    baseAliases: ReadonlyMap<string, string>,
+): Map<string, string> {
+    const next = new Map(baseAliases)
+    for (const stmt of stmts) {
+        if (!ts.isVariableStatement(stmt)) continue
+        for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name)) continue
+            if (decl.initializer) {
+                const resolved = extractFanoutCollectionName(decl.initializer, next)
+                if (classifyFanoutCollection(resolved) !== null) {
+                    next.set(decl.name.text, resolved!)
+                    continue
+                }
+            }
+            // Shadow any outer alias if redeclared as something unrelated
+            next.delete(decl.name.text)
+        }
+    }
+    return next
+}
+
+function analyzeFanoutIsolation(
+    sf: ts.SourceFile,
+    file: string,
+    findings: LifecycleLeakFinding[],
+): void {
+    const checkLoop = (
+        loopNode: ts.Node,
+        collectionExpr: ts.Expression,
+        loopVars: ReadonlySet<string>,
+        body: ts.Node,
+        ownerName: string,
+        aliases: ReadonlyMap<string, string>,
+    ): void => {
+        if (loopVars.size === 0) return
+        const collectionName = extractFanoutCollectionName(collectionExpr, aliases)
+        const classification = classifyFanoutCollection(collectionName)
+        if (!classification || !collectionName) return
+
+        const allowCallbackProp = classification === 'callback-collection'
+        const hit = findUnisolatedFanoutCall(body, loopVars, allowCallbackProp)
+        if (!hit) return
+
+        const loopLine = lineOf(sf, loopNode)
+        const callLine = lineOf(sf, hit.callNode)
+        if (isSuppressedByRemeltOk(sf, loopLine, callLine)) return
+
+        findings.push({
+            kind: 'unisolated-fanout',
+            severity: 'error',
+            file,
+            line: loopLine,
+            owner: ownerName,
+            resource: collectionName,
+            detail: `Fanout loop over \`${collectionName}\` in \`${ownerName}\` invokes \`${hit.calleeText}\` without a per-listener \`try/catch\`; a throwing subscriber will abort notification for all remaining listeners.`,
+            fix: `Wrap \`${hit.calleeText}\` in \`try { ... } catch (err) { ... }\` inside the loop body so one failing subscriber cannot break delivery to others.`,
+        })
+    }
+
+    const walk = (
+        node: ts.Node,
+        enclosingClass: string | null,
+        ownerName: string,
+        aliases: ReadonlyMap<string, string>,
+    ): void => {
+        if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+            const clsName = inferClassName(node)
+            ts.forEachChild(node, child => walk(child, clsName, clsName, aliases))
+            return
+        }
+
+        if (ts.isConstructorDeclaration(node)) {
+            const nextOwner = enclosingClass ? `${enclosingClass}.constructor` : 'constructor'
+            const nextAliases = node.body ? collectFanoutAliasesFromStatements(node.body.statements, aliases) : aliases
+            ts.forEachChild(node, child => walk(child, enclosingClass, nextOwner, nextAliases))
+            return
+        }
+
+        if (ts.isMethodDeclaration(node)) {
+            const mName = inferFunctionName(node)
+            const nextOwner = enclosingClass ? `${enclosingClass}.${mName}` : mName
+            const nextAliases = node.body ? collectFanoutAliasesFromStatements(node.body.statements, aliases) : aliases
+            ts.forEachChild(node, child => walk(child, enclosingClass, nextOwner, nextAliases))
+            return
+        }
+
+        if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
+            const fnName = inferFunctionName(node)
+            const nextOwner = fnName !== '<anonymous>'
+                ? (enclosingClass ? `${enclosingClass}.${fnName}` : fnName)
+                : ownerName
+            const nextAliases = node.body && ts.isBlock(node.body)
+                ? collectFanoutAliasesFromStatements(node.body.statements, aliases)
+                : aliases
+            ts.forEachChild(node, child => walk(child, enclosingClass, nextOwner, nextAliases))
+            return
+        }
+
+        if (ts.isBlock(node)) {
+            const nextAliases = collectFanoutAliasesFromStatements(node.statements, aliases)
+            ts.forEachChild(node, child => walk(child, enclosingClass, ownerName, nextAliases))
+            return
+        }
+
+        if (ts.isForOfStatement(node) && !node.awaitModifier) {
+            const loopVars = new Set<string>()
+            if (ts.isVariableDeclarationList(node.initializer)) {
+                for (const d of node.initializer.declarations) {
+                    const ids: string[] = []
+                    collectBindingIdentifiers(d.name, ids)
+                    for (const id of ids) loopVars.add(id)
+                }
+            }
+            else if (ts.isIdentifier(node.initializer)) {
+                loopVars.add(node.initializer.text)
+            }
+            checkLoop(node, node.expression, loopVars, node.statement, ownerName, aliases)
+        }
+        else if (ts.isCallExpression(node)) {
+            const callee = unwrapExpr(node.expression)
+            if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'forEach' && node.arguments.length >= 1) {
+                const cb = unwrapExpr(node.arguments[0]!)
+                if ((ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && cb.parameters.length >= 1) {
+                    const ids: string[] = []
+                    collectBindingIdentifiers(cb.parameters[0]!.name, ids)
+                    checkLoop(node, callee.expression, new Set(ids), cb.body, ownerName, aliases)
+                }
+            }
+        }
+
+        ts.forEachChild(node, child => walk(child, enclosingClass, ownerName, aliases))
+    }
+
+    const moduleAliases = collectFanoutAliasesFromStatements(sf.statements, new Map())
+    walk(sf, null, '<module>', moduleAliases)
 }
 
 // ─── File-Level Driver ───────────────────────────────────────────────────────
@@ -2311,8 +2795,15 @@ function collectMutableVarsFromStatements(stmts: ts.NodeArray<ts.Statement>, out
     }
 }
 
-function analyzeFile(file: string, content: string, findings: LifecycleLeakFinding[]): void {
+function analyzeFile(
+    file: string,
+    content: string,
+    findings: LifecycleLeakFinding[],
+    config?: LifecycleLeakConfig,
+): void {
     const sf = parseSourceFile(file, content)
+    const checkFanoutIsolation = config?.checkFanoutIsolation !== false
+    const checkBoolLocks = config?.checkBoolLocks !== false
 
     // Collect top-level helpers in the same file for teardown helper resolution
     const topLevelHelpers = new Map<string, ts.FunctionLikeDeclaration>()
@@ -2352,7 +2843,7 @@ function analyzeFile(file: string, content: string, findings: LifecycleLeakFindi
         if (ts.isMethodDeclaration(node)) {
             const mName = inferFunctionName(node)
             const ownerName = enclosingClass ? `${enclosingClass}.${mName}` : mName
-            analyzeFunctionGatePoisoning(node, ownerName, file, sf, outerMutableVars, parentLocals, findings)
+            analyzeFunctionGatePoisoning(node, ownerName, file, sf, outerMutableVars, parentLocals, findings, checkBoolLocks)
             const nextMutable = new Set(outerMutableVars)
             const nextLocals = collectSameFunctionLocalVars(node)
             if (node.body) collectMutableVarsFromStatements(node.body.statements, nextMutable)
@@ -2366,7 +2857,7 @@ function analyzeFile(file: string, content: string, findings: LifecycleLeakFindi
             const ownerName = enclosingClass && fnName !== '<anonymous>'
                 ? `${enclosingClass}.${fnName}`
                 : (fnName === '<anonymous>' && enclosingClass ? enclosingClass : fnName)
-            analyzeFunctionGatePoisoning(node, ownerName, file, sf, outerMutableVars, parentLocals, findings)
+            analyzeFunctionGatePoisoning(node, ownerName, file, sf, outerMutableVars, parentLocals, findings, checkBoolLocks)
 
             const nextMutable = new Set(outerMutableVars)
             const nextLocals = collectSameFunctionLocalVars(node)
@@ -2388,6 +2879,10 @@ function analyzeFile(file: string, content: string, findings: LifecycleLeakFindi
     }
 
     walk(sf, moduleMutableVars, null, new Set())
+
+    if (checkFanoutIsolation) {
+        analyzeFanoutIsolation(sf, file, findings)
+    }
 }
 
 // ─── Public Entry Point ──────────────────────────────────────────────────────
@@ -2397,14 +2892,26 @@ export function analyzeLifecycleLeaks(
     config?: LifecycleLeakConfig,
 ): LifecycleLeakReport {
     if (config?.enabled === false) {
-        return { findings: [], uncleanedResources: 0, poisonedGates: 0 }
+        return {
+            findings: [],
+            uncleanedResources: 0,
+            poisonedGates: 0,
+            unisolatedFanouts: 0,
+            poisonedBoolLocks: 0,
+            byKind: {
+                'uncleaned-resource': 0,
+                'poisoned-inflight-gate': 0,
+                'unisolated-fanout': 0,
+                'poisoned-bool-lock': 0,
+            },
+        }
     }
 
     const rawFindings: LifecycleLeakFinding[] = []
 
     for (const [file, content] of fileContents) {
         if (!content || shouldSkipFile(file, config?.ignoreFiles)) continue
-        analyzeFile(file, content, rawFindings)
+        analyzeFile(file, content, rawFindings, config)
     }
 
     // Deduplicate & sort deterministically
@@ -2425,16 +2932,22 @@ export function analyzeLifecycleLeaks(
         || a.resource.localeCompare(b.resource),
     )
 
-    let uncleanedResources = 0
-    let poisonedGates = 0
+    const byKind: Record<LifecycleLeakKind, number> = {
+        'uncleaned-resource': 0,
+        'poisoned-inflight-gate': 0,
+        'unisolated-fanout': 0,
+        'poisoned-bool-lock': 0,
+    }
     for (const f of findings) {
-        if (f.kind === 'uncleaned-resource') uncleanedResources++
-        else if (f.kind === 'poisoned-inflight-gate') poisonedGates++
+        byKind[f.kind]++
     }
 
     return {
         findings,
-        uncleanedResources,
-        poisonedGates,
+        uncleanedResources: byKind['uncleaned-resource'],
+        poisonedGates: byKind['poisoned-inflight-gate'] + byKind['poisoned-bool-lock'],
+        unisolatedFanouts: byKind['unisolated-fanout'],
+        poisonedBoolLocks: byKind['poisoned-bool-lock'],
+        byKind,
     }
 }

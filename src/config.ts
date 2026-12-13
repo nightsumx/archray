@@ -15,10 +15,12 @@ import type { AsyncRaceConfig } from './asyncRace'
 import type { BootLeakConfig } from './bootLeak'
 import type { ContractGraphConfig } from './contractGraph'
 import type { GravityConfig } from './gravity'
+import type { IoResilienceConfig } from './ioResilience'
 import type { KeepAliveLeakConfig } from './keepAliveLeak'
 import type { LifecycleLeakConfig } from './lifecycleLeak'
 import type { PlatformHygieneConfig } from './platformHygiene'
 import type { ReactiveStormConfig } from './reactiveStorm'
+import type { TestHygieneConfig } from './testHygiene'
 
 export interface FileClassification {
     process: string
@@ -123,6 +125,10 @@ export interface RemeltConfig {
     asyncRace?: AsyncRaceConfig
     /** KeepAlive hidden-view unguarded background effect & subscription config. */
     keepAlive?: KeepAliveLeakConfig
+    /** I/O resilience, fetch timeouts, spawn error handlers, atomic JSON writes & unbounded caches. */
+    ioResilience?: IoResilienceConfig
+    /** Test & CI portability hygiene (rmSync retries, git identity, UTC dates, fixed sleeps). */
+    testHygiene?: TestHygieneConfig
 }
 
 export interface ResolvedRemeltLimits {
@@ -166,6 +172,8 @@ export interface ResolvedRemeltConfig {
     hygiene?: PlatformHygieneConfig
     asyncRace?: AsyncRaceConfig
     keepAlive?: KeepAliveLeakConfig
+    ioResilience?: IoResilienceConfig
+    testHygiene?: TestHygieneConfig
 }
 
 export const DEFAULT_SKIP_DIRS = [
@@ -373,6 +381,8 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
         ...(cfg.hygiene ? { hygiene: cfg.hygiene } : {}),
         ...(cfg.asyncRace ? { asyncRace: cfg.asyncRace } : {}),
         ...(cfg.keepAlive ? { keepAlive: cfg.keepAlive } : {}),
+        ...(cfg.ioResilience ? { ioResilience: cfg.ioResilience } : {}),
+        ...(cfg.testHygiene ? { testHygiene: cfg.testHygiene } : {}),
     }
 }
 

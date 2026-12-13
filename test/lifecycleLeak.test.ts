@@ -623,3 +623,414 @@ export async function run() {
         expect(analyzeLifecycleLeaks(new Map([['src/real.ts', leakyCode]]), { enabled: false })).toEqual(EMPTY_LIFECYCLE_REPORT)
     })
 })
+
+describe('analyzeLifecycleLeaks — unisolated fanout', () => {
+    it('flags a for-of broadcast loop invoking a listener without per-listener try/catch', () => {
+        const report = scan(`
+export class HostStateStore {
+    private listeners = new Set<(snap: number) => void>()
+
+    private notify(snap: number) {
+        for (const fn of this.listeners) {
+            fn(snap)
+        }
+    }
+}
+`)
+        expect(report.unisolatedFanouts).toBe(1)
+        expect(report.byKind['unisolated-fanout']).toBe(1)
+        expect(report.findings).toHaveLength(1)
+        expect(report.findings[0]).toMatchObject({
+            kind: 'unisolated-fanout',
+            severity: 'error',
+            owner: 'HostStateStore.notify',
+            resource: 'listeners',
+        })
+    })
+
+    it('flags .forEach, spread, Array.from, .values(), .get() ?? [], and callback property calls (.cb/.fn/.handler/.listener)', () => {
+        const report = scan(`
+export class EventBus {
+    private subscribers = new Set<{ fn: (d: string) => void }>()
+    private handlers = new Map<string, Array<{ handler: (d: string) => void }>>()
+    private callbacks = new Set<(d: string) => void>()
+    private observers = new Set<{ cb: (d: string) => void }>()
+    private hooks = new Set<{ listener: (d: string) => void }>()
+
+    emitAll(topic: string, data: string) {
+        this.subscribers.forEach(sub => sub.fn(data))
+
+        for (const h of this.handlers.get(topic) ?? []) {
+            h.handler(data)
+        }
+
+        for (const cb of [...this.callbacks]) {
+            cb(data)
+        }
+
+        for (const obs of Array.from(this.observers.values())) {
+            obs.cb(data)
+        }
+
+        for (const hook of this.hooks.values()) {
+            hook.listener(data)
+        }
+    }
+}
+`)
+        expect(report.unisolatedFanouts).toBe(5)
+        expect(report.byKind['unisolated-fanout']).toBe(5)
+        expect(report.findings.map(f => f.resource)).toEqual([
+            'subscribers',
+            'handlers',
+            'callbacks',
+            'observers',
+            'hooks',
+        ])
+    })
+
+    it('still flags when try/catch is OUTSIDE the entire loop or when loop only uses try/finally without catch', () => {
+        const report = scan(`
+export class Broadcaster {
+    private listeners = new Set<(ev: string) => void>()
+    private watchers = new Set<(ev: string) => void>()
+
+    outerTry(ev: string) {
+        try {
+            for (const fn of this.listeners) {
+                fn(ev)
+            }
+        } catch (err) {
+            console.error(err)
+        }
+    }
+
+    tryFinallyOnly(ev: string) {
+        for (const w of this.watchers) {
+            try {
+                w(ev)
+            } finally {
+                // still throws out of loop!
+            }
+        }
+    }
+}
+`)
+        expect(report.unisolatedFanouts).toBe(2)
+        expect(report.findings.map(f => f.resource)).toEqual(['listeners', 'watchers'])
+    })
+
+    it('flags non-callback collections (sinks/clients) ONLY when invoking the loop variable directly as a function', () => {
+        const report = scan(`
+export class Hub {
+    private sinks = new Set<(ev: string) => void>()
+    private clients = new Set<{ send: (ev: string) => void; cb: (ev: string) => void }>()
+
+    broadcast(ev: string) {
+        for (const sink of this.sinks) {
+            sink(ev)
+        }
+        for (const client of this.clients) {
+            client.send(ev)
+            client.cb(ev)
+        }
+    }
+}
+`)
+        expect(report.unisolatedFanouts).toBe(1)
+        expect(report.findings[0]).toMatchObject({
+            kind: 'unisolated-fanout',
+            owner: 'Hub.broadcast',
+            resource: 'sinks',
+        })
+    })
+
+    it('does NOT flag when per-listener try/catch is inside the loop, or for .delete() / .send() / .close() loops', () => {
+        const report = scan(`
+export class SafeBus {
+    private listeners = new Set<(ev: string) => void>()
+    private subscribers = new Set<{ send: (ev: string) => void }>()
+    private watchers = new Map<string, { close: () => void }>()
+    private entries = new Set<{ send: (ev: string) => void }>()
+
+    emitSafe(ev: string) {
+        for (const fn of this.listeners) {
+            try {
+                fn(ev)
+            } catch (err) {
+                console.error(err)
+            }
+        }
+
+        this.listeners.forEach(fn => {
+            try {
+                fn(ev)
+            } catch {}
+        })
+
+        for (const fn of [...this.listeners]) {
+            this.listeners.delete(fn)
+        }
+
+        for (const sub of this.subscribers) {
+            sub.send(ev)
+        }
+
+        for (const watcher of this.watchers.values()) {
+            watcher.close()
+        }
+
+        for (const entry of this.entries) {
+            entry.send(ev)
+        }
+    }
+}
+`)
+        expect(report.findings).toEqual([])
+        expect(report.unisolatedFanouts).toBe(0)
+    })
+
+    it('respects // remelt-ok: suppression on loop or call line and checkFanoutIsolation: false toggle', () => {
+        const suppressed = scan(`
+export class AnnotatedBus {
+    private listeners = new Set<(ev: string) => void>()
+    private onChange = new Set<(ev: string) => void>()
+
+    emit(ev: string) {
+        for (const fn of this.listeners) { // remelt-ok: intentional fail-fast
+            fn(ev)
+        }
+        for (const fn of this.onChange) {
+            fn(ev) // remelt-ok: single internal subscriber
+        }
+    }
+}
+`)
+        expect(suppressed.findings).toEqual([])
+
+        const toggledOff = scan(`
+export class Bus {
+    private listeners = new Set<(ev: string) => void>()
+    emit(ev: string) {
+        for (const fn of this.listeners) fn(ev)
+    }
+}
+`, 'src/bus.ts', { checkFanoutIsolation: false })
+        expect(toggledOff.findings).toEqual([])
+    })
+})
+
+describe('analyzeLifecycleLeaks — poisoned boolean lock', () => {
+    it('flags class property boolean lock set to true before await and reset to false only on normal path', () => {
+        const report = scan(`
+export class FlushQueue {
+    private flushing = false
+
+    async flush() {
+        if (this.flushing) return
+        this.flushing = true
+        await this.drainBatch()
+        this.flushing = false
+    }
+
+    private async drainBatch() {}
+}
+`)
+        expect(report.poisonedBoolLocks).toBe(1)
+        expect(report.byKind['poisoned-bool-lock']).toBe(1)
+        expect(report.byKind['poisoned-inflight-gate']).toBe(0)
+        expect(report.findings).toHaveLength(1)
+        expect(report.findings[0]).toMatchObject({
+            kind: 'poisoned-bool-lock',
+            severity: 'error',
+            owner: 'FlushQueue.flush',
+            resource: 'flushing',
+        })
+    })
+
+    it('flags outer-scope mutable boolean lock and try/catch where catch throws without resetting', () => {
+        const report = scan(`
+let syncing = false
+
+export async function syncRemote() {
+    if (syncing) return
+    syncing = true
+    await fetch('/sync')
+    syncing = false
+}
+
+export class Drainer {
+    private draining = false
+
+    async drain() {
+        this.draining = true
+        try {
+            await fetch('/drain')
+            this.draining = false
+        } catch (err) {
+            console.error(err)
+            throw err
+        }
+    }
+}
+`)
+        expect(report.poisonedBoolLocks).toBe(2)
+        expect(report.byKind['poisoned-bool-lock']).toBe(2)
+        expect(report.findings.map(f => ({ kind: f.kind, owner: f.owner, resource: f.resource }))).toEqual([
+            { kind: 'poisoned-bool-lock', owner: 'syncRemote', resource: 'syncing' },
+            { kind: 'poisoned-bool-lock', owner: 'Drainer.drain', resource: 'draining' },
+        ])
+    })
+
+    it('does NOT flag codex.ts-style catch-only rollback where x = false only appears inside catch', () => {
+        const report = scan(`
+export class CodexAgent {
+    private running = false
+    private compacting = false
+
+    async compact() {
+        await this.takeOver()
+        this.running = true
+        this.compacting = true
+        try {
+            await this.rpc('thread/compact/start')
+        } catch (error) {
+            if (this.compacting) {
+                this.compacting = false
+            }
+            this.running = false
+            throw error
+        }
+        return {}
+    }
+
+    private async takeOver() {}
+    private async rpc(_method: string) {}
+}
+`)
+        expect(report.findings).toEqual([])
+        expect(report.poisonedBoolLocks).toBe(0)
+        expect(report.poisonedGates).toBe(0)
+    })
+
+    it('does NOT flag try/finally reset, catch+normal reset, swallowing catch+normal reset, or local variables', () => {
+        const report = scan(`
+export class SafeLocks {
+    private flushing = false
+    private syncing = false
+    private saving = false
+    private polling = false
+
+    async safeFinally() {
+        this.flushing = true
+        try {
+            await fetch('/flush')
+        } finally {
+            this.flushing = false
+        }
+    }
+
+    async safeCatchAndTryReset() {
+        this.syncing = true
+        try {
+            await fetch('/sync')
+            this.syncing = false
+        } catch (err) {
+            this.syncing = false
+            throw err
+        }
+    }
+
+    async safeCatchAndAfterReset() {
+        this.saving = true
+        try {
+            await fetch('/save')
+        } catch (err) {
+            this.saving = false
+            throw err
+        }
+        this.saving = false
+    }
+
+    async safeSwallowingCatch() {
+        this.polling = true
+        try {
+            await fetch('/poll')
+        } catch (err) {
+            console.warn(err)
+        }
+        this.polling = false
+    }
+
+    async localBoolOnly() {
+        let running = true
+        await fetch('/local')
+        running = false
+        return running
+    }
+}
+`)
+        expect(report.findings).toEqual([])
+        expect(report.poisonedBoolLocks).toBe(0)
+    })
+
+    it('respects checkBoolLocks: false toggle and populates byKind across all 4 rule kinds', () => {
+        const disabled = scan(`
+export class Worker {
+    private running = false
+    async run() {
+        this.running = true
+        await Promise.resolve()
+        this.running = false
+    }
+}
+`, 'src/worker.ts', { checkBoolLocks: false })
+        expect(disabled.findings).toEqual([])
+
+        const allFour = scan(`
+export class KitchenSink {
+    private a = new Map<string, number>()
+    private b = new Map<string, number>()
+    private startPromise: Promise<void> | null = null
+    private flushing = false
+    private listeners = new Set<(x: number) => void>()
+
+    add(k: string) {
+        this.a.set(k, 1)
+        this.b.set(k, 2)
+    }
+
+    close() {
+        this.a.clear()
+    }
+
+    async boot() {
+        this.startPromise = Promise.resolve()
+        await this.startPromise
+        this.startPromise = null
+    }
+
+    async flush() {
+        this.flushing = true
+        await Promise.resolve()
+        this.flushing = false
+    }
+
+    notify(x: number) {
+        for (const fn of this.listeners) fn(x)
+    }
+}
+`)
+        expect(allFour.byKind).toEqual({
+            'uncleaned-resource': 1,
+            'poisoned-inflight-gate': 1,
+            'unisolated-fanout': 1,
+            'poisoned-bool-lock': 1,
+        })
+        expect(allFour.uncleanedResources).toBe(1)
+        expect(allFour.unisolatedFanouts).toBe(1)
+        expect(allFour.poisonedBoolLocks).toBe(1)
+        expect(allFour.findings).toHaveLength(4)
+        expect(allFour.findings.every(f => f.severity === 'error')).toBe(true)
+    })
+})

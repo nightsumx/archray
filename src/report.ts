@@ -20,6 +20,7 @@ import type { CloneGroup } from './dupes'
 import type { GenerationComparison } from './generation'
 import type { CoChangePair } from './gitHistory'
 import type { GravityReport } from './gravity'
+import type { IoResilienceReport } from './ioResilience'
 import type { KeepAliveLeakReport } from './keepAliveLeak'
 import type { LifecycleLeakReport } from './lifecycleLeak'
 import type { PlatformHygieneReport } from './platformHygiene'
@@ -54,6 +55,7 @@ import type { ReactHealthReport } from './reactHealth'
 import type { ReactiveStormReport } from './reactiveStorm'
 import type { ArchReport, FileRule, ModuleCycleInfo, RootCauseHub, SymbolCycleInfo, Violation } from './rules'
 import type { ShallowDirEntry } from './shallowDirs'
+import type { TestHygieneReport } from './testHygiene'
 import type { TestPortabilityReport } from './testPortability'
 import type { DependencyTraceResult, TracePathResult } from './trace'
 import type { UntestedHotspot } from './untested'
@@ -176,17 +178,23 @@ export function printSummaryTable(report: ArchReport, elapsedMs: number) {
         || (s.platformHygiene ?? 0) > 0
         || (s.asyncRace ?? 0) > 0
         || (s.keepAliveLeak ?? 0) > 0
+        || (s.ioResilience ?? 0) > 0
+        || (s.testHygiene ?? 0) > 0
+        || report.ioResilience.filesScanned > 0
+        || report.testHygiene.filesScanned > 0
     if (hasGlobalData) {
         const meta: string[] = []
         if (report.bootLeak.bootFileCount > 0) meta.push(`${report.bootLeak.bootFileCount} boot files`)
         if (report.reactiveStorm.detectedReactiveStores.length > 0) meta.push(`${report.reactiveStorm.detectedReactiveStores.length} reactive stores`)
         if (report.contracts.totalEndpoints > 0) meta.push(`${report.contracts.totalEndpoints} contract endpoints`)
         if (report.keepAliveLeak.hostedComponents > 0) meta.push(`${report.keepAliveLeak.hostedComponents} KeepAlive comps`)
+        if (report.testHygiene.filesScanned > 0) meta.push(`${report.testHygiene.filesScanned} test files`)
         console.log(`  Global Topology & Runtime Impact (${meta.join(', ')}):`)
         console.log(`  ${fmt('bootLeak', s.bootLeak ?? 0)}    ${fmt('reactiveWriteBurst', s.reactiveWriteBurst ?? 0)}`)
         console.log(`  ${fmt('reactiveBroadcastStorm', s.reactiveBroadcastStorm ?? 0)}    ${fmt('deadContract', s.deadContract ?? 0)}`)
         console.log(`  ${fmt('lifecycleLeak', s.lifecycleLeak ?? 0)}    ${fmt('platformHygiene', s.platformHygiene ?? 0)}`)
         console.log(`  ${fmt('asyncRace', s.asyncRace ?? 0)}    ${fmt('keepAliveLeak', s.keepAliveLeak ?? 0)}`)
+        console.log(`  ${fmt('ioResilience', s.ioResilience ?? 0)}    ${fmt('testHygiene', s.testHygiene ?? 0)}`)
     }
 }
 
@@ -1505,6 +1513,12 @@ export function printRuleReport(report: ArchReport, rule: RuleFilter, elapsedMs:
     else if (rule === 'keepAliveLeak') {
         count = printKeepAliveLeakReport(report.keepAliveLeak)
     }
+    else if (rule === 'ioResilience') {
+        count = printIoResilienceReport(report.ioResilience)
+    }
+    else if (rule === 'testHygiene') {
+        count = printTestHygieneReport(report.testHygiene)
+    }
     else if (rule === 'expanded') {
         count = report.expandedHotFunctions.length
         printExpandedHotFunctions(report.expandedHotFunctions, undefined, true)
@@ -1678,6 +1692,12 @@ export function printFullReport(report: ArchReport, elapsedMs: number, delta?: D
     }
     if (report.keepAliveLeak.unguardedEffects > 0) {
         printKeepAliveLeakReport(report.keepAliveLeak)
+    }
+    if (report.ioResilience.errorCount > 0) {
+        printIoResilienceReport(report.ioResilience)
+    }
+    if (report.testHygiene.errorCount > 0) {
+        printTestHygieneReport(report.testHygiene)
     }
 
     if (report.splitExports.length > 0) {
@@ -2332,7 +2352,7 @@ function printGravityReport(gr: GravityReport): number {
 
 function printLifecycleLeakReport(lr: LifecycleLeakReport): number {
     console.log(
-        `\nLifecycle & Teardown Symmetry Audit (${lr.uncleanedResources} uncleaned resources, ${lr.poisonedGates} poisoned in-flight gates):`,
+        `\nLifecycle & Teardown Symmetry Audit (${lr.uncleanedResources} uncleaned, ${lr.poisonedGates} poisoned gates, ${lr.unisolatedFanouts} unisolated fanouts):`,
     )
     if (lr.findings.length > 0) {
         for (const f of lr.findings) {
@@ -2395,4 +2415,50 @@ function printKeepAliveLeakReport(kr: KeepAliveLeakReport): number {
         }
     }
     return kr.unguardedEffects
+}
+
+function printIoResilienceReport(ir: IoResilienceReport): number {
+    const errors = ir.findings.filter(f => f.severity === 'error')
+    const advisories = ir.findings.filter(f => f.severity === 'advisory')
+    console.log(
+        `\nI/O Resilience & Memory Safety Audit (${ir.filesScanned} files: ${errors.length} errors, ${advisories.length} advisory):`,
+    )
+    if (errors.length > 0) {
+        for (const f of errors) {
+            console.log(`  [${f.kind.padEnd(27)}] ${f.file}:${f.line}  ${f.symbol}`)
+            console.log(`    detail: ${f.detail}`)
+            console.log(`    fix:    ${f.fix}`)
+        }
+    }
+    if (advisories.length > 0) {
+        console.log(`\n  Advisory (${advisories.length}):`)
+        for (const f of advisories.slice(0, 20)) {
+            console.log(`    [${f.kind.padEnd(27)}] ${f.file}:${f.line}  ${f.symbol}`)
+        }
+        if (advisories.length > 20) console.log(`    ... (+${advisories.length - 20} more)`)
+    }
+    return errors.length
+}
+
+function printTestHygieneReport(tr: TestHygieneReport): number {
+    const errors = tr.findings.filter(f => f.severity === 'error')
+    const advisories = tr.findings.filter(f => f.severity === 'advisory')
+    console.log(
+        `\nTest & CI Hygiene Audit (${tr.filesScanned} test files: ${errors.length} errors, ${advisories.length} advisory):`,
+    )
+    if (errors.length > 0) {
+        for (const f of errors) {
+            console.log(`  [${f.kind.padEnd(22)}] ${f.file}:${f.line}`)
+            console.log(`    detail: ${f.detail}`)
+            console.log(`    fix:    ${f.fix}`)
+        }
+    }
+    if (advisories.length > 0) {
+        console.log(`\n  Advisory (${advisories.length}):`)
+        for (const f of advisories.slice(0, 25)) {
+            console.log(`    [${f.kind.padEnd(22)}] ${f.file}:${f.line}  ${f.detail}`)
+        }
+        if (advisories.length > 25) console.log(`    ... (+${advisories.length - 25} more)`)
+    }
+    return errors.length
 }

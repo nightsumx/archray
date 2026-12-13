@@ -480,6 +480,400 @@ describe('analyzePlatformHygiene', () => {
         })
     })
 
+    describe('forbidden-call', () => {
+        const callConfig: PlatformHygieneConfig = {
+            checkCrossPlatform: false,
+            checkOpenExternal: false,
+            checkWebContentsSend: false,
+            forbiddenCalls: [
+                {
+                    call: 'fileURLToPath',
+                    enforceInPrefixes: ['electron/'],
+                    allowInPrefixes: ['electron/platform/'],
+                    allowFiles: ['electron/safeFileUrl.ts'],
+                    allowInTry: true,
+                    detail: 'Raw fileURLToPath throws on malformed or non-file URLs',
+                    fix: 'Use safeFileUrlToPath from electron/platform/paths.ts',
+                },
+                {
+                    call: 'app.focus',
+                    allowInPrefixes: ['electron/platform/'],
+                    detail: 'Direct app.focus() steals focus unexpectedly',
+                    fix: 'Use the window focus helper in electron/platform/focus.ts',
+                },
+            ],
+        }
+
+        it('matches bare identifier and namespace calls for single-segment rules, and dotted suffix for member rules', () => {
+            const files = new Map<string, string>([
+                ['electron/loader.ts', [
+                    `import { fileURLToPath } from 'node:url'`,
+                    `import * as url from 'node:url'`,
+                    `import * as electron from 'electron'`,
+                    `import { app } from 'electron'`,
+                    `export function load(u: string, win: any) {`,
+                    `    const a = fileURLToPath(u)`,
+                    `    const b = url.fileURLToPath(u)`,
+                    `    app.focus({ steal: true })`,
+                    `    electron.app.focus()`,
+                    `    win.focus()`,
+                    `    return [a, b]`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, callConfig)
+            expect(report.counts['forbidden-call']).toBe(4)
+            expect(report.findings.map(f => ({ line: f.line, symbol: f.symbol }))).toEqual([
+                { line: 6, symbol: 'fileURLToPath' },
+                { line: 7, symbol: 'fileURLToPath' },
+                { line: 8, symbol: 'app.focus' },
+                { line: 9, symbol: 'app.focus' },
+            ])
+            expect(report.findings[0]!.detail).toBe('Raw fileURLToPath throws on malformed or non-file URLs')
+            expect(report.findings[0]!.fix).toBe('Use safeFileUrlToPath from electron/platform/paths.ts')
+        })
+
+        it('respects enforceInPrefixes, allowInPrefixes, allowFiles, test-file defaults, and remelt-ok comments', () => {
+            const files = new Map<string, string>([
+                // Outside enforceInPrefixes for fileURLToPath
+                ['src/utils.ts', `export const p = fileURLToPath('file:///a')\n`],
+                // Inside allowInPrefixes
+                ['electron/platform/paths.ts', `export const p = fileURLToPath('file:///a')\napp.focus()\n`],
+                // Inside allowFiles
+                ['electron/safeFileUrl.ts', `export const p = fileURLToPath('file:///a')\n`],
+                // Test file skipped by default
+                ['electron/loader.test.ts', `export const p = fileURLToPath('file:///a')\napp.focus()\n`],
+                // Suppressed by remelt-ok comment
+                ['electron/ok.ts', [
+                    `// remelt-ok: intentional focus on user click`,
+                    `app.focus()`,
+                    `fileURLToPath('file:///a') // remelt-ok: static URI`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, callConfig)
+            expect(report.findings).toEqual([])
+        })
+
+        it('respects allowInTry for synchronous try/catch while still flagging catch blocks and nested callbacks', () => {
+            const files = new Map<string, string>([
+                ['electron/tryCheck.ts', [
+                    `import { fileURLToPath } from 'node:url'`,
+                    `import * as url from 'node:url'`,
+                    `export function parse(u: string) {`,
+                    `    try {`,
+                    `        const a = fileURLToPath(u)`,
+                    `        const b = url.fileURLToPath(u)`,
+                    `        setTimeout(() => fileURLToPath(u), 0)`,
+                    `        return [a, b]`,
+                    `    } catch {`,
+                    `        return [fileURLToPath(u)]`,
+                    `    }`,
+                    `}`,
+                    `export function noTry(u: string) {`,
+                    `    try {`,
+                    `        return fileURLToPath(u)`,
+                    `    } finally {}`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, callConfig)
+            expect(report.counts['forbidden-call']).toBe(3)
+            expect(report.findings.map(f => f.line)).toEqual([7, 10, 15])
+        })
+    })
+
+    describe('unvalidated-open-external', () => {
+        const openExtConfig: PlatformHygieneConfig = {
+            checkCrossPlatform: false,
+            checkWebContentsSend: false,
+        }
+
+        it('flags unvalidated Electron shell.openExternal calls across ESM, aliased, namespace, and CJS imports', () => {
+            const files = new Map<string, string>([
+                ['electron/esm.ts', [
+                    `import { shell } from 'electron'`,
+                    `export function openRaw(url: string) {`,
+                    `    shell.openExternal(url)`,
+                    `    shell.openExternal('file:///etc/passwd')`,
+                    `    shell.openExternal(new URL(url).toString())`,
+                    `}`,
+                ].join('\n')],
+                ['electron/alias.ts', [
+                    `import { shell as electronShell } from 'electron'`,
+                    `export function openAliased(url: string) {`,
+                    `    electronShell.openExternal(url)`,
+                    `}`,
+                ].join('\n')],
+                ['electron/ns.ts', [
+                    `import * as electron from 'electron'`,
+                    `export function openNs(url: string) {`,
+                    `    electron.shell.openExternal(url)`,
+                    `}`,
+                ].join('\n')],
+                ['electron/cjs.ts', [
+                    `const { shell } = require('electron')`,
+                    `export function openCjs(url: string) {`,
+                    `    shell.openExternal(url)`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, openExtConfig)
+            expect(report.counts['unvalidated-open-external']).toBe(6)
+            expect(report.findings.map(f => ({ file: f.file, line: f.line }))).toEqual([
+                { file: 'electron/alias.ts', line: 3 },
+                { file: 'electron/cjs.ts', line: 3 },
+                { file: 'electron/esm.ts', line: 3 },
+                { file: 'electron/esm.ts', line: 4 },
+                { file: 'electron/esm.ts', line: 5 },
+                { file: 'electron/ns.ts', line: 3 },
+            ])
+        })
+
+        it('does not flag renderer IPC openExternal or non-Electron shell objects', () => {
+            const files = new Map<string, string>([
+                ['src/App.tsx', [
+                    `export function Link({ url }: { url: string }) {`,
+                    `    window.pi.openExternal(url)`,
+                    `    return null`,
+                    `}`,
+                ].join('\n')],
+                ['electron/customShell.ts', [
+                    `import { shell } from './localShell'`,
+                    `export function run(url: string) {`,
+                    `    shell.openExternal(url)`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, openExtConfig)
+            expect(report.findings).toEqual([])
+        })
+
+        it('allows static http/https/mailto literals, safe helpers, protocol/startsWith/regex checks, and remelt-ok comments', () => {
+            const files = new Map<string, string>([
+                ['electron/safeOpen.ts', [
+                    `import { shell } from 'electron'`,
+                    `const DOCS_URL = 'https://docs.example.com'`,
+                    `export function staticUrls() {`,
+                    `    shell.openExternal('https://example.com')`,
+                    `    shell.openExternal('http://localhost:3000')`,
+                    `    shell.openExternal('mailto:support@example.com')`,
+                    `    shell.openExternal(\`https://example.com/guide\`)`,
+                    `    shell.openExternal(DOCS_URL)`,
+                    `    shell.openExternal(new URL('https://example.com/a').toString())`,
+                    `    shell.openExternal(new URL('/docs', 'https://example.com').toString())`,
+                    `}`,
+                    `export function helperArg(err: Error) {`,
+                    `    shell.openExternal(bugReportUrl(err))`,
+                    `}`,
+                    `export function helperGuard(url: string) {`,
+                    `    if (!isSafeExternalUrl(url)) return`,
+                    `    shell.openExternal(url)`,
+                    `}`,
+                    `export function protocolCheck(raw: string) {`,
+                    `    const parsed = new URL(raw)`,
+                    `    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return`,
+                    `    shell.openExternal(parsed.toString())`,
+                    `}`,
+                    `export function startsWithCheck(url: string) {`,
+                    `    if (url.startsWith('https://') || url.startsWith('http://')) {`,
+                    `        shell.openExternal(url)`,
+                    `    }`,
+                    `}`,
+                    `export function regexCheck(url: string) {`,
+                    `    if (/^https?:/i.test(url)) shell.openExternal(url)`,
+                    `}`,
+                    `export function commentOverride(url: string) {`,
+                    `    // remelt-ok: pre-validated by trusted caller`,
+                    `    shell.openExternal(url)`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, openExtConfig)
+            expect(report.findings).toEqual([])
+        })
+
+        it('isolates sibling handlers and supports custom safeExternalUrlHelpers and checkOpenExternal: false', () => {
+            const files = new Map<string, string>([
+                ['electron/ipc.ts', [
+                    `import { ipcMain, shell } from 'electron'`,
+                    `ipcMain.handle('open-safe', (_e, url: string) => {`,
+                    `    if (!verifyExternalHref(url)) return`,
+                    `    return shell.openExternal(url)`,
+                    `})`,
+                    `ipcMain.handle('open-unsafe', (_e, url: string) => {`,
+                    `    return shell.openExternal(url)`,
+                    `})`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, {
+                ...openExtConfig,
+                safeExternalUrlHelpers: ['verifyExternalHref'],
+            })
+            expect(report.counts['unvalidated-open-external']).toBe(1)
+            expect(report.findings[0]!.line).toBe(7)
+
+            const disabled = analyzePlatformHygiene(files, {
+                ...openExtConfig,
+                checkOpenExternal: false,
+            })
+            expect(disabled.findings).toEqual([])
+        })
+    })
+
+    describe('unguarded-webcontents-send', () => {
+        const wcConfig: PlatformHygieneConfig = {
+            checkCrossPlatform: false,
+            checkOpenExternal: false,
+        }
+
+        it('flags unguarded *.webContents.send and *.webContents?.send calls', () => {
+            const files = new Map<string, string>([
+                ['electron/notify.ts', [
+                    `export function emit(win: any, other: any, data: unknown) {`,
+                    `    win.webContents.send('ev', data)`,
+                    `    other.webContents?.send('ev', data)`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, wcConfig)
+            expect(report.counts['unguarded-webcontents-send']).toBe(2)
+            expect(report.findings.map(f => ({ line: f.line, symbol: f.symbol }))).toEqual([
+                { line: 2, symbol: 'win.webContents.send(...)' },
+                { line: 3, symbol: 'other.webContents.send(...)' },
+            ])
+        })
+
+        it('allows isDestroyed, canReceive, filtered forEach, try/catch, and remelt-ok comments', () => {
+            const files = new Map<string, string>([
+                ['electron/notifySafe.ts', [
+                    `export function guardDestroyed(win: any, data: unknown) {`,
+                    `    if (win.isDestroyed()) return`,
+                    `    win.webContents.send('ev', data)`,
+                    `}`,
+                    `export function guardWebContentsDestroyed(win: any, data: unknown) {`,
+                    `    if (!win.webContents.isDestroyed()) win.webContents.send('ev', data)`,
+                    `}`,
+                    `export function guardCanReceive(win: any, data: unknown) {`,
+                    `    if (canReceive(win)) win.webContents.send('ev', data)`,
+                    `}`,
+                    `export function guardFiltered(windows: any[], data: unknown) {`,
+                    `    windows.filter(w => !w.isDestroyed()).forEach(w => {`,
+                    `        w.webContents.send('ev', data)`,
+                    `    })`,
+                    `}`,
+                    `export function guardTryCatch(win: any, data: unknown) {`,
+                    `    try {`,
+                    `        win.webContents.send('ev', data)`,
+                    `    } catch {}`,
+                    `}`,
+                    `export function guardComment(win: any, data: unknown) {`,
+                    `    // remelt-ok: guaranteed live during synchronous lifecycle hook`,
+                    `    win.webContents.send('ev', data)`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, wcConfig)
+            expect(report.findings).toEqual([])
+        })
+
+        it('resolves same-file helper functions and class methods/getters while flagging unguarded helpers', () => {
+            const files = new Map<string, string>([
+                ['electron/hub.ts', [
+                    `function getLiveWindow(win: any) {`,
+                    `    return win && !win.isDestroyed() ? win : null`,
+                    `}`,
+                    `export function notifyOne(win: any, msg: string) {`,
+                    `    const target = getLiveWindow(win)`,
+                    `    target?.webContents.send('msg', msg)`,
+                    `}`,
+                    `export class WindowHub {`,
+                    `    private entries: any[] = []`,
+                    `    private liveEntries() {`,
+                    `        return this.entries.filter(e => canReceive(e.win))`,
+                    `    }`,
+                    `    private get aliveWindows() {`,
+                    `        return this.entries.map(e => e.win).filter(w => !w.isDestroyed())`,
+                    `    }`,
+                    `    private allEntries() {`,
+                    `        return this.entries`,
+                    `    }`,
+                    `    broadcastLive(ch: string, data: unknown) {`,
+                    `        for (const entry of this.liveEntries()) {`,
+                    `            entry.win.webContents.send(ch, data)`,
+                    `        }`,
+                    `    }`,
+                    `    broadcastGetter(ch: string, data: unknown) {`,
+                    `        this.aliveWindows.forEach(w => w.webContents.send(ch, data))`,
+                    `    }`,
+                    `    broadcastUnsafe(ch: string, data: unknown) {`,
+                    `        for (const entry of this.allEntries()) {`,
+                    `            entry.win.webContents.send(ch, data)`,
+                    `        }`,
+                    `    }`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, wcConfig)
+            expect(report.counts['unguarded-webcontents-send']).toBe(1)
+            expect(report.findings[0]).toMatchObject({
+                kind: 'unguarded-webcontents-send',
+                line: 29,
+                symbol: 'entry.win.webContents.send(...)',
+            })
+        })
+
+        it('isolates sibling methods, flags async callbacks and try/finally without catch, and supports custom safeWindowGuards', () => {
+            const files = new Map<string, string>([
+                ['electron/edge.ts', [
+                    `export class Pane {`,
+                    `    safe(win: any) {`,
+                    `        if (!win.isDestroyed()) win.webContents.send('ok')`,
+                    `    }`,
+                    `    unsafeSibling(win: any) {`,
+                    `        win.webContents.send('bad')`,
+                    `    }`,
+                    `    unsafeTimer(win: any) {`,
+                    `        if (!win.isDestroyed()) {`,
+                    `            setTimeout(() => win.webContents.send('delayed'), 50)`,
+                    `        }`,
+                    `    }`,
+                    `    unsafeFinally(win: any) {`,
+                    `        try {`,
+                    `            win.webContents.send('no-catch')`,
+                    `        } finally {}`,
+                    `    }`,
+                    `    customGuard(win: any) {`,
+                    `        if (isWindowAlive(win)) win.webContents.send('custom')`,
+                    `    }`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, {
+                ...wcConfig,
+                safeWindowGuards: ['isDestroyed', 'isWindowAlive'],
+            })
+            expect(report.counts['unguarded-webcontents-send']).toBe(3)
+            expect(report.findings.map(f => f.line)).toEqual([6, 10, 15])
+
+            const disabled = analyzePlatformHygiene(files, {
+                ...wcConfig,
+                checkWebContentsSend: false,
+            })
+            expect(disabled.findings).toEqual([])
+        })
+    })
+
     describe('config flags and empty report', () => {
         it('returns empty report when enabled is false and respects ignoreFiles', () => {
             const files = new Map<string, string>([
