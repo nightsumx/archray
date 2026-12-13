@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { analyzeContracts, type ContractTableSpec } from '../src/contractGraph'
+import {
+    analyzeContracts,
+    EMPTY_CONTRACT_REPORT,
+    type ContractTableSpec,
+    type ParityGroupSpec,
+    type RpcInterfaceSpec,
+} from '../src/contractGraph'
 
 function runWithFiles(
     fileMap: Record<string, string>,
@@ -454,5 +460,357 @@ export function setup(reg: any) {
             { name: 'rpc', total: 2, dead: 0 },
             { name: 'missing', total: 0, dead: 0 },
         ])
+    })
+
+    it('detects dead RPC interface endpoints across nested namespaces, Methods<T, K>, intersections, and mapped types', () => {
+        const rpcSpec: RpcInterfaceSpec = {
+            name: 'host-api',
+            contractFile: 'electron/host/api.ts',
+            interfaceExport: 'HostApi',
+            mode: 'rpc',
+            clientPrefixes: ['electron/'],
+            serverPrefixes: ['electron/host/impl.ts'],
+            ignoreFiles: ['electron/host/wire.ts'],
+            allowUnused: ['acp.cli'],
+        }
+
+        const report = runWithFiles(
+            {
+                'electron/projectOps.ts': `
+export function makeOps() {
+    return { readFile: () => '' }
+}
+export type ProjectOps = ReturnType<typeof makeOps>
+export interface StaticOps {
+    ping: () => Promise<string>
+}
+`,
+                'electron/host/api.ts': `
+import type { ProjectOps, StaticOps } from '../projectOps'
+
+type Async<F> = F extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never
+type Methods<T, K extends keyof T> = { [P in K]: Async<T[P]> }
+
+export interface HostApi {
+    start: () => Promise<void>
+    orphanTop: () => Promise<void>
+    ops: { [K in keyof ProjectOps]: Async<ProjectOps[K]> }
+    staticOps: { [K in keyof StaticOps]: Async<StaticOps[K]> }
+    acp: Methods<any, 'availability' | 'cli' | 'forkSession' | 'renameSession' | 'missingOnServer'> & {
+        listSessions: (projects: string[]) => Promise<string[]>
+    }
+    routes: Methods<any, 'state' | 'shutdown'>
+    v1: {
+        users: {
+            get: (id: string) => Promise<void>
+            delete: (id: string) => Promise<void>
+        }
+    }
+}
+`,
+                'electron/host/wire.ts': `
+// Transport glue mentioning endpoints should be ignored
+export const debugEndpoints = ['acp.renameSession', 'orphanTop']
+`,
+                'electron/host/impl.ts': `
+import type { HostApi } from './api'
+
+export function createImpl(host: any, pick: any) {
+    const impl: Partial<HostApi> = {
+        start: () => host.start(),
+        staticOps: {
+            ping: async () => 'pong',
+        },
+        acp: {
+            availability: () => host.acp.availability(),
+            cli: () => host.acp.cli(),
+            forkSession: () => host.acp.forkSession(),
+            renameSession: (k: string, n: string) => host.acp.renameSession(k, n),
+            listSessions: (p: string[]) => host.acp.listSessions(p),
+        },
+        routes: host.routes,
+        v1: {
+            users: pick(host.users, ['get', 'delete']),
+        },
+    }
+    return impl
+}
+`,
+                'electron/main.ts': `
+export async function boot(api: any, rpc: (path: string, ...args: unknown[]) => Promise<unknown>) {
+    await api.start()
+    await api.staticOps.ping()
+    await api.acp.availability()
+    await api.acp?.forkSession()
+    const { listSessions } = api.acp
+    await listSessions([])
+    await api.acp.missingOnServer()
+    const routes = api.routes
+    await routes.state()
+    await rpc('routes.shutdown')
+    await api.v1.users.get('u1')
+    // Non-caller object literal with renameSession must NOT mask dead-client-endpoint
+    const stub = { renameSession: () => {} }
+    return stub
+}
+`,
+            },
+            { rpcInterfaces: [rpcSpec], scanRawElectronIpc: false },
+        )
+
+        // Total endpoints: start, orphanTop, staticOps.ping, acp.{availability,cli,forkSession,renameSession,missingOnServer,listSessions}, routes.{state,shutdown}, v1.users.{get,delete} = 13
+        // (ops is an unresolvable ReturnType mapped type and skipped cleanly)
+        expect(report.totalEndpoints).toBe(13)
+        expect(report.byContract).toEqual([{ name: 'host-api', total: 13, dead: 4 }])
+        expect(report.parityGaps).toEqual([])
+
+        expect(report.deadEndpoints.map(d => ({
+            endpoint: d.endpoint,
+            kind: d.kind,
+            endpointKind: d.endpointKind,
+            channelRef: d.channelRef,
+            clientRefs: d.clientRefs,
+            serverRefs: d.serverRefs,
+        }))).toEqual([
+            {
+                endpoint: 'acp.renameSession',
+                kind: 'dead-client-endpoint',
+                endpointKind: 'call',
+                channelRef: 'HostApi.acp.renameSession',
+                clientRefs: [],
+                serverRefs: ['electron/host/impl.ts'],
+            },
+            {
+                endpoint: 'v1.users.delete',
+                kind: 'dead-client-endpoint',
+                endpointKind: 'call',
+                channelRef: 'HostApi.v1.users.delete',
+                clientRefs: [],
+                serverRefs: ['electron/host/impl.ts'],
+            },
+            {
+                endpoint: 'acp.missingOnServer',
+                kind: 'dead-server-endpoint',
+                endpointKind: 'call',
+                channelRef: 'HostApi.acp.missingOnServer',
+                clientRefs: ['electron/main.ts'],
+                serverRefs: [],
+            },
+            {
+                endpoint: 'orphanTop',
+                kind: 'orphan-contract-endpoint',
+                endpointKind: 'call',
+                channelRef: 'HostApi.orphanTop',
+                clientRefs: [],
+                serverRefs: [],
+            },
+        ])
+    })
+
+    it('detects dead discriminated union HostEvents and re-exported interface HostEvents', () => {
+        const unionSpec: RpcInterfaceSpec = {
+            name: 'host-union-events',
+            contractFile: 'shared/events.ts',
+            interfaceExport: 'HostEvents',
+            mode: 'events',
+            clientPrefixes: ['client/'],
+            serverPrefixes: ['server/'],
+        }
+
+        const ifaceSpec: RpcInterfaceSpec = {
+            name: 'host-iface-events',
+            contractFile: 'electron/host/api.ts',
+            interfaceExport: 'HostEvents',
+            mode: 'events',
+            clientPrefixes: ['electron/'],
+            serverPrefixes: ['electron/host/'],
+        }
+
+        const report = runWithFiles(
+            {
+                'shared/events.ts': `
+export type HostEvents =
+    | { type: 'browserCall', id: number }
+    | { type: 'sinkSend', channel: string }
+    | { type: 'zombieEmitted', payload: string }
+    | { type: 'neverEmitted', reason: string }
+`,
+                'server/emitter.ts': `
+export function run(emit: (name: string, payload?: unknown) => void, sendObj: (e: unknown) => void) {
+    sendObj({ type: 'browserCall', id: 1 })
+    emit('sinkSend', { channel: 'ch' })
+    sendObj({ type: 'zombieEmitted', payload: 'nobody listens' })
+}
+`,
+                'client/listener.ts': `
+export function handleEvent(e: any, bus: any) {
+    switch (e.type) {
+        case 'browserCall':
+            return 'handled'
+        case 'neverEmitted':
+            return 'waiting forever'
+    }
+    if (e.type === 'sinkSend') {
+        return 'sink'
+    }
+    // Constructing an object on client is NOT a listener; bus.on would be
+    void bus
+    return null
+}
+`,
+                // Also test interface-style HostEvents co-located with emitter and re-exported via api.ts
+                'electron/host/api.ts': `
+import type { HostEvents } from './host'
+export type { HostEvents }
+`,
+                'electron/host/host.ts': `
+export interface HostEvents {
+    browserCall: (id: number) => void
+    agentsChanged: () => void
+}
+export function createHost(events: HostEvents) {
+    return {
+        trigger: () => events.browserCall(1),
+    }
+}
+`,
+                'electron/ipc/mainHost.ts': `
+import type { HostEvents } from '../host/api'
+export function makeEvents(): HostEvents {
+    return {
+        browserCall: () => {},
+        agentsChanged: () => {},
+    }
+}
+`,
+            },
+            { rpcInterfaces: [unionSpec, ifaceSpec], scanRawElectronIpc: false },
+        )
+
+        expect(report.byContract).toEqual([
+            { name: 'host-union-events', total: 4, dead: 2 },
+            { name: 'host-iface-events', total: 2, dead: 1 },
+        ])
+        expect(report.deadEndpoints.map(d => ({
+            contract: d.contractName,
+            endpoint: d.endpoint,
+            kind: d.kind,
+            endpointKind: d.endpointKind,
+            contractFile: d.contractFile,
+            clientRefs: d.clientRefs,
+            serverRefs: d.serverRefs,
+        }))).toEqual([
+            {
+                contract: 'host-iface-events',
+                endpoint: 'agentsChanged',
+                kind: 'dead-server-endpoint',
+                endpointKind: 'push',
+                contractFile: 'electron/host/host.ts',
+                clientRefs: ['electron/ipc/mainHost.ts'],
+                serverRefs: [],
+            },
+            {
+                contract: 'host-union-events',
+                endpoint: 'zombieEmitted',
+                kind: 'dead-client-endpoint',
+                endpointKind: 'push',
+                contractFile: 'shared/events.ts',
+                clientRefs: [],
+                serverRefs: ['server/emitter.ts'],
+            },
+            {
+                contract: 'host-union-events',
+                endpoint: 'neverEmitted',
+                kind: 'dead-server-endpoint',
+                endpointKind: 'push',
+                contractFile: 'shared/events.ts',
+                clientRefs: ['client/listener.ts'],
+                serverRefs: [],
+            },
+        ])
+    })
+
+    it('detects sibling implementation parity gaps via auto-consensus and requiredSymbols without generic helper noise', () => {
+        const group: ParityGroupSpec = {
+            name: 'agent-adapters',
+            members: [
+                { id: 'acp', file: 'electron/acp/agent.ts' },
+                { id: 'claude', file: 'electron/native/claudeTui.ts' },
+                { id: 'codex', file: 'electron/native/codex.ts' },
+                { id: 'opencode', file: 'electron/native/opencode.ts' },
+                { id: 'agy', file: 'electron/native/agyTui.ts' },
+            ],
+            requiredSymbols: ['compact'],
+        }
+
+        const report = runWithFiles(
+            {
+                'electron/acp/agent.ts': `
+import path from 'node:path'
+import { join } from 'node:path'
+import { IPC } from '@shared/ipc'
+import { log } from '../util'
+import { type AdapterContractFor, assertIdleForCompact, FollowUpQueue } from './adapterContract'
+export class AcpAgent {
+    compact() { assertIdleForCompact(); return [FollowUpQueue, join('a', 'b'), path.sep, IPC, log] }
+}
+`,
+                'electron/native/claudeTui.ts': `
+import { log } from '../util'
+import { assertIdleForCompact, FollowUpQueue, SerialLane } from '../acp/adapterContract'
+export class ClaudeTuiAgent {
+    compact() { assertIdleForCompact(); return [FollowUpQueue, SerialLane, log] }
+}
+`,
+                'electron/native/codex.ts': `
+import { log } from '../util'
+import { assertIdleForCompact, FollowUpQueue } from '../acp/adapterContract'
+export class CodexAgent {
+    compact() { assertIdleForCompact(); return [FollowUpQueue, log] }
+}
+`,
+                'electron/native/opencode.ts': `
+import { log } from '../util'
+import { assertIdleForCompact as checkIdle, FollowUpQueue } from '../acp/adapterContract'
+export class OpenCodeAgent {
+    compact() { checkIdle(); return [FollowUpQueue, log] }
+}
+`,
+                'electron/native/agyTui.ts': `
+import type { assertIdleForCompact } from '../acp/adapterContract'
+import { FollowUpQueue, SerialLane } from '../acp/adapterContract'
+// Missing runtime assertIdleForCompact AND missing compact() method!
+// Also does not import generic helper 'log' — must NOT flag 'log'!
+export class AgyTuiAgent {
+    send() { return [FollowUpQueue, SerialLane] }
+}
+`,
+            },
+            { parityGroups: [group], scanRawElectronIpc: false },
+        )
+
+        expect(EMPTY_CONTRACT_REPORT.parityGaps).toEqual([])
+        expect(report.deadEndpoints).toEqual([])
+        expect(report.parityGaps).toHaveLength(2)
+
+        const bySymbol = new Map(report.parityGaps.map(g => [g.symbol, g]))
+
+        const idleGap = bySymbol.get('assertIdleForCompact')
+        expect(idleGap).toBeDefined()
+        expect(idleGap!.groupName).toBe('agent-adapters')
+        expect(idleGap!.sourceModule).toBe('electron/acp/adapterContract')
+        expect(idleGap!.presentIn).toEqual(['acp', 'claude', 'codex', 'opencode'])
+        expect(idleGap!.missingIn).toEqual([{ id: 'agy', file: 'electron/native/agyTui.ts' }])
+        expect(idleGap!.detail).toContain('4/5')
+        expect(idleGap!.fix).toContain('electron/acp/adapterContract')
+
+        const compactGap = bySymbol.get('compact')
+        expect(compactGap).toBeDefined()
+        expect(compactGap!.presentIn).toEqual(['acp', 'claude', 'codex', 'opencode'])
+        expect(compactGap!.missingIn).toEqual([{ id: 'agy', file: 'electron/native/agyTui.ts' }])
+
+        // SerialLane is only in 2/5 (< 4/5 consensus) and `log` is a generic helper — neither should be flagged.
+        expect(bySymbol.has('SerialLane')).toBe(false)
+        expect(bySymbol.has('log')).toBe(false)
     })
 })

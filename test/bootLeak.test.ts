@@ -410,4 +410,270 @@ describe('analyzeBootLeaks', () => {
         const cjsBytes = estimateVendorBytes(repoRoot, 'cjs-only-heavy')
         expect(cjsBytes).toBeGreaterThanOrEqual(230_000)
     })
+
+    it('enforces per-entry entryRules for forbiddenVendors subpaths, forbiddenInternalPrefixes, and per-entry byte budgets', () => {
+        const repoRoot = makeTempDir()
+
+        // 150 KB package: allowed under default 200 KB desktop budget, but over 120 KB mobile budget.
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/medium-ui/package.json',
+            JSON.stringify({ name: 'medium-ui', module: './dist/index.mjs' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/medium-ui/dist/index.mjs', 'm'.repeat(150_000))
+
+        const edges: DepEdge[] = [
+            // Desktop entry
+            { from: 'src/main.tsx', to: 'src/DesktopShell.tsx', spec: './DesktopShell', kind: 'value', line: 1 },
+            { from: 'src/DesktopShell.tsx', to: 'src/store/app.ts', spec: '@/store/app', kind: 'value', line: 2 },
+            { from: 'src/DesktopShell.tsx', to: 'medium-ui', spec: 'medium-ui', kind: 'value', line: 3, external: true },
+            // Mobile entry (auto-included via entryRules)
+            { from: 'remote/web/main.tsx', to: 'remote/web/ui.tsx', spec: './ui', kind: 'value', line: 1 },
+            { from: 'remote/web/ui.tsx', to: 'src/components/Markdown.tsx', spec: '@/components/Markdown', kind: 'value', line: 2 },
+            { from: 'remote/web/ui.tsx', to: 'src/store/threads.ts', spec: '@/store/threads', kind: 'value', line: 5 },
+            // Transitive internal import inside forbidden prefix must NOT cascade into secondary forbidden findings
+            { from: 'src/store/threads.ts', to: 'src/store/app.ts', spec: './app', kind: 'value', line: 1 },
+            { from: 'remote/web/ui.tsx', to: 'medium-ui', spec: 'medium-ui', kind: 'value', line: 6, external: true },
+        ]
+
+        const fileContents = new Map<string, string>([
+            ['src/components/Markdown.tsx', [
+                `import hljsCore from 'highlight.js/lib/core'`,
+                `import hljsCommon from 'highlight.js/lib/common'`,
+                `import rehypeKatex from 'rehype-katex'`,
+                `import katexAuto from 'katex/dist/contrib/auto-render.mjs'`,
+                `import katexExtra from 'katex-extra'`,
+                `export const md = [hljsCore, hljsCommon, rehypeKatex, katexAuto, katexExtra]`,
+            ].join('\n')],
+        ])
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+            fileContents,
+            config: {
+                entryRules: [
+                    {
+                        entry: 'remote/web/main.tsx',
+                        heavyVendorBytes: 120_000,
+                        allowedBootVendors: ['highlight.js'],
+                        forbiddenInternalPrefixes: ['src/store/'],
+                        forbiddenVendors: ['highlight.js/lib/common', 'rehype-katex', 'katex'],
+                    },
+                ],
+            },
+        })
+
+        expect(report.bootEntries).toEqual(['src/main.tsx', 'remote/web/main.tsx'])
+
+        // Desktop entry: 0 leaks (150 KB < 200 KB, src/store/ allowed on desktop)
+        expect(report.vendorLeaks.filter(v => v.entry === 'src/main.tsx')).toEqual([])
+
+        // Mobile entry findings
+        const mobileLeaks = report.vendorLeaks.filter(v => v.entry === 'remote/web/main.tsx')
+        const byVendor = new Map(mobileLeaks.map(v => [v.vendor, v]))
+
+        // 1. Subpath forbiddenVendor caught BEFORE collapsing to highlight.js, while highlight.js/lib/core is allowed!
+        expect(byVendor.has('highlight.js')).toBe(false)
+        const hljsCommon = byVendor.get('highlight.js/lib/common')
+        expect(hljsCommon).toBeDefined()
+        expect(hljsCommon!.kind).toBe('forbidden-boot-import')
+        expect(hljsCommon!.culpritFile).toBe('src/components/Markdown.tsx')
+        expect(hljsCommon!.line).toBe(2)
+        expect(hljsCommon!.chain).toEqual(['remote/web/main.tsx', 'remote/web/ui.tsx', 'src/components/Markdown.tsx'])
+
+        // 2. Exact forbiddenVendor (rehype-katex) and subpath prefix (katex/dist/...) caught; katex-extra NOT false-matched
+        expect(byVendor.get('rehype-katex')?.kind).toBe('forbidden-boot-import')
+        expect(byVendor.get('katex/dist/contrib/auto-render.mjs')?.kind).toBe('forbidden-boot-import')
+        expect(byVendor.has('katex-extra')).toBe(false)
+
+        // 3. Forbidden internal prefix src/store/ caught once at boundary crossing (not cascaded to src/store/app.ts)
+        const storeLeak = byVendor.get('src/store/threads.ts')
+        expect(storeLeak).toBeDefined()
+        expect(storeLeak!.kind).toBe('forbidden-boot-import')
+        expect(storeLeak!.culpritFile).toBe('remote/web/ui.tsx')
+        expect(storeLeak!.line).toBe(5)
+        expect(storeLeak!.chain).toEqual(['remote/web/main.tsx', 'remote/web/ui.tsx', 'src/store/threads.ts'])
+        expect(byVendor.has('src/store/app.ts')).toBe(false)
+
+        // 4. Per-entry byte budget (120 KB) flags 150 KB medium-ui on mobile only
+        const medLeak = byVendor.get('medium-ui')
+        expect(medLeak).toBeDefined()
+        expect(medLeak!.kind).toBe('heavy-vendor-boot-leak')
+        expect(medLeak!.estimatedBytes).toBeGreaterThanOrEqual(150_000)
+    })
+
+    it('suppresses intentionally shimmed external and internal imports via aliasedSpecifiers', () => {
+        const repoRoot = makeTempDir()
+        const edges: DepEdge[] = [
+            { from: 'remote/web/main.tsx', to: 'src/components/Message.tsx', spec: '@/components/Message', kind: 'value', line: 1 },
+            // Shimmed internal store -> must NOT traverse into src/store/app.ts or pull monaco-editor from it
+            { from: 'src/components/Message.tsx', to: 'src/store/app.ts', spec: '@/store/app', kind: 'value', line: 2 },
+            { from: 'src/store/app.ts', to: 'monaco-editor', spec: 'monaco-editor', kind: 'value', line: 1, external: true },
+            // Unshimmed forbidden store -> MUST still be flagged
+            { from: 'src/components/Message.tsx', to: 'src/store/settings.ts', spec: '@/store/settings', kind: 'value', line: 3 },
+        ]
+        const fileContents = new Map<string, string>([
+            ['src/components/Message.tsx', [
+                `import hljs from 'highlight.js/lib/common'`,
+                `import rehypeKatex from 'rehype-katex'`,
+                `import { useAppStore } from '@/store/app'`,
+                `import { useSettings } from '@/store/settings'`,
+                `export const Message = () => [hljs, rehypeKatex, useAppStore, useSettings]`,
+            ].join('\n')],
+        ])
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: [],
+            fileContents,
+            config: {
+                entryRules: [
+                    {
+                        entry: 'remote/web/main.tsx',
+                        forbiddenVendors: ['highlight.js/lib/common', 'rehype-katex'],
+                        forbiddenInternalPrefixes: ['src/store/'],
+                        aliasedSpecifiers: ['highlight.js/lib/common', 'rehype-katex', '@/store/app'],
+                    },
+                ],
+            },
+        })
+
+        // Shimmed highlight.js/lib/common, rehype-katex, @/store/app (and its transitive monaco-editor) are all suppressed;
+        // only the unshimmed src/store/settings.ts remains.
+        expect(report.vendorLeaks).toHaveLength(1)
+        expect(report.vendorLeaks[0]!.kind).toBe('forbidden-boot-import')
+        expect(report.vendorLeaks[0]!.vendor).toBe('src/store/settings.ts')
+        expect(report.vendorLeaks[0]!.culpritFile).toBe('src/components/Message.tsx')
+        expect(report.vendorLeaks[0]!.line).toBe(3)
+        expect(report.bootFiles).not.toContain('src/store/app.ts')
+    })
+
+    it('flags blocking sync I/O before startup ready marker and ignores calls after ready marker or in deferred handlers', () => {
+        const repoRoot = makeTempDir()
+        const mainTs = [
+            `import { app } from 'electron'`,
+            `import { execSync, spawnSync } from 'node:child_process'`,
+            `import { readdirSync, rmSync } from 'node:fs'`,
+            ``,
+            `function bootMain() {`,
+            `    app.whenReady().then(async () => {`,
+            `        const gitVersion = execSync('git --version')`,
+            `        const files = readdirSync('/tmp')`,
+            `        app.on('before-quit', () => {`,
+            `            rmSync('/tmp/cache', { recursive: true })`,
+            `        })`,
+            `        windows.restore()`,
+            `        execSync('echo after-ready-is-ok')`,
+            `        spawnSync('ls')`,
+            `    })`,
+            `}`,
+            `bootMain()`,
+        ].join('\n')
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: [],
+            fileContents: new Map([['electron/main.ts', mainTs]]),
+            config: {
+                startupEntries: [
+                    { entry: 'electron/main.ts', readyMarkers: ['restore', 'createWindow'] },
+                ],
+            },
+        })
+
+        expect(report.startupWaterfalls).toHaveLength(2)
+        expect(report.startupWaterfalls[0]).toMatchObject({
+            kind: 'sync-io-before-ready',
+            file: 'electron/main.ts',
+            line: 7,
+        })
+        expect(report.startupWaterfalls[0]!.detail).toContain('execSync')
+        expect(report.startupWaterfalls[1]).toMatchObject({
+            kind: 'sync-io-before-ready',
+            file: 'electron/main.ts',
+            line: 8,
+        })
+        expect(report.startupWaterfalls[1]!.detail).toContain('readdirSync')
+    })
+
+    it('flags independent consecutive awaits before ready marker while skipping dependent awaits and same-receiver calls', () => {
+        const repoRoot = makeTempDir()
+        const startupA = [
+            `async function main() {`,
+            `    const cfg = await loadConfig()`,
+            `    const theme = await loadTheme()`,
+            `    createWindow(cfg, theme)`,
+            `    await postBootA()`,
+            `    await postBootB()`,
+            `}`,
+        ].join('\n')
+
+        const startupDependent = [
+            `async function start() {`,
+            `    const token = await login()`,
+            `    const { userId } = await fetchProfile(token)`,
+            `    await loadPreferences({ userId })`,
+            `    createWindow()`,
+            `}`,
+        ].join('\n')
+
+        const startupSameReceiver = [
+            `app.on('ready', async () => {`,
+            `    await api.init()`,
+            `    await api.start().catch(() => {})`,
+            `    createWindow()`,
+            `})`,
+        ].join('\n')
+
+        const startupPromiseAllThenUse = [
+            `app.whenReady().then(async () => {`,
+            `    await Promise.all([db.connect(), cache.connect()])`,
+            `    await db.migrate()`,
+            `    createWindow()`,
+            `})`,
+        ].join('\n')
+
+        const startupNoMarker = [
+            `async function init() {`,
+            `    execSync('whoami')`,
+            `    await a()`,
+            `    await b()`,
+            `}`,
+        ].join('\n')
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: [],
+            fileContents: new Map([
+                ['src/startupA.ts', startupA],
+                ['src/startupDependent.ts', startupDependent],
+                ['src/startupSameReceiver.ts', startupSameReceiver],
+                ['src/startupPromiseAllThenUse.ts', startupPromiseAllThenUse],
+                ['src/startupNoMarker.ts', startupNoMarker],
+            ]),
+            config: {
+                startupEntries: [
+                    { entry: 'src/startupA.ts', readyMarkers: ['createWindow'] },
+                    { entry: 'src/startupDependent.ts', readyMarkers: ['createWindow'] },
+                    { entry: 'src/startupSameReceiver.ts', readyMarkers: ['createWindow'] },
+                    { entry: 'src/startupPromiseAllThenUse.ts', readyMarkers: ['createWindow'] },
+                    { entry: 'src/startupNoMarker.ts', readyMarkers: ['createWindow'] },
+                ],
+            },
+        })
+
+        expect(report.startupWaterfalls).toHaveLength(1)
+        expect(report.startupWaterfalls[0]).toMatchObject({
+            kind: 'serial-await-waterfall',
+            file: 'src/startupA.ts',
+            line: 2,
+        })
+        expect(report.startupWaterfalls[0]!.detail).toContain('2 consecutive independent awaits')
+        expect(report.startupWaterfalls[0]!.detail).toContain('lines 2-3')
+    })
 })

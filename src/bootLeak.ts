@@ -1,12 +1,16 @@
-// Boot-Graph Heavy Vendor Leak & Lazy Barrel Analyzer.
+// Boot-Graph Heavy Vendor Leak, Entry Budgets, Lazy Barrel & Startup Waterfall Analyzer.
 //
-// Detects two high-impact SPA cold-start bundle regressions from the static
-// module dependency graph:
+// Detects high-impact cold-start regressions from the static dependency graph & AST:
 //   1. heavy-vendor-boot-leak: a heavy external vendor is statically reachable
-//      from an SPA boot entry via `value` / `reexport` edges (not code-split).
-//   2. lazy-barrel-static-leak: a lazy barrel file (e.g. `lazy.ts`) reachable
+//      from a boot entry via `value` / `reexport` edges (not code-split).
+//   2. forbidden-boot-import: an entry-specific forbidden external package/subpath
+//      or forbidden internal path prefix is statically reachable from a boot entry.
+//   3. lazy-barrel-static-leak: a lazy barrel file (e.g. `lazy.ts`) reachable
 //      at boot statically re-exports a target module that pulls heavy vendors
 //      or a large dialog/modal/drawer overlay into the initial bundle.
+//   4. startupWaterfalls (`sync-io-before-ready`, `serial-await-waterfall`):
+//      blocking sync Node APIs or independent consecutive `await` waterfalls
+//      before a startup ready marker in Main/Node entrypoints.
 import * as fs from 'node:fs'
 import { builtinModules } from 'node:module'
 import * as path from 'node:path'
@@ -117,6 +121,28 @@ const RUNTIME_ASSET_EXT_RE = /\.(?:[cm]?js|wasm)$/i
 const NON_ESM_BUILD_FILE_RE = /(?:\.cjs$|\.(?:cjs|umd|iife)\.)/i
 const STATIC_ASSET_IMPORT_RE = /\.(?:css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot)(?:\?.*)?$/i
 
+export interface BootEntryRule {
+    /** Repo-relative entry file (e.g. 'remote/web/main.tsx'). */
+    entry: string
+    /** Optional per-entry heavy vendor byte threshold override (e.g. 120_000 for mobile PWA). */
+    heavyVendorBytes?: number
+    /** Additional allowed vendors specific to this entry. */
+    allowedBootVendors?: readonly string[]
+    /** Forbidden internal path prefixes reachable statically from this entry (e.g. ['src/store/'] for mobile web). */
+    forbiddenInternalPrefixes?: readonly string[]
+    /** Forbidden external package/subpath patterns (e.g. ['highlight.js/lib/common', 'rehype-katex', 'katex']). Exact package or subpath prefix match. */
+    forbiddenVendors?: readonly string[]
+    /** Optional aliased specifiers intentionally shimmed by the bundler for this entry (e.g. ['highlight.js/lib/common', '@/store/app']). */
+    aliasedSpecifiers?: readonly string[]
+}
+
+export interface StartupEntrySpec {
+    /** Repo-relative startup entry file (e.g. 'electron/main.ts'). */
+    entry: string
+    /** Function/method call names marking when UI/server is ready (e.g. ['createWindow', 'restore', 'listen']). */
+    readyMarkers?: readonly string[]
+}
+
 export interface BootLeakConfig {
     /** Explicit SPA boot entry files relative to repo root (e.g. ['src/main.tsx']). If omitted, auto-discovered from `isSpaEntry` files. */
     bootEntries?: readonly string[]
@@ -128,19 +154,27 @@ export interface BootLeakConfig {
     heavyVendorBytes?: number
     /** Regex identifying lazy barrel files (default: /(?:^|\/)lazy\.[cm]?tsx?$/). */
     lazyBarrelPattern?: RegExp
+    /** Per-entry boot budgets, allow-lists, forbidden imports, and bundler alias shims. */
+    entryRules?: readonly BootEntryRule[]
+    /** Main/Node startup entrypoints to scan for sync I/O and serial await waterfalls before ready markers. */
+    startupEntries?: readonly StartupEntrySpec[]
 }
 
+export type BootVendorLeakKind = 'heavy-vendor-boot-leak' | 'forbidden-boot-import'
+
 export interface BootVendorLeak {
-    kind: 'heavy-vendor-boot-leak'
+    kind: BootVendorLeakKind
     entry: string
     vendor: string
     estimatedBytes: number
     culpritFile: string
     line: number
-    chain: string[] // [entry, ..., culpritFile]
+    chain: string[] // [entry, ..., culpritFile] (or [entry, ..., culpritFile, forbiddenInternalFile])
     detail: string
     fix: string
 }
+
+export type BootLeakFinding = BootVendorLeak
 
 export interface LazyBarrelLeak {
     kind: 'lazy-barrel-static-leak'
@@ -155,12 +189,56 @@ export interface LazyBarrelLeak {
     fix: string
 }
 
+export type StartupWaterfallKind = 'sync-io-before-ready' | 'serial-await-waterfall'
+
+export interface StartupWaterfallFinding {
+    kind: StartupWaterfallKind
+    file: string
+    line: number
+    detail: string
+    fix: string
+}
+
 export interface BootLeakReport {
     bootEntries: string[]
     bootFileCount: number
     bootFiles: string[]
     vendorLeaks: BootVendorLeak[]
     lazyBarrelLeaks: LazyBarrelLeak[]
+    startupWaterfalls: StartupWaterfallFinding[]
+}
+
+export const EMPTY_BOOT_LEAK_REPORT: BootLeakReport = {
+    bootEntries: [],
+    bootFileCount: 0,
+    bootFiles: [],
+    vendorLeaks: [],
+    lazyBarrelLeaks: [],
+    startupWaterfalls: [],
+}
+
+const DEFAULT_STARTUP_READY_MARKERS: readonly string[] = [
+    'createWindow',
+    'restore',
+    'listen',
+    'show',
+]
+
+const BLOCKING_SYNC_IO_APIS: ReadonlySet<string> = new Set([
+    'execSync',
+    'execFileSync',
+    'spawnSync',
+    'readdirSync',
+    'rmSync',
+    'cpSync',
+])
+
+const STARTUP_FUNCTION_NAME_RE = /^(?:main|start|boot|init|bootstrap|startup)(?:[A-Z_].*)?$/
+
+interface InternalEdgeTarget {
+    to: string
+    spec: string
+    line: number
 }
 
 interface ExternalImportSite {
@@ -555,25 +633,114 @@ function parseStaticReexports(filePath: string, sourceText: string): StaticReexp
     return decls
 }
 
-function bfsReachable(
+function normalizeSlashPath(p: string): string {
+    return p.replace(/\\/g, '/')
+}
+
+function matchesSpecifierPattern(spec: string, pattern: string): boolean {
+    const cleanSpec = spec.split('?', 1)[0]!
+    const pat = pattern.trim()
+    if (!pat) return false
+    if (pat.endsWith('/*')) {
+        return cleanSpec.startsWith(pat.slice(0, -1))
+    }
+    if (pat.endsWith('/')) {
+        return cleanSpec.startsWith(pat)
+    }
+    return cleanSpec === pat || cleanSpec.startsWith(`${pat}/`)
+}
+
+function findMatchingSpecifierPattern(spec: string, patterns: readonly string[]): string | undefined {
+    for (const pat of patterns) {
+        if (matchesSpecifierPattern(spec, pat)) return pat
+    }
+    return undefined
+}
+
+function findMatchingPathPrefix(filePath: string, prefixes: readonly string[]): string | undefined {
+    const normFile = normalizeSlashPath(filePath)
+    for (const raw of prefixes) {
+        const pat = normalizeSlashPath(raw.trim())
+        if (!pat) continue
+        if (pat.endsWith('/*')) {
+            if (normFile.startsWith(pat.slice(0, -1))) return raw
+        }
+        else if (pat.endsWith('/')) {
+            if (normFile.startsWith(pat)) return raw
+        }
+        else if (normFile === pat || normFile.startsWith(`${pat}/`)) {
+            return raw
+        }
+    }
+    return undefined
+}
+
+interface MergedEntryRule {
+    entry: string
+    heavyVendorBytes?: number
+    allowedBootVendors: string[]
+    forbiddenInternalPrefixes: string[]
+    forbiddenVendors: string[]
+    aliasedSpecifiers: string[]
+}
+
+function buildEntryRuleMap(entryRules?: readonly BootEntryRule[]): Map<string, MergedEntryRule> {
+    const map = new Map<string, MergedEntryRule>()
+    if (!entryRules) return map
+    for (const rule of entryRules) {
+        if (!rule.entry) continue
+        let merged = map.get(rule.entry)
+        if (!merged) {
+            merged = {
+                entry: rule.entry,
+                heavyVendorBytes: rule.heavyVendorBytes,
+                allowedBootVendors: [],
+                forbiddenInternalPrefixes: [],
+                forbiddenVendors: [],
+                aliasedSpecifiers: [],
+            }
+            map.set(rule.entry, merged)
+        }
+        else if (rule.heavyVendorBytes !== undefined) {
+            merged.heavyVendorBytes = rule.heavyVendorBytes
+        }
+        if (rule.allowedBootVendors) merged.allowedBootVendors.push(...rule.allowedBootVendors)
+        if (rule.forbiddenInternalPrefixes) merged.forbiddenInternalPrefixes.push(...rule.forbiddenInternalPrefixes)
+        if (rule.forbiddenVendors) merged.forbiddenVendors.push(...rule.forbiddenVendors)
+        if (rule.aliasedSpecifiers) merged.aliasedSpecifiers.push(...rule.aliasedSpecifiers)
+    }
+    return map
+}
+
+function bfsReachableForEntry(
     start: string,
-    adj: ReadonlyMap<string, readonly string[]>,
-): { order: string[], parent: Map<string, string | null> } {
+    adj: ReadonlyMap<string, readonly InternalEdgeTarget[]>,
+    aliasedSpecifiers: readonly string[],
+): {
+    order: string[]
+    parent: Map<string, string | null>
+    parentEdge: Map<string, InternalEdgeTarget | null>
+} {
     const parent = new Map<string, string | null>([[start, null]])
+    const parentEdge = new Map<string, InternalEdgeTarget | null>([[start, null]])
     const order: string[] = [start]
 
     for (let head = 0; head < order.length; head++) {
         const cur = order[head]!
-        const nexts = adj.get(cur)
-        if (!nexts) continue
-        for (const next of nexts) {
-            if (parent.has(next)) continue
-            parent.set(next, cur)
-            order.push(next)
+        const edgesFromCur = adj.get(cur)
+        if (!edgesFromCur) continue
+        for (const edge of edgesFromCur) {
+            if (aliasedSpecifiers.length > 0 && edge.spec && findMatchingSpecifierPattern(edge.spec, aliasedSpecifiers)) {
+                continue
+            }
+            if (parent.has(edge.to)) continue
+            parent.set(edge.to, cur)
+            parentEdge.set(edge.to, edge)
+            order.push(edge.to)
         }
     }
 
-    return { order, parent }
+    return { order, parent, parentEdge }
 }
 
 function buildChain(target: string, parent: ReadonlyMap<string, string | null>): string[] {
@@ -596,6 +763,574 @@ function stripStatefulFlags(re: RegExp): RegExp {
     return flags === re.flags ? re : new RegExp(re.source, flags)
 }
 
+// ============================================================================
+// Startup Critical-Path Waterfall Analyzer (Main / Node Entrypoints)
+// ============================================================================
+
+interface StartupBlockCandidate {
+    node: ts.Node
+    statements: readonly ts.Statement[]
+}
+
+interface AwaitStmtInfo {
+    line: number
+    boundIds: Set<string>
+    referencedIds: Set<string>
+    receivers: Set<string>
+    isLifecycleGate: boolean
+}
+
+function unwrapExpr(expr: ts.Expression): ts.Expression {
+    let cur = expr
+    while (
+        ts.isParenthesizedExpression(cur)
+        || ts.isNonNullExpression(cur)
+        || ts.isAsExpression(cur)
+        || ts.isSatisfiesExpression(cur)
+    ) {
+        cur = cur.expression
+    }
+    return cur
+}
+
+function getCallNames(call: ts.CallExpression): { shortName: string | null, fullName: string | null } {
+    const expr = unwrapExpr(call.expression)
+    if (ts.isIdentifier(expr)) {
+        return { shortName: expr.text, fullName: expr.text }
+    }
+    if (ts.isPropertyAccessExpression(expr)) {
+        const shortName = expr.name.text
+        const base = extractReceiverChain(expr.expression)
+        return { shortName, fullName: base ? `${base}.${shortName}` : shortName }
+    }
+    return { shortName: null, fullName: null }
+}
+
+function extractReceiverChain(expr: ts.Expression): string | null {
+    const cur = unwrapExpr(expr)
+    if (ts.isIdentifier(cur)) return cur.text
+    if (cur.kind === ts.SyntaxKind.ThisKeyword) return 'this'
+    if (ts.isPropertyAccessExpression(cur)) {
+        const base = extractReceiverChain(cur.expression)
+        return base ? `${base}.${cur.name.text}` : cur.name.text
+    }
+    if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+        return extractReceiverChain(cur.expression)
+    }
+    return null
+}
+
+function unwrapPromiseCombinators(expr: ts.Expression): ts.Expression {
+    let cur = unwrapExpr(expr)
+    while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+        const method = cur.expression.name.text
+        if (method === 'then' || method === 'catch' || method === 'finally') {
+            cur = unwrapExpr(cur.expression.expression)
+            continue
+        }
+        break
+    }
+    return cur
+}
+
+function extractAwaitedReceivers(expr: ts.Expression, out: Set<string>): void {
+    const cur = unwrapPromiseCombinators(expr)
+    if (!ts.isCallExpression(cur)) return
+
+    const callee = unwrapExpr(cur.expression)
+    if (ts.isPropertyAccessExpression(callee)) {
+        const obj = unwrapExpr(callee.expression)
+        const method = callee.name.text
+        if (
+            ts.isIdentifier(obj)
+            && obj.text === 'Promise'
+            && (method === 'all' || method === 'allSettled' || method === 'race' || method === 'any')
+        ) {
+            const firstArg = cur.arguments[0]
+            if (firstArg && ts.isArrayLiteralExpression(firstArg)) {
+                for (const el of firstArg.elements) {
+                    if (ts.isSpreadElement(el)) {
+                        extractAwaitedReceivers(el.expression, out)
+                    }
+                    else {
+                        extractAwaitedReceivers(el, out)
+                    }
+                }
+            }
+            return
+        }
+
+        const receiver = extractReceiverChain(obj)
+        if (receiver) out.add(receiver)
+    }
+}
+
+function isLifecycleGateAwait(expr: ts.Expression): boolean {
+    const cur = unwrapPromiseCombinators(expr)
+    if (!ts.isCallExpression(cur)) return false
+    const { shortName } = getCallNames(cur)
+    return shortName === 'whenReady'
+}
+
+function collectBindingIdentifiers(name: ts.BindingName, out: Set<string>): void {
+    if (ts.isIdentifier(name)) {
+        out.add(name.text)
+        return
+    }
+    if (ts.isObjectBindingPattern(name)) {
+        for (const el of name.elements) {
+            collectBindingIdentifiers(el.name, out)
+        }
+        return
+    }
+    if (ts.isArrayBindingPattern(name)) {
+        for (const el of name.elements) {
+            if (ts.isBindingElement(el)) {
+                collectBindingIdentifiers(el.name, out)
+            }
+        }
+    }
+}
+
+function collectAssignmentTargetIdentifiers(lhs: ts.Expression, out: Set<string>): void {
+    const cur = unwrapExpr(lhs)
+    if (ts.isIdentifier(cur)) {
+        out.add(cur.text)
+        return
+    }
+    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+        let root: ts.Expression = cur.expression
+        while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+            root = root.expression
+        }
+        const unwrapped = unwrapExpr(root)
+        if (ts.isIdentifier(unwrapped)) out.add(unwrapped.text)
+        return
+    }
+    if (ts.isObjectLiteralExpression(cur)) {
+        for (const prop of cur.properties) {
+            if (ts.isShorthandPropertyAssignment(prop)) {
+                out.add(prop.name.text)
+            }
+            else if (ts.isPropertyAssignment(prop)) {
+                collectAssignmentTargetIdentifiers(prop.initializer, out)
+            }
+            else if (ts.isSpreadAssignment(prop)) {
+                collectAssignmentTargetIdentifiers(prop.expression, out)
+            }
+        }
+        return
+    }
+    if (ts.isArrayLiteralExpression(cur)) {
+        for (const el of cur.elements) {
+            if (ts.isSpreadElement(el)) {
+                collectAssignmentTargetIdentifiers(el.expression, out)
+            }
+            else if (!ts.isOmittedExpression(el)) {
+                collectAssignmentTargetIdentifiers(el, out)
+            }
+        }
+    }
+}
+
+function isAssignmentOperator(kind: ts.SyntaxKind): boolean {
+    return kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
+}
+
+function collectReferencedIdentifiers(node: ts.Node, out: Set<string>, shadowed: ReadonlySet<string> = new Set()): void {
+    if (ts.isTypeNode(node)) return
+
+    if (ts.isFunctionLike(node)) {
+        const innerShadowed = new Set(shadowed)
+        if ('name' in node && node.name && ts.isIdentifier(node.name)) {
+            innerShadowed.add(node.name.text)
+        }
+        for (const param of node.parameters) {
+            if (param.initializer) {
+                collectReferencedIdentifiers(param.initializer, out, innerShadowed)
+            }
+            collectBindingIdentifiers(param.name, innerShadowed)
+        }
+        if ('body' in node && node.body) {
+            collectReferencedIdentifiers(node.body, out, innerShadowed)
+        }
+        return
+    }
+
+    if (ts.isVariableDeclaration(node)) {
+        if (node.initializer) {
+            collectReferencedIdentifiers(node.initializer, out, shadowed)
+        }
+        // Only default-value initializers inside destructuring patterns reference identifiers.
+        const visitBindingDefaults = (binding: ts.BindingName) => {
+            if (ts.isObjectBindingPattern(binding)) {
+                for (const el of binding.elements) {
+                    if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) {
+                        collectReferencedIdentifiers(el.propertyName.expression, out, shadowed)
+                    }
+                    if (el.initializer) {
+                        collectReferencedIdentifiers(el.initializer, out, shadowed)
+                    }
+                    visitBindingDefaults(el.name)
+                }
+            }
+            else if (ts.isArrayBindingPattern(binding)) {
+                for (const el of binding.elements) {
+                    if (ts.isBindingElement(el)) {
+                        if (el.initializer) {
+                            collectReferencedIdentifiers(el.initializer, out, shadowed)
+                        }
+                        visitBindingDefaults(el.name)
+                    }
+                }
+            }
+        }
+        visitBindingDefaults(node.name)
+        return
+    }
+
+    if (ts.isPropertyAccessExpression(node)) {
+        collectReferencedIdentifiers(node.expression, out, shadowed)
+        return
+    }
+
+    if (ts.isPropertyAssignment(node)) {
+        if (ts.isComputedPropertyName(node.name)) {
+            collectReferencedIdentifiers(node.name.expression, out, shadowed)
+        }
+        collectReferencedIdentifiers(node.initializer, out, shadowed)
+        return
+    }
+
+    if (ts.isShorthandPropertyAssignment(node)) {
+        if (!shadowed.has(node.name.text)) out.add(node.name.text)
+        if (node.objectAssignmentInitializer) {
+            collectReferencedIdentifiers(node.objectAssignmentInitializer, out, shadowed)
+        }
+        return
+    }
+
+    if (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
+        if (ts.isComputedPropertyName(node.name)) {
+            collectReferencedIdentifiers(node.name.expression, out, shadowed)
+        }
+        const innerShadowed = new Set(shadowed)
+        for (const param of node.parameters) {
+            if (param.initializer) collectReferencedIdentifiers(param.initializer, out, innerShadowed)
+            collectBindingIdentifiers(param.name, innerShadowed)
+        }
+        if (node.body) collectReferencedIdentifiers(node.body, out, innerShadowed)
+        return
+    }
+
+    if (ts.isIdentifier(node)) {
+        if (!shadowed.has(node.text)) out.add(node.text)
+        return
+    }
+
+    ts.forEachChild(node, child => collectReferencedIdentifiers(child, out, shadowed))
+}
+
+function inspectAwaitStatement(stmt: ts.Statement, sf: ts.SourceFile): AwaitStmtInfo | null {
+    if (!ts.isVariableStatement(stmt) && !ts.isExpressionStatement(stmt)) return null
+
+    const awaits: ts.AwaitExpression[] = []
+    const findDirectAwaits = (node: ts.Node) => {
+        if (ts.isFunctionLike(node) || ts.isClassLike(node)) return
+        if (ts.isAwaitExpression(node)) {
+            awaits.push(node)
+        }
+        ts.forEachChild(node, findDirectAwaits)
+    }
+    findDirectAwaits(stmt)
+    if (awaits.length === 0) return null
+
+    const boundIds = new Set<string>()
+    if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+            collectBindingIdentifiers(decl.name, boundIds)
+        }
+    }
+    else if (ts.isExpressionStatement(stmt)) {
+        const expr = unwrapExpr(stmt.expression)
+        if (ts.isBinaryExpression(expr) && isAssignmentOperator(expr.operatorToken.kind)) {
+            collectAssignmentTargetIdentifiers(expr.left, boundIds)
+        }
+    }
+
+    const referencedIds = new Set<string>()
+    collectReferencedIdentifiers(stmt, referencedIds)
+
+    const receivers = new Set<string>()
+    let isLifecycleGate = awaits.length === 1 && isLifecycleGateAwait(awaits[0]!.expression)
+    for (const aw of awaits) {
+        extractAwaitedReceivers(aw.expression, receivers)
+        if (!isLifecycleGateAwait(aw.expression)) {
+            isLifecycleGate = false
+        }
+    }
+
+    const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1
+    return { line, boundIds, referencedIds, receivers, isLifecycleGate }
+}
+
+function findDirectReadyMarker(
+    stmt: ts.Statement,
+    markers: ReadonlySet<string>,
+    sf: ts.SourceFile,
+): { name: string, line: number } | null {
+    let found: { name: string, line: number } | null = null
+    const walk = (node: ts.Node) => {
+        if (found) return
+        if (ts.isFunctionLike(node) || ts.isClassLike(node)) return
+        if (ts.isCallExpression(node)) {
+            const { shortName, fullName } = getCallNames(node)
+            if ((shortName && markers.has(shortName)) || (fullName && markers.has(fullName))) {
+                found = {
+                    name: fullName ?? shortName!,
+                    line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+                }
+                return
+            }
+        }
+        ts.forEachChild(node, walk)
+    }
+    walk(stmt)
+    return found
+}
+
+function collectBlockingSyncIoCalls(
+    stmt: ts.Statement,
+    sf: ts.SourceFile,
+    out: Array<{ api: string, line: number }>,
+): void {
+    const walk = (node: ts.Node) => {
+        if (ts.isFunctionLike(node) || ts.isClassLike(node)) return
+        if (ts.isCallExpression(node)) {
+            const { shortName } = getCallNames(node)
+            if (shortName && BLOCKING_SYNC_IO_APIS.has(shortName)) {
+                out.push({
+                    api: shortName,
+                    line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+                })
+            }
+        }
+        ts.forEachChild(node, walk)
+    }
+    walk(stmt)
+}
+
+function collectStartupBlocks(sf: ts.SourceFile): StartupBlockCandidate[] {
+    const namedBlocks = new Map<string, ts.Block>()
+    const registerNamedBlocks = (node: ts.Node) => {
+        if (ts.isFunctionDeclaration(node) && node.name && node.body) {
+            if (!namedBlocks.has(node.name.text)) namedBlocks.set(node.name.text, node.body)
+        }
+        else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+            const init = unwrapExpr(node.initializer)
+            if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && ts.isBlock(init.body)) {
+                if (!namedBlocks.has(node.name.text)) namedBlocks.set(node.name.text, init.body)
+            }
+        }
+        ts.forEachChild(node, registerNamedBlocks)
+    }
+    registerNamedBlocks(sf)
+
+    const blocks: StartupBlockCandidate[] = []
+    const seenNodes = new Set<ts.Node>()
+    const addBlock = (node: ts.Node, statements: readonly ts.Statement[]) => {
+        if (seenNodes.has(node)) return
+        seenNodes.add(node)
+        blocks.push({ node, statements })
+    }
+
+    const resolveCallbackBlock = (arg: ts.Expression | undefined): ts.Block | null => {
+        if (!arg) return null
+        const expr = unwrapExpr(arg)
+        if ((ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) && ts.isBlock(expr.body)) {
+            return expr.body
+        }
+        if (ts.isIdentifier(expr)) {
+            return namedBlocks.get(expr.text) ?? null
+        }
+        return null
+    }
+
+    // 1. Top-level file statements & top-level startup functions / IIFEs.
+    addBlock(sf, sf.statements)
+    for (const stmt of sf.statements) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && STARTUP_FUNCTION_NAME_RE.test(stmt.name.text)) {
+            addBlock(stmt.body, stmt.body.statements)
+        }
+        else if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+                if (ts.isIdentifier(decl.name) && STARTUP_FUNCTION_NAME_RE.test(decl.name.text) && decl.initializer) {
+                    const init = unwrapExpr(decl.initializer)
+                    if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && ts.isBlock(init.body)) {
+                        addBlock(init.body, init.body.statements)
+                    }
+                }
+            }
+        }
+        else if (ts.isExpressionStatement(stmt)) {
+            let expr = unwrapExpr(stmt.expression)
+            if (ts.isVoidExpression(expr)) expr = unwrapExpr(expr.expression)
+            if (ts.isCallExpression(expr)) {
+                const callee = unwrapExpr(expr.expression)
+                if ((ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) && ts.isBlock(callee.body)) {
+                    addBlock(callee.body, callee.body.statements)
+                }
+            }
+        }
+    }
+
+    // 2. Startup lifecycle callbacks anywhere in the file:
+    //    `app.whenReady().then(cb)` and `app.on('ready', cb)` / `app.once('ready', cb)`.
+    const walkLifecycle = (node: ts.Node) => {
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+            const method = node.expression.name.text
+            if (method === 'then') {
+                const target = unwrapExpr(node.expression.expression)
+                if (ts.isCallExpression(target) && ts.isPropertyAccessExpression(target.expression) && target.expression.name.text === 'whenReady') {
+                    const cbBlock = resolveCallbackBlock(node.arguments[0])
+                    if (cbBlock) addBlock(cbBlock, cbBlock.statements)
+                }
+            }
+            else if (method === 'on' || method === 'once') {
+                const firstArg = node.arguments[0]
+                if (firstArg && ts.isStringLiteral(firstArg) && firstArg.text === 'ready') {
+                    const cbBlock = resolveCallbackBlock(node.arguments[1])
+                    if (cbBlock) addBlock(cbBlock, cbBlock.statements)
+                }
+            }
+        }
+        ts.forEachChild(node, walkLifecycle)
+    }
+    walkLifecycle(sf)
+
+    return blocks
+}
+
+function setsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+    if (a.size === 0 || b.size === 0) return false
+    const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a]
+    for (const item of smaller) {
+        if (larger.has(item)) return true
+    }
+    return false
+}
+
+export function analyzeStartupWaterfalls(params: {
+    repoRoot: string
+    startupEntries: readonly StartupEntrySpec[]
+    fileContents?: ReadonlyMap<string, string>
+    diskSourceCache?: Map<string, string | null>
+}): StartupWaterfallFinding[] {
+    const { repoRoot, startupEntries, fileContents } = params
+    const diskSourceCache = params.diskSourceCache ?? new Map<string, string | null>()
+    const findings: StartupWaterfallFinding[] = []
+
+    for (const spec of startupEntries) {
+        if (!spec.entry) continue
+        const sourceText = readSourceText(repoRoot, spec.entry, fileContents, diskSourceCache)
+        if (sourceText === undefined) continue
+
+        const markers = new Set(
+            spec.readyMarkers && spec.readyMarkers.length > 0
+                ? spec.readyMarkers
+                : DEFAULT_STARTUP_READY_MARKERS,
+        )
+        const sf = ts.createSourceFile(spec.entry, sourceText, ts.ScriptTarget.Latest, true, getScriptKind(spec.entry))
+        const blocks = collectStartupBlocks(sf)
+
+        for (const block of blocks) {
+            let readyIdx = -1
+            let readyMarker: { name: string, line: number } | null = null
+            for (let i = 0; i < block.statements.length; i++) {
+                const hit = findDirectReadyMarker(block.statements[i]!, markers, sf)
+                if (hit) {
+                    readyIdx = i
+                    readyMarker = hit
+                    break
+                }
+            }
+
+            // Skip blocks where no readyMarker was found rather than guessing.
+            if (readyIdx <= 0 || !readyMarker) continue
+
+            const preReadyStmts = block.statements.slice(0, readyIdx)
+
+            // 1. Blocking sync I/O before ready marker.
+            const syncCalls: Array<{ api: string, line: number }> = []
+            for (const stmt of preReadyStmts) {
+                collectBlockingSyncIoCalls(stmt, sf, syncCalls)
+            }
+            for (const call of syncCalls) {
+                findings.push({
+                    kind: 'sync-io-before-ready',
+                    file: spec.entry,
+                    line: call.line,
+                    detail: `Blocking synchronous API "${call.api}()" runs before startup ready marker "${readyMarker.name}()" (line ${readyMarker.line})`,
+                    fix: `Replace "${call.api}()" with its async equivalent or defer it until after "${readyMarker.name}()".`,
+                })
+            }
+
+            // 2. Serial await waterfall before ready marker (>= 2 consecutive independent awaits).
+            let run: AwaitStmtInfo[] = []
+            let runBound = new Set<string>()
+            let runReceivers = new Set<string>()
+
+            const flushRun = () => {
+                if (run.length >= 2) {
+                    const first = run[0]!
+                    const last = run[run.length - 1]!
+                    const lineSpan = first.line === last.line ? `line ${first.line}` : `lines ${first.line}-${last.line}`
+                    findings.push({
+                        kind: 'serial-await-waterfall',
+                        file: spec.entry,
+                        line: first.line,
+                        detail: `${run.length} consecutive independent awaits (${lineSpan}) run serially before startup ready marker "${readyMarker!.name}()" (line ${readyMarker!.line})`,
+                        fix: `Run independent startup awaits (${lineSpan}) concurrently with Promise.all([...]) before "${readyMarker!.name}()".`,
+                    })
+                }
+                run = []
+                runBound = new Set()
+                runReceivers = new Set()
+            }
+
+            for (const stmt of preReadyStmts) {
+                const info = inspectAwaitStatement(stmt, sf)
+                if (!info || info.isLifecycleGate) {
+                    flushRun()
+                    continue
+                }
+
+                const dependsOnRun = run.length > 0 && (
+                    setsOverlap(info.referencedIds, runBound)
+                    || setsOverlap(info.receivers, runReceivers)
+                )
+
+                if (dependsOnRun) {
+                    flushRun()
+                }
+
+                run.push(info)
+                for (const id of info.boundIds) runBound.add(id)
+                for (const recv of info.receivers) runReceivers.add(recv)
+            }
+            flushRun()
+        }
+    }
+
+    findings.sort((a, b) =>
+        a.file.localeCompare(b.file)
+        || a.line - b.line
+        || a.kind.localeCompare(b.kind),
+    )
+
+    return findings
+}
+
 export function analyzeBootLeaks(params: {
     repoRoot: string
     edges: readonly DepEdge[]
@@ -605,10 +1340,21 @@ export function analyzeBootLeaks(params: {
 }): BootLeakReport {
     const { repoRoot, edges, spaEntries, fileContents, config } = params
 
-    const rawEntries = config?.bootEntries && config.bootEntries.length > 0
+    const diskSourceCache = new Map<string, string | null>()
+    const startupWaterfalls = config?.startupEntries && config.startupEntries.length > 0
+        ? analyzeStartupWaterfalls({
+            repoRoot,
+            startupEntries: config.startupEntries,
+            fileContents,
+            diskSourceCache,
+        })
+        : []
+
+    const baseEntries = config?.bootEntries && config.bootEntries.length > 0
         ? config.bootEntries
         : spaEntries
-    const bootEntries = [...new Set(rawEntries)]
+    const entryRuleMap = buildEntryRuleMap(config?.entryRules)
+    const bootEntries = [...new Set([...baseEntries, ...entryRuleMap.keys()])]
 
     if (bootEntries.length === 0) {
         return {
@@ -617,17 +1363,17 @@ export function analyzeBootLeaks(params: {
             bootFiles: [],
             vendorLeaks: [],
             lazyBarrelLeaks: [],
+            startupWaterfalls,
         }
     }
 
     const threshold = config?.heavyVendorBytes ?? DEFAULT_HEAVY_VENDOR_BYTES
     const lazyBarrelPattern = stripStatefulFlags(config?.lazyBarrelPattern ?? DEFAULT_LAZY_BARREL_PATTERN)
-    const userAllowed = parseVendorMatchers(config?.allowedBootVendors)
     const userHeavy = new Set(config?.heavyVendors ?? [])
     const allHeavy = new Set<string>([...DEFAULT_HEAVY_VENDORS, ...userHeavy])
 
-    // 1. Build static runtime internal adjacency map, reexport index, and external import map.
-    const internalAdjSet = new Map<string, Set<string>>()
+    // 1. Build static runtime internal edge map, reexport index, and external import map (keyed by raw spec).
+    const internalEdgeDedup = new Map<string, Map<string, InternalEdgeTarget>>()
     const internalEdgeSpecsByFile = new Map<string, Set<string>>()
     const reexportEdgesByFile = new Map<string, DepEdge[]>()
     const externalByFile = new Map<string, Map<string, ExternalImportSite>>()
@@ -654,19 +1400,23 @@ export function analyzeBootLeaks(params: {
                 perFile = new Map()
                 externalByFile.set(edge.from, perFile)
             }
-            const existing = perFile.get(pkg)
+            const existing = perFile.get(rawSpec)
             if (!existing || edge.line < existing.line) {
-                perFile.set(pkg, { pkg, spec: edge.spec || edge.to, line: edge.line })
+                perFile.set(rawSpec, { pkg, spec: rawSpec, line: edge.line })
             }
             continue
         }
 
-        let neighbors = internalAdjSet.get(edge.from)
-        if (!neighbors) {
-            neighbors = new Set()
-            internalAdjSet.set(edge.from, neighbors)
+        let perFrom = internalEdgeDedup.get(edge.from)
+        if (!perFrom) {
+            perFrom = new Map()
+            internalEdgeDedup.set(edge.from, perFrom)
         }
-        neighbors.add(edge.to)
+        const edgeKey = `${edge.to}\0${edge.spec ?? ''}`
+        const existingEdge = perFrom.get(edgeKey)
+        if (!existingEdge || edge.line < existingEdge.line) {
+            perFrom.set(edgeKey, { to: edge.to, spec: edge.spec ?? '', line: edge.line })
+        }
 
         if (edge.kind === 'reexport') {
             let list = reexportEdgesByFile.get(edge.from)
@@ -678,46 +1428,55 @@ export function analyzeBootLeaks(params: {
         }
     }
 
-    // Sort adjacency lists for deterministic shortest paths.
-    const internalAdj = new Map<string, string[]>()
-    for (const [from, targets] of internalAdjSet) {
-        internalAdj.set(from, [...targets].sort())
+    // Sort adjacency edge lists for deterministic shortest paths.
+    const internalEdgesByFile = new Map<string, InternalEdgeTarget[]>()
+    for (const [from, edgeMap] of internalEdgeDedup) {
+        const list = [...edgeMap.values()].sort(
+            (a, b) => a.to.localeCompare(b.to) || a.line - b.line || a.spec.localeCompare(b.spec),
+        )
+        internalEdgesByFile.set(from, list)
     }
 
     const vendorBytesCache = new Map<string, number>()
-    const vendorHeavyDecision = new Map<string, { heavy: boolean, estimatedBytes: number }>()
 
-    const inspectVendor = (pkg: string): { heavy: boolean, estimatedBytes: number } => {
-        const cached = vendorHeavyDecision.get(pkg)
-        if (cached) return cached
+    const createVendorInspector = (entryRule?: MergedEntryRule) => {
+        const entryThreshold = entryRule?.heavyVendorBytes ?? threshold
+        const allowedMatchers = parseVendorMatchers([
+            ...(config?.allowedBootVendors ?? []),
+            ...(entryRule?.allowedBootVendors ?? []),
+        ])
+        const decisionCache = new Map<string, { heavy: boolean, estimatedBytes: number }>()
 
-        // Explicit user allow-list overrides defaults and size thresholds.
-        if (matchesPatternList(pkg, userAllowed.exact, userAllowed.prefixes)) {
-            const res = { heavy: false, estimatedBytes: 0 }
-            vendorHeavyDecision.set(pkg, res)
+        return (pkg: string): { heavy: boolean, estimatedBytes: number } => {
+            const cached = decisionCache.get(pkg)
+            if (cached) return cached
+
+            // Explicit user/entry allow-list overrides defaults and size thresholds.
+            if (matchesPatternList(pkg, allowedMatchers.exact, allowedMatchers.prefixes)) {
+                const res = { heavy: false, estimatedBytes: 0 }
+                decisionCache.set(pkg, res)
+                return res
+            }
+
+            // Default framework allow-list unless user explicitly marked it as heavy.
+            if (
+                matchesPatternList(pkg, DEFAULT_ALLOWED_BOOT_VENDORS, DEFAULT_ALLOWED_BOOT_PREFIXES)
+                && !userHeavy.has(pkg)
+            ) {
+                const res = { heavy: false, estimatedBytes: 0 }
+                decisionCache.set(pkg, res)
+                return res
+            }
+
+            const estimatedBytes = estimateVendorBytes(repoRoot, pkg, vendorBytesCache)
+            const heavy = allHeavy.has(pkg) || estimatedBytes >= entryThreshold
+            const res = { heavy, estimatedBytes }
+            decisionCache.set(pkg, res)
             return res
         }
-
-        // Default framework allow-list unless user explicitly marked it as heavy.
-        if (
-            matchesPatternList(pkg, DEFAULT_ALLOWED_BOOT_VENDORS, DEFAULT_ALLOWED_BOOT_PREFIXES)
-            && !userHeavy.has(pkg)
-        ) {
-            const res = { heavy: false, estimatedBytes: 0 }
-            vendorHeavyDecision.set(pkg, res)
-            return res
-        }
-
-        const estimatedBytes = estimateVendorBytes(repoRoot, pkg, vendorBytesCache)
-        const heavy = allHeavy.has(pkg) || estimatedBytes >= threshold
-        const res = { heavy, estimatedBytes }
-        vendorHeavyDecision.set(pkg, res)
-        return res
     }
 
-    const diskSourceCache = new Map<string, string | null>()
     const lineCountCache = new Map<string, number>()
-
     const getLineCount = (relFile: string): number => {
         const cached = lineCountCache.get(relFile)
         if (cached !== undefined) return cached
@@ -742,8 +1501,8 @@ export function analyzeBootLeaks(params: {
                         externalByFile.set(file, perFile)
                     }
                     for (const site of sites) {
-                        if (!perFile.has(site.pkg)) {
-                            perFile.set(site.pkg, site)
+                        if (!perFile.has(site.spec)) {
+                            perFile.set(site.spec, site)
                         }
                     }
                 }
@@ -752,49 +1511,107 @@ export function analyzeBootLeaks(params: {
         return externalByFile.get(file)
     }
 
-    const subtreeCache = new Map<string, { subtreeFileCount: number, pulledHeavyVendors: string[] }>()
-    const inspectSubtree = (targetFile: string): { subtreeFileCount: number, pulledHeavyVendors: string[] } => {
-        const cached = subtreeCache.get(targetFile)
-        if (cached) return cached
-
-        const { order } = bfsReachable(targetFile, internalAdj)
-        const heavySet = new Set<string>()
-        for (const file of order) {
-            const extMap = getExternalImportsForFile(file)
-            if (!extMap) continue
-            for (const pkg of extMap.keys()) {
-                if (inspectVendor(pkg).heavy) {
-                    heavySet.add(pkg)
-                }
-            }
-        }
-
-        const result = {
-            subtreeFileCount: order.length,
-            pulledHeavyVendors: [...heavySet].sort(),
-        }
-        subtreeCache.set(targetFile, result)
-        return result
-    }
-
     const allBootFiles = new Set<string>()
     const vendorLeaks: BootVendorLeak[] = []
     const lazyBarrelLeaks: LazyBarrelLeak[] = []
 
     for (const entry of bootEntries) {
-        const { order, parent } = bfsReachable(entry, internalAdj)
+        const entryRule = entryRuleMap.get(entry)
+        const entryAliased = entryRule?.aliasedSpecifiers ?? []
+        const entryForbiddenVendors = entryRule?.forbiddenVendors ?? []
+        const entryForbiddenInternal = entryRule?.forbiddenInternalPrefixes ?? []
+        const inspectVendor = createVendorInspector(entryRule)
+
+        const subtreeCache = new Map<string, { subtreeFileCount: number, pulledHeavyVendors: string[] }>()
+        const inspectSubtree = (targetFile: string): { subtreeFileCount: number, pulledHeavyVendors: string[] } => {
+            const cached = subtreeCache.get(targetFile)
+            if (cached) return cached
+
+            const { order: subOrder } = bfsReachableForEntry(targetFile, internalEdgesByFile, entryAliased)
+            const heavySet = new Set<string>()
+            for (const subFile of subOrder) {
+                const extMap = getExternalImportsForFile(subFile)
+                if (!extMap) continue
+                for (const site of extMap.values()) {
+                    if (entryAliased.length > 0 && findMatchingSpecifierPattern(site.spec, entryAliased)) continue
+                    if (inspectVendor(site.pkg).heavy) {
+                        heavySet.add(site.pkg)
+                    }
+                }
+            }
+
+            const result = {
+                subtreeFileCount: subOrder.length,
+                pulledHeavyVendors: [...heavySet].sort(),
+            }
+            subtreeCache.set(targetFile, result)
+            return result
+        }
+
+        const { order, parent, parentEdge } = bfsReachableForEntry(entry, internalEdgesByFile, entryAliased)
         const reportedVendors = new Set<string>()
+        const reportedForbiddenVendors = new Set<string>()
 
         for (const file of order) {
             allBootFiles.add(file)
 
-            // 2. Heavy vendor boot leak detection (BFS order guarantees shortest chain).
+            // 2a. Forbidden internal prefix check (report boundary crossings via shortest static chain).
+            if (entryForbiddenInternal.length > 0) {
+                const prev = parent.get(file)
+                const edge = parentEdge.get(file)
+                if (prev && edge && !findMatchingPathPrefix(prev, entryForbiddenInternal)) {
+                    const matchedPrefix = findMatchingPathPrefix(file, entryForbiddenInternal)
+                    if (matchedPrefix) {
+                        const chain = buildChain(file, parent)
+                        vendorLeaks.push({
+                            kind: 'forbidden-boot-import',
+                            entry,
+                            vendor: file,
+                            estimatedBytes: 0,
+                            culpritFile: prev,
+                            line: edge.line,
+                            chain,
+                            detail: `Forbidden internal import "${file}" (matches "${matchedPrefix}") is statically reachable from boot entry ${entry} via ${chain.join(' -> ')}`,
+                            fix: `Remove static import of "${edge.spec || file}" in ${prev}, code-split behind dynamic import(), or alias it in bundler config for ${entry}.`,
+                        })
+                    }
+                }
+            }
+
+            // 2b. Forbidden external specifier & heavy vendor boot leak detection (BFS order guarantees shortest chain).
             const extMap = getExternalImportsForFile(file)
             if (extMap) {
                 const sortedSites = [...extMap.values()].sort(
-                    (a, b) => a.line - b.line || a.pkg.localeCompare(b.pkg),
+                    (a, b) => a.line - b.line || a.spec.localeCompare(b.spec),
                 )
                 for (const site of sortedSites) {
+                    if (entryAliased.length > 0 && findMatchingSpecifierPattern(site.spec, entryAliased)) {
+                        continue
+                    }
+
+                    if (entryForbiddenVendors.length > 0) {
+                        const matchedForbidden = findMatchingSpecifierPattern(site.spec, entryForbiddenVendors)
+                        if (matchedForbidden !== undefined) {
+                            if (!reportedForbiddenVendors.has(matchedForbidden)) {
+                                reportedForbiddenVendors.add(matchedForbidden)
+                                const chain = buildChain(file, parent)
+                                const estimatedBytes = estimateVendorBytes(repoRoot, site.pkg, vendorBytesCache)
+                                vendorLeaks.push({
+                                    kind: 'forbidden-boot-import',
+                                    entry,
+                                    vendor: site.spec,
+                                    estimatedBytes,
+                                    culpritFile: file,
+                                    line: site.line,
+                                    chain,
+                                    detail: `Forbidden vendor import "${site.spec}" (matches "${matchedForbidden}") is statically reachable from boot entry ${entry} via ${chain.join(' -> ')}`,
+                                    fix: `Remove or code-split "${site.spec}" in ${file}, or add a bundler shim and list it in aliasedSpecifiers for ${entry}.`,
+                                })
+                            }
+                            continue
+                        }
+                    }
+
                     if (reportedVendors.has(site.pkg)) continue
                     const verdict = inspectVendor(site.pkg)
                     if (!verdict.heavy) continue
@@ -839,6 +1656,7 @@ export function analyzeBootLeaks(params: {
             }>()
 
             for (const decl of reexportDecls) {
+                if (entryAliased.length > 0 && findMatchingSpecifierPattern(decl.spec, entryAliased)) continue
                 const matchedEdge = reexportEdges.find(e => e.spec === decl.spec && e.line === decl.line)
                     ?? reexportEdges.find(e => e.spec === decl.spec)
                 if (!matchedEdge) continue
@@ -888,7 +1706,8 @@ export function analyzeBootLeaks(params: {
     vendorLeaks.sort((a, b) =>
         a.entry.localeCompare(b.entry)
         || b.estimatedBytes - a.estimatedBytes
-        || a.vendor.localeCompare(b.vendor),
+        || a.vendor.localeCompare(b.vendor)
+        || a.kind.localeCompare(b.kind),
     )
     lazyBarrelLeaks.sort((a, b) =>
         a.entry.localeCompare(b.entry)
@@ -903,5 +1722,6 @@ export function analyzeBootLeaks(params: {
         bootFiles,
         vendorLeaks,
         lazyBarrelLeaks,
+        startupWaterfalls,
     }
 }

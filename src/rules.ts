@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { FileClassification, RemeltConfig, ResolvedRemeltConfig } from './config'
 import type { ApiHygieneReport } from './apiHygiene'
+import type { AsyncRaceReport } from './asyncRace'
 import type { BootLeakReport } from './bootLeak'
 import type { ContractGraphReport } from './contractGraph'
 import type { DeadCodeReport } from './dead'
@@ -11,6 +12,9 @@ import type { DupeReport } from './dupes'
 import type { FrontendGrandmasterReport } from './frontendRules'
 import type { GitHistoryReport } from './gitHistory'
 import type { GravityReport } from './gravity'
+import type { KeepAliveLeakReport } from './keepAliveLeak'
+import type { LifecycleLeakReport } from './lifecycleLeak'
+import type { PlatformHygieneReport } from './platformHygiene'
 import type {
     BuildGraphOptions,
     ContainerCohesion,
@@ -36,6 +40,7 @@ import {
     resolveConfig,
 } from './config'
 import { detectConstantParameters, detectTestOnlyExports, scanTestImportedSymbols } from './apiHygiene'
+import { analyzeAsyncRaces } from './asyncRace'
 import { analyzeBootLeaks } from './bootLeak'
 import { REACT_HOOK_WARN, REACT_PROP_WARN } from './complexity'
 import { analyzeContracts } from './contractGraph'
@@ -45,7 +50,10 @@ import { detectLogicClones } from './dupes'
 import { analyzeGitHistory, EMPTY_GIT_HISTORY } from './gitHistory'
 import { buildFunctionStateGraph, findSCCs, listProdFiles, scanTestImpact } from './graph'
 import { analyzeGravityAndDrift } from './gravity'
+import { analyzeKeepAliveLeaks } from './keepAliveLeak'
+import { analyzeLifecycleLeaks } from './lifecycleLeak'
 import { analyzeLowSignalTests, EMPTY_LOW_SIGNAL_REPORT } from './lowSignalTests'
+import { analyzePlatformHygiene } from './platformHygiene'
 import { analyzeReactiveStorm } from './reactiveStorm'
 import { detectShallowDirectories } from './shallowDirs'
 import { analyzeTestPortability, EMPTY_TEST_PORTABILITY_REPORT } from './testPortability'
@@ -167,6 +175,10 @@ export interface ArchSummary {
     reactiveWriteBurst?: number
     reactiveBroadcastStorm?: number
     deadContract?: number
+    lifecycleLeak?: number
+    platformHygiene?: number
+    asyncRace?: number
+    keepAliveLeak?: number
 }
 
 export const FILE_RULES = [
@@ -199,6 +211,10 @@ export interface ArchBaseline {
     reactiveWriteBurst?: Record<string, number>
     reactiveBroadcastStorm?: Record<string, number>
     deadContract?: Record<string, number>
+    lifecycleLeak?: Record<string, number>
+    platformHygiene?: Record<string, number>
+    asyncRace?: Record<string, number>
+    keepAliveLeak?: Record<string, number>
 }
 
 export interface ArchReport {
@@ -234,6 +250,10 @@ export interface ArchReport {
     reactiveStorm: ReactiveStormReport
     contracts: ContractGraphReport
     gravity: GravityReport
+    lifecycleLeak: LifecycleLeakReport
+    platformHygiene: PlatformHygieneReport
+    asyncRace: AsyncRaceReport
+    keepAliveLeak: KeepAliveLeakReport
     apiHygiene: ApiHygieneReport
     testPortability: TestPortabilityReport
     killSignals: KillSignalEntry[]
@@ -770,6 +790,10 @@ export function analyzeSources(
         fileContents: sources,
         config: config.contracts,
     })
+    const lifecycleLeak = analyzeLifecycleLeaks(sources, config.lifecycle)
+    const platformHygiene = analyzePlatformHygiene(sources, config.hygiene)
+    const asyncRace = analyzeAsyncRaces(sources, config.asyncRace)
+    const keepAliveLeak = analyzeKeepAliveLeaks(sources, fileEdges, graph.reactGraph, config.keepAlive)
     const reactHookCountByFile = new Map<string, number>()
     for (const fn of graph.functionComplexities) {
         if (fn.react) {
@@ -800,6 +824,10 @@ export function analyzeSources(
         const key = `${ll.barrelFile}::lazy:${ll.targetFile}`
         bootLeakMap[key] = (bootLeakMap[key] ?? 0) + 1
     }
+    for (const sw of bootLeak.startupWaterfalls) {
+        const key = `${sw.file}::${sw.kind}`
+        bootLeakMap[key] = (bootLeakMap[key] ?? 0) + 1
+    }
     const sortedBootLeak = Object.fromEntries(Object.keys(bootLeakMap).sort().map(k => [k, bootLeakMap[k]]))
 
     const reactiveWriteMap: Record<string, number> = {}
@@ -826,6 +854,36 @@ export function analyzeSources(
         deadContractMap[key] = 1
     }
     const sortedDeadContract = Object.fromEntries(Object.keys(deadContractMap).sort().map(k => [k, deadContractMap[k]]))
+
+    const lifecycleLeakMap: Record<string, number> = {}
+    for (const lf of lifecycleLeak.findings) {
+        const key = `${lf.file}::${lf.kind}:${lf.owner}.${lf.resource}`
+        lifecycleLeakMap[key] = (lifecycleLeakMap[key] ?? 0) + 1
+    }
+    const sortedLifecycleLeak = Object.fromEntries(Object.keys(lifecycleLeakMap).sort().map(k => [k, lifecycleLeakMap[k]]))
+
+    const platformHygieneMap: Record<string, number> = {}
+    for (const pf of platformHygiene.findings) {
+        const key = `${pf.file}::${pf.kind}:${pf.symbol}`
+        platformHygieneMap[key] = (platformHygieneMap[key] ?? 0) + 1
+    }
+    const sortedPlatformHygiene = Object.fromEntries(Object.keys(platformHygieneMap).sort().map(k => [k, platformHygieneMap[k]]))
+
+    const asyncRaceMap: Record<string, number> = {}
+    for (const af of asyncRace.findings) {
+        if (af.severity !== 'error') continue
+        const key = `${af.file}::${af.kind}:${af.owner}.${af.method}`
+        asyncRaceMap[key] = (asyncRaceMap[key] ?? 0) + 1
+    }
+    const sortedAsyncRace = Object.fromEntries(Object.keys(asyncRaceMap).sort().map(k => [k, asyncRaceMap[k]]))
+
+    const keepAliveLeakMap: Record<string, number> = {}
+    for (const kf of keepAliveLeak.findings) {
+        if (kf.severity !== 'error') continue
+        const key = `${kf.file}::${kf.component}:${kf.resource}`
+        keepAliveLeakMap[key] = (keepAliveLeakMap[key] ?? 0) + 1
+    }
+    const sortedKeepAliveLeak = Object.fromEntries(Object.keys(keepAliveLeakMap).sort().map(k => [k, keepAliveLeakMap[k]]))
 
     const summary: ArchSummary = {
         boundaryViolation: violations.filter(v => v.rule === 'boundaryViolation').length,
@@ -857,10 +915,14 @@ export function analyzeSources(
         reactMemoLeak: graph.frontend.memoLeaks.length,
         reactEffectHazard: graph.frontend.effectHazards.length,
         frontendPerfBug: graph.frontend.perfBugs.length,
-        bootLeak: bootLeak.vendorLeaks.length + bootLeak.lazyBarrelLeaks.length,
+        bootLeak: bootLeak.vendorLeaks.length + bootLeak.lazyBarrelLeaks.length + bootLeak.startupWaterfalls.length,
         reactiveWriteBurst: reactiveStorm.unbatchedWrites.length,
         reactiveBroadcastStorm: reactiveStorm.broadcastInList.length + reactiveStorm.selectorCollectionLeaks.length,
         deadContract: contracts.deadEndpoints.length,
+        lifecycleLeak: lifecycleLeak.findings.length,
+        platformHygiene: platformHygiene.findings.length,
+        asyncRace: asyncRace.staleWrites + asyncRace.wallClockRaces,
+        keepAliveLeak: keepAliveLeak.unguardedEffects,
     }
 
     return {
@@ -896,6 +958,10 @@ export function analyzeSources(
         reactiveStorm,
         contracts,
         gravity,
+        lifecycleLeak,
+        platformHygiene,
+        asyncRace,
+        keepAliveLeak,
         apiHygiene,
         testPortability: EMPTY_TEST_PORTABILITY_REPORT,
         killSignals: [],
@@ -922,6 +988,10 @@ export function analyzeSources(
             ...(Object.keys(sortedReactiveWrite).length > 0 ? { reactiveWriteBurst: sortedReactiveWrite } : {}),
             ...(Object.keys(sortedReactiveBroadcast).length > 0 ? { reactiveBroadcastStorm: sortedReactiveBroadcast } : {}),
             ...(Object.keys(sortedDeadContract).length > 0 ? { deadContract: sortedDeadContract } : {}),
+            ...(Object.keys(sortedLifecycleLeak).length > 0 ? { lifecycleLeak: sortedLifecycleLeak } : {}),
+            ...(Object.keys(sortedPlatformHygiene).length > 0 ? { platformHygiene: sortedPlatformHygiene } : {}),
+            ...(Object.keys(sortedAsyncRace).length > 0 ? { asyncRace: sortedAsyncRace } : {}),
+            ...(Object.keys(sortedKeepAliveLeak).length > 0 ? { keepAliveLeak: sortedKeepAliveLeak } : {}),
         },
         graph,
         testImpact,
@@ -1052,6 +1122,10 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
         'reactiveWriteBurst',
         'reactiveBroadcastStorm',
         'deadContract',
+        'lifecycleLeak',
+        'platformHygiene',
+        'asyncRace',
+        'keepAliveLeak',
     ]
     for (const key of summaryKeys) {
         const was = baseline.summary[key] ?? 0
@@ -1089,6 +1163,10 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
     compareCountMap('reactiveWriteBurst', baseline.reactiveWriteBurst, current.reactiveWriteBurst, regressions, improvements)
     compareCountMap('reactiveBroadcastStorm', baseline.reactiveBroadcastStorm, current.reactiveBroadcastStorm, regressions, improvements)
     compareCountMap('deadContract', baseline.deadContract, current.deadContract, regressions, improvements)
+    compareCountMap('lifecycleLeak', baseline.lifecycleLeak, current.lifecycleLeak, regressions, improvements)
+    compareCountMap('platformHygiene', baseline.platformHygiene, current.platformHygiene, regressions, improvements)
+    compareCountMap('asyncRace', baseline.asyncRace, current.asyncRace, regressions, improvements)
+    compareCountMap('keepAliveLeak', baseline.keepAliveLeak, current.keepAliveLeak, regressions, improvements)
 
     return { regressions, improvements }
 }

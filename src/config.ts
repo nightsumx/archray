@@ -11,9 +11,13 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import type { AsyncRaceConfig } from './asyncRace'
 import type { BootLeakConfig } from './bootLeak'
 import type { ContractGraphConfig } from './contractGraph'
 import type { GravityConfig } from './gravity'
+import type { KeepAliveLeakConfig } from './keepAliveLeak'
+import type { LifecycleLeakConfig } from './lifecycleLeak'
+import type { PlatformHygieneConfig } from './platformHygiene'
 import type { ReactiveStormConfig } from './reactiveStorm'
 
 export interface FileClassification {
@@ -111,6 +115,14 @@ export interface RemeltConfig {
     contracts?: ContractGraphConfig
     /** Hot-path gravity, parallel implementation drift & shotgun spread config. */
     gravity?: GravityConfig
+    /** Teardown resource symmetry & in-flight Promise gate poisoning config. */
+    lifecycle?: LifecycleLeakConfig
+    /** Cross-platform boundaries, shell/stdin EPIPE & optional AST hygiene rules config. */
+    hygiene?: PlatformHygieneConfig
+    /** Async state-machine stale write-after-await & wall-clock race config. */
+    asyncRace?: AsyncRaceConfig
+    /** KeepAlive hidden-view unguarded background effect & subscription config. */
+    keepAlive?: KeepAliveLeakConfig
 }
 
 export interface ResolvedRemeltLimits {
@@ -150,6 +162,10 @@ export interface ResolvedRemeltConfig {
     reactive?: ReactiveStormConfig
     contracts?: ContractGraphConfig
     gravity?: GravityConfig
+    lifecycle?: LifecycleLeakConfig
+    hygiene?: PlatformHygieneConfig
+    asyncRace?: AsyncRaceConfig
+    keepAlive?: KeepAliveLeakConfig
 }
 
 export const DEFAULT_SKIP_DIRS = [
@@ -353,6 +369,10 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
         ...(cfg.reactive ? { reactive: cfg.reactive } : {}),
         ...(cfg.contracts ? { contracts: cfg.contracts } : {}),
         ...(cfg.gravity ? { gravity: cfg.gravity } : {}),
+        ...(cfg.lifecycle ? { lifecycle: cfg.lifecycle } : {}),
+        ...(cfg.hygiene ? { hygiene: cfg.hygiene } : {}),
+        ...(cfg.asyncRace ? { asyncRace: cfg.asyncRace } : {}),
+        ...(cfg.keepAlive ? { keepAlive: cfg.keepAlive } : {}),
     }
 }
 

@@ -31,8 +31,52 @@ export interface ContractTableSpec {
     allowUnused?: readonly string[]
 }
 
+export interface RpcInterfaceSpec {
+    /** Human-readable name (e.g. 'host-api', 'host-events'). */
+    name: string
+    /** Repo-relative file defining the interface/type (e.g. 'electron/host/api.ts'). */
+    contractFile: string
+    /** Exported interface or type alias name (e.g. 'HostApi', 'HostEvents'). */
+    interfaceExport: string
+    /** Kind: 'rpc' (methods called by client, implemented on server) or 'events' (emitted by server, listened on client). */
+    mode: 'rpc' | 'events'
+    /** Directory/file prefixes where clients call RPC methods or subscribe to events. */
+    clientPrefixes: readonly string[]
+    /** Directory/file prefixes where server implements RPC methods or emits events. */
+    serverPrefixes: readonly string[]
+    /** Optional explicit server file paths (treated identically to entries in serverPrefixes). */
+    serverFiles?: readonly string[]
+    /** Files to ignore when scanning callers/servers (e.g. transport glue like wire.ts, rpc.ts, types). */
+    ignoreFiles?: readonly string[]
+    /** Intentionally unused or externally-called endpoints (dot-path like 'acp.cli' or top-level 'start'). */
+    allowUnused?: readonly string[]
+}
+
+export interface ParityGroupSpec {
+    /** Human-readable group name (e.g. 'agent-adapters'). */
+    name: string
+    /** Sibling implementation files (repo-relative) expected to implement shared contracts consistently. */
+    members: readonly { id: string, file: string }[]
+    /** Optional explicit list of shared contract symbols/methods every member should use or implement. */
+    requiredSymbols?: readonly string[]
+    /** Minimum fraction of members (default 0.65, min 3 members) that must use a shared imported symbol before flagging the missing minority as a parity gap. */
+    consensusThreshold?: number
+}
+
+export interface ParityGap {
+    groupName: string
+    symbol: string
+    sourceModule?: string
+    presentIn: string[]
+    missingIn: Array<{ id: string, file: string }>
+    detail: string
+    fix: string
+}
+
 export interface ContractGraphConfig {
     tables?: readonly ContractTableSpec[]
+    rpcInterfaces?: readonly RpcInterfaceSpec[]
+    parityGroups?: readonly ParityGroupSpec[]
     /** Enable zero-config raw Electron ipcMain/ipcRenderer literal pairing check (default: true). */
     scanRawElectronIpc?: boolean
 }
@@ -60,12 +104,14 @@ export interface ContractGraphReport {
     totalEndpoints: number
     deadEndpoints: DeadContractEndpoint[]
     byContract: Array<{ name: string, total: number, dead: number }>
+    parityGaps: ParityGap[]
 }
 
 export const EMPTY_CONTRACT_REPORT: ContractGraphReport = {
     totalEndpoints: 0,
     deadEndpoints: [],
     byContract: [],
+    parityGaps: [],
 }
 
 interface ParsedEndpoint {
@@ -110,6 +156,56 @@ interface RawIpcFileFacts {
     primary: RawIpcOccurrence[]
     /** Secondary server emissions like `wc.postMessage('ch', ...)` or `e.sender.send('ch', ...)`. */
     secondaryServerChannels: Set<string>
+}
+
+interface ParsedRpcEndpoint {
+    endpoint: string
+    namespace?: string
+    leaf: string
+    line: number
+    sourceFile: string
+    isDiscriminatedUnion?: boolean
+}
+
+interface RpcClientFacts {
+    topLevelReads: Set<string>
+    qualifiedPaths: Set<string>
+    rpcCallLiterals: Set<string>
+}
+
+interface DelegatedNamespaceCandidate {
+    namespace: string
+    siblingKeys: Set<string>
+    contextText: string
+}
+
+interface RpcServerFacts {
+    topLevelDefs: Set<string>
+    nestedDefs: Set<string>
+    explicitNamespaces: Set<string>
+    delegatedCandidates: DelegatedNamespaceCandidate[]
+    dotPathLiterals: Set<string>
+    pickBareLiterals: Set<string>
+    caseLiterals: Set<string>
+}
+
+interface EventServerFacts {
+    propertyReads: Set<string>
+    discriminantObjects: Set<string>
+    emitCallArg0: Set<string>
+}
+
+interface EventClientFacts {
+    caseAndCompareLiterals: Set<string>
+    listenerCallArg0: Set<string>
+    handlerMapKeys: Set<string>
+    propertyReads: Set<string>
+}
+
+interface ParityMemberFacts {
+    importsByModule: Map<string, Set<string>>
+    symbolToModule: Map<string, string>
+    allSymbols: Set<string>
 }
 
 const TEST_FILE_RE = /\.(test|spec)\.[cm]?[jt]sx?$/i
@@ -161,6 +257,158 @@ const DOM_POSTMESSAGE_RECEIVERS = new Set([
     'top',
     'opener',
     'ipcRenderer',
+])
+
+const NON_RPC_LOG_CALLEES = new Set([
+    ...NON_IPC_DIRECT_CALLEES,
+    'degraded',
+    'recovered',
+    'count',
+    'slow',
+    'tr',
+    'Error',
+    'TypeError',
+    'RangeError',
+])
+
+const EVENT_EMIT_VERB_RE = /^(emit|send|publish|dispatch|broadcast|notify|push|trigger|postMessage|fire|raise|forward|deliver)$/i
+const EVENT_LISTEN_VERB_RE = /^(on|once|off|subscribe|addEventListener|addListener|handle|when|listen|register|watch)$/i
+const EVENT_DISCRIMINANT_KEYS = new Set(['type', 'event', 'kind'])
+
+const NODE_BUILTIN_MODULES = new Set([
+    'assert',
+    'async_hooks',
+    'buffer',
+    'child_process',
+    'cluster',
+    'console',
+    'constants',
+    'crypto',
+    'dgram',
+    'diagnostics_channel',
+    'dns',
+    'domain',
+    'events',
+    'fs',
+    'fs/promises',
+    'http',
+    'http2',
+    'https',
+    'inspector',
+    'module',
+    'net',
+    'os',
+    'path',
+    'path/posix',
+    'path/win32',
+    'perf_hooks',
+    'process',
+    'punycode',
+    'querystring',
+    'readline',
+    'readline/promises',
+    'repl',
+    'stream',
+    'stream/consumers',
+    'stream/promises',
+    'stream/web',
+    'string_decoder',
+    'timers',
+    'timers/promises',
+    'tls',
+    'trace_events',
+    'tty',
+    'url',
+    'util',
+    'v8',
+    'vm',
+    'worker_threads',
+    'zlib',
+])
+
+const GENERIC_PARITY_HELPERS = new Set([
+    'log',
+    'warn',
+    'error',
+    'info',
+    'debug',
+    'trace',
+    'err',
+    'tr',
+    't',
+    'msg',
+    'isWin',
+    'isMac',
+    'isLinux',
+    'isWindows',
+    'isDarwin',
+    'platform',
+    'join',
+    'resolve',
+    'basename',
+    'dirname',
+    'extname',
+    'relative',
+    'normalize',
+    'isAbsolute',
+    'readFile',
+    'writeFile',
+    'readFileSync',
+    'writeFileSync',
+    'existsSync',
+    'mkdir',
+    'mkdirSync',
+    'rm',
+    'rmSync',
+    'stat',
+    'statSync',
+    'realpath',
+    'readdir',
+    'unlink',
+    'randomUUID',
+    'randomBytes',
+    'createHash',
+    'spawn',
+    'exec',
+    'execFile',
+    'sleep',
+    'delay',
+    'noop',
+    'clamp',
+    'debounce',
+    'throttle',
+    'once',
+    'pick',
+    'omit',
+    'ENV',
+    'IPC',
+    'BRIDGE',
+])
+
+const BUILTIN_TYPE_NAMES = new Set([
+    'Promise',
+    'Array',
+    'ReadonlyArray',
+    'Record',
+    'Partial',
+    'Required',
+    'Readonly',
+    'Omit',
+    'Exclude',
+    'Extract',
+    'NonNullable',
+    'ReturnType',
+    'Parameters',
+    'Awaited',
+    'Set',
+    'Map',
+    'WeakMap',
+    'WeakSet',
+    'Date',
+    'RegExp',
+    'Error',
+    'Uint8Array',
+    'Buffer',
 ])
 
 function normalizePath(filePath: string): string {
@@ -777,6 +1025,1129 @@ function extractRawElectronIpc(sf: ts.SourceFile, relPath: string): RawIpcFileFa
     return { primary, secondaryServerChannels }
 }
 
+function dirnamePosix(filePath: string): string {
+    const idx = filePath.lastIndexOf('/')
+    return idx === -1 ? '' : filePath.slice(0, idx)
+}
+
+function joinPosixPath(baseDir: string, rel: string): string {
+    const parts = (baseDir ? `${baseDir}/${rel}` : rel).split('/')
+    const out: string[] = []
+    for (const part of parts) {
+        if (!part || part === '.') continue
+        if (part === '..') {
+            if (out.length > 0 && out[out.length - 1] !== '..') {
+                out.pop()
+            }
+            else {
+                out.push('..')
+            }
+        }
+        else {
+            out.push(part)
+        }
+    }
+    return out.join('/')
+}
+
+function resolveImportFile(
+    fromFile: string,
+    specifier: string,
+    knownContents: ReadonlyMap<string, string>,
+): string | undefined {
+    if (!specifier.startsWith('./') && !specifier.startsWith('../')) return undefined
+    const base = joinPosixPath(dirnamePosix(fromFile), specifier)
+    const candidates = [
+        base,
+        `${base}.ts`,
+        `${base}.tsx`,
+        `${base}.mts`,
+        `${base}.cts`,
+        `${base}.js`,
+        `${base}.jsx`,
+        `${base}.mjs`,
+        `${base}.cjs`,
+        `${base}/index.ts`,
+        `${base}/index.tsx`,
+        `${base}/index.mts`,
+        `${base}/index.js`,
+    ]
+    for (const candidate of candidates) {
+        if (knownContents.has(candidate)) return candidate
+    }
+    return undefined
+}
+
+function stripModuleExt(spec: string): string {
+    return spec
+        .replace(/\.(?:[cm]?[jt]sx?)$/i, '')
+        .replace(/\/index$/i, '')
+}
+
+function canonicalizeInternalModule(fromFile: string, specifier: string): string | undefined {
+    const clean = specifier.trim()
+    if (!clean) return undefined
+    if (clean.startsWith('node:') || NODE_BUILTIN_MODULES.has(clean)) return undefined
+
+    let canonical: string
+    if (clean.startsWith('./') || clean.startsWith('../')) {
+        canonical = stripModuleExt(joinPosixPath(dirnamePosix(fromFile), clean))
+    }
+    else if (
+        clean.startsWith('@shared/')
+        || clean.startsWith('@/')
+        || clean.startsWith('~/')
+        || clean.startsWith('#/')
+    ) {
+        canonical = stripModuleExt(clean)
+    }
+    else {
+        return undefined
+    }
+
+    // Ignore generic IPC channel barrels (e.g. shared/ipc, @shared/ipc)
+    const bare = canonical.replace(/^@/, '')
+    if (bare === 'shared/ipc' || bare.startsWith('shared/ipc/')) return undefined
+
+    return canonical
+}
+
+function unwrapTypeNode(node: ts.TypeNode): ts.TypeNode {
+    let cur = node
+    while (ts.isParenthesizedTypeNode(cur)) {
+        cur = cur.type
+    }
+    return cur
+}
+
+function getTypeNameText(typeName: ts.EntityName): string {
+    if (ts.isIdentifier(typeName)) return typeName.text
+    return `${getTypeNameText(typeName.left)}.${typeName.right.text}`
+}
+
+interface ResolvedTypeDecl {
+    decl: ts.InterfaceDeclaration | ts.TypeAliasDeclaration
+    sf: ts.SourceFile
+    file: string
+}
+
+/**
+ * Resolve an exported (or local, when allowLocal=true) interface or type alias declaration,
+ * following local `export { X }`, `import type { X } from './...'`, `export { X } from './...'`,
+ * and `export * from './...'`.
+ */
+function resolveTypeDeclaration(
+    file: string,
+    targetName: string,
+    getSourceFile: (relPath: string) => ts.SourceFile | null,
+    knownContents: ReadonlyMap<string, string>,
+    allowLocal: boolean,
+    visited: Set<string> = new Set(),
+): ResolvedTypeDecl | undefined {
+    const visitKey = `${file}#${targetName}#${allowLocal ? '1' : '0'}`
+    if (visited.has(visitKey) || visited.size > 64) return undefined
+    visited.add(visitKey)
+
+    const sf = getSourceFile(file)
+    if (!sf) return undefined
+
+    const localDecls = new Map<string, ts.InterfaceDeclaration | ts.TypeAliasDeclaration>()
+    const exportedToLocal = new Map<string, string>()
+    const importedFrom = new Map<string, { specifier: string, original: string }>()
+    const reExportFrom = new Map<string, { specifier: string, original: string }>()
+    const starExports: string[] = []
+
+    for (const stmt of sf.statements) {
+        if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) {
+            const name = stmt.name.text
+            localDecls.set(name, stmt)
+            if (hasExportModifier(stmt)) {
+                exportedToLocal.set(name, name)
+            }
+        }
+        else if (ts.isImportDeclaration(stmt) && stmt.importClause && ts.isStringLiteral(stmt.moduleSpecifier)) {
+            const spec = stmt.moduleSpecifier.text
+            const bindings = stmt.importClause.namedBindings
+            if (bindings && ts.isNamedImports(bindings)) {
+                for (const el of bindings.elements) {
+                    const local = el.name.text
+                    const original = el.propertyName ? el.propertyName.text : local
+                    importedFrom.set(local, { specifier: spec, original })
+                }
+            }
+        }
+        else if (ts.isExportDeclaration(stmt)) {
+            const spec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
+                ? stmt.moduleSpecifier.text
+                : undefined
+            if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+                for (const el of stmt.exportClause.elements) {
+                    const exported = el.name.text
+                    const original = el.propertyName ? el.propertyName.text : exported
+                    if (spec) {
+                        reExportFrom.set(exported, { specifier: spec, original })
+                    }
+                    else {
+                        exportedToLocal.set(exported, original)
+                    }
+                }
+            }
+            else if (!stmt.exportClause && spec) {
+                starExports.push(spec)
+            }
+        }
+    }
+
+    const directLocalName = allowLocal ? (exportedToLocal.get(targetName) ?? targetName) : exportedToLocal.get(targetName)
+    if (directLocalName) {
+        const localDecl = localDecls.get(directLocalName)
+        if (localDecl) return { decl: localDecl, sf, file }
+
+        const imp = importedFrom.get(directLocalName)
+        if (imp) {
+            const nextFile = resolveImportFile(file, imp.specifier, knownContents)
+            if (nextFile) {
+                return resolveTypeDeclaration(nextFile, imp.original, getSourceFile, knownContents, false, visited)
+            }
+        }
+    }
+
+    const reExp = reExportFrom.get(targetName)
+    if (reExp) {
+        const nextFile = resolveImportFile(file, reExp.specifier, knownContents)
+        if (nextFile) {
+            return resolveTypeDeclaration(nextFile, reExp.original, getSourceFile, knownContents, false, visited)
+        }
+    }
+
+    for (const spec of starExports) {
+        const nextFile = resolveImportFile(file, spec, knownContents)
+        if (!nextFile) continue
+        const found = resolveTypeDeclaration(nextFile, targetName, getSourceFile, knownContents, false, visited)
+        if (found) return found
+    }
+
+    return undefined
+}
+
+function extractStringLiteralsFromType(
+    typeNode: ts.TypeNode,
+    sf: ts.SourceFile,
+    file: string,
+    getSourceFile: (relPath: string) => ts.SourceFile | null,
+    knownContents: ReadonlyMap<string, string>,
+    visited: Set<string> = new Set(),
+): Array<{ text: string, line: number, file: string }> {
+    const cur = unwrapTypeNode(typeNode)
+    if (ts.isLiteralTypeNode(cur)) {
+        const val = getStringLiteralValue(cur.literal)
+        if (val !== undefined) {
+            const line = sf.getLineAndCharacterOfPosition(cur.getStart(sf)).line + 1
+            return [{ text: val, line, file }]
+        }
+        return []
+    }
+    if (ts.isUnionTypeNode(cur)) {
+        const out: Array<{ text: string, line: number, file: string }> = []
+        for (const member of cur.types) {
+            out.push(...extractStringLiteralsFromType(member, sf, file, getSourceFile, knownContents, visited))
+        }
+        return out
+    }
+    if (ts.isTypeReferenceNode(cur)) {
+        const name = getTypeNameText(cur.typeName)
+        if (!BUILTIN_TYPE_NAMES.has(name) && !name.includes('.')) {
+            const resolved = resolveTypeDeclaration(file, name, getSourceFile, knownContents, true, new Set(visited))
+            if (resolved && ts.isTypeAliasDeclaration(resolved.decl)) {
+                return extractStringLiteralsFromType(resolved.decl.type, resolved.sf, resolved.file, getSourceFile, knownContents, visited)
+            }
+        }
+    }
+    return []
+}
+
+function extractDiscriminantFromTypeLiteral(
+    members: ts.NodeArray<ts.TypeElement>,
+    sf: ts.SourceFile,
+    file: string,
+    getSourceFile: (relPath: string) => ts.SourceFile | null,
+    knownContents: ReadonlyMap<string, string>,
+): Array<{ text: string, line: number, file: string }> {
+    let fallback: Array<{ text: string, line: number, file: string }> = []
+    for (const member of members) {
+        if (!ts.isPropertySignature(member) || !member.type) continue
+        const propName = getPropertyNameText(member.name)
+        if (!propName || !EVENT_DISCRIMINANT_KEYS.has(propName)) continue
+        const lits = extractStringLiteralsFromType(member.type, sf, file, getSourceFile, knownContents)
+        if (lits.length === 0) continue
+        if (propName === 'type') return lits
+        if (fallback.length === 0) fallback = lits
+    }
+    return fallback
+}
+
+function parseRpcInterface(
+    spec: RpcInterfaceSpec,
+    getSourceFile: (relPath: string) => ts.SourceFile | null,
+    knownContents: ReadonlyMap<string, string>,
+): { endpoints: ParsedRpcEndpoint[], resolvedFile?: string } {
+    const contractFile = normalizePath(spec.contractFile)
+    const resolved = resolveTypeDeclaration(contractFile, spec.interfaceExport, getSourceFile, knownContents, false)
+    if (!resolved) return { endpoints: [] }
+
+    const endpoints: ParsedRpcEndpoint[] = []
+    const seen = new Set<string>()
+
+    function addEndpoint(endpoint: string, line: number, sourceFile: string, isDiscriminatedUnion = false): void {
+        if (!endpoint || seen.has(endpoint)) return
+        seen.add(endpoint)
+        const dotIdx = endpoint.lastIndexOf('.')
+        const namespace = dotIdx === -1 ? undefined : endpoint.slice(0, dotIdx)
+        const leaf = dotIdx === -1 ? endpoint : endpoint.slice(dotIdx + 1)
+        endpoints.push({ endpoint, namespace, leaf, line, sourceFile, isDiscriminatedUnion })
+    }
+
+    function isNamespaceType(
+        node: ts.TypeNode,
+        curFile: string,
+        checkVisited: Set<string> = new Set(),
+    ): boolean {
+        const cur = unwrapTypeNode(node)
+        if (ts.isTypeLiteralNode(cur) || ts.isMappedTypeNode(cur)) return true
+        if (ts.isIntersectionTypeNode(cur)) {
+            return cur.types.some(t => isNamespaceType(t, curFile, checkVisited))
+        }
+        if (ts.isTypeReferenceNode(cur)) {
+            const name = getTypeNameText(cur.typeName)
+            if ((name === 'Methods' || name === 'Pick') && cur.typeArguments && cur.typeArguments.length >= 2) {
+                return true
+            }
+            if (BUILTIN_TYPE_NAMES.has(name) || name.includes('.')) return false
+            const key = `${curFile}#${name}`
+            if (checkVisited.has(key)) return false
+            checkVisited.add(key)
+            const target = resolveTypeDeclaration(curFile, name, getSourceFile, knownContents, true)
+            if (!target) return false
+            if (ts.isInterfaceDeclaration(target.decl)) return true
+            return isNamespaceType(target.decl.type, target.file, checkVisited)
+        }
+        return false
+    }
+
+    function collectMembersList(
+        members: ts.NodeArray<ts.TypeElement>,
+        sf: ts.SourceFile,
+        file: string,
+        prefix: string,
+        depth: number,
+        visitedTypes: Set<string>,
+    ): void {
+        for (const member of members) {
+            if (ts.isMethodSignature(member)) {
+                const name = getPropertyNameText(member.name)
+                if (!name) continue
+                const fullName = prefix ? `${prefix}.${name}` : name
+                const line = sf.getLineAndCharacterOfPosition(member.getStart(sf)).line + 1
+                addEndpoint(fullName, line, file)
+                continue
+            }
+            if (!ts.isPropertySignature(member)) continue
+            const name = getPropertyNameText(member.name)
+            if (!name) continue
+            const fullName = prefix ? `${prefix}.${name}` : name
+            const line = sf.getLineAndCharacterOfPosition(member.getStart(sf)).line + 1
+
+            if (spec.mode === 'events') {
+                addEndpoint(fullName, line, file)
+                continue
+            }
+
+            if (!member.type) {
+                addEndpoint(fullName, line, file)
+                continue
+            }
+
+            const memberType = unwrapTypeNode(member.type)
+            if (ts.isFunctionTypeNode(memberType) || depth >= 2) {
+                addEndpoint(fullName, line, file)
+                continue
+            }
+
+            if (isNamespaceType(memberType, file)) {
+                collectTypeNode(memberType, sf, file, fullName, depth + 1, visitedTypes)
+            }
+            else {
+                addEndpoint(fullName, line, file)
+            }
+        }
+    }
+
+    function collectInterfaceDecl(
+        decl: ts.InterfaceDeclaration,
+        sf: ts.SourceFile,
+        file: string,
+        prefix: string,
+        depth: number,
+        visitedTypes: Set<string>,
+    ): void {
+        const key = `iface:${file}#${decl.name.text}#${prefix}`
+        if (visitedTypes.has(key)) return
+        visitedTypes.add(key)
+
+        if (decl.heritageClauses) {
+            for (const clause of decl.heritageClauses) {
+                if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue
+                for (const exprType of clause.types) {
+                    if (!ts.isIdentifier(exprType.expression)) continue
+                    const baseName = exprType.expression.text
+                    const baseResolved = resolveTypeDeclaration(file, baseName, getSourceFile, knownContents, true)
+                    if (!baseResolved) continue
+                    if (ts.isInterfaceDeclaration(baseResolved.decl)) {
+                        collectInterfaceDecl(baseResolved.decl, baseResolved.sf, baseResolved.file, prefix, depth, visitedTypes)
+                    }
+                    else {
+                        collectTypeNode(baseResolved.decl.type, baseResolved.sf, baseResolved.file, prefix, depth, visitedTypes)
+                    }
+                }
+            }
+        }
+
+        collectMembersList(decl.members, sf, file, prefix, depth, visitedTypes)
+    }
+
+    function collectTypeNode(
+        typeNode: ts.TypeNode,
+        sf: ts.SourceFile,
+        file: string,
+        prefix: string,
+        depth: number,
+        visitedTypes: Set<string>,
+    ): void {
+        const cur = unwrapTypeNode(typeNode)
+
+        if (ts.isIntersectionTypeNode(cur)) {
+            for (const branch of cur.types) {
+                collectTypeNode(branch, sf, file, prefix, depth, visitedTypes)
+            }
+            return
+        }
+
+        if (ts.isTypeLiteralNode(cur)) {
+            collectMembersList(cur.members, sf, file, prefix, depth, visitedTypes)
+            return
+        }
+
+        if (ts.isTypeReferenceNode(cur)) {
+            const name = getTypeNameText(cur.typeName)
+            if ((name === 'Methods' || name === 'Pick') && cur.typeArguments && cur.typeArguments.length >= 2) {
+                const lits = extractStringLiteralsFromType(cur.typeArguments[1], sf, file, getSourceFile, knownContents)
+                for (const lit of lits) {
+                    const fullName = prefix ? `${prefix}.${lit.text}` : lit.text
+                    addEndpoint(fullName, lit.line, lit.file)
+                }
+                return
+            }
+            if (BUILTIN_TYPE_NAMES.has(name) || name.includes('.')) return
+            const visitKey = `ref:${file}#${name}#${prefix}`
+            if (visitedTypes.has(visitKey)) return
+            visitedTypes.add(visitKey)
+            const target = resolveTypeDeclaration(file, name, getSourceFile, knownContents, true)
+            if (!target) return
+            if (ts.isInterfaceDeclaration(target.decl)) {
+                collectInterfaceDecl(target.decl, target.sf, target.file, prefix, depth, visitedTypes)
+            }
+            else {
+                collectTypeNode(target.decl.type, target.sf, target.file, prefix, depth, visitedTypes)
+            }
+            return
+        }
+
+        if (ts.isMappedTypeNode(cur)) {
+            // Try resolving `[K in keyof Target]` when `Target` is a statically enumerable interface/type literal.
+            const constraint = cur.typeParameter.constraint ? unwrapTypeNode(cur.typeParameter.constraint) : undefined
+            if (
+                constraint
+                && ts.isTypeOperatorNode(constraint)
+                && constraint.operator === ts.SyntaxKind.KeyOfKeyword
+            ) {
+                const inner = unwrapTypeNode(constraint.type)
+                if (ts.isTypeReferenceNode(inner)) {
+                    const name = getTypeNameText(inner.typeName)
+                    if (!BUILTIN_TYPE_NAMES.has(name) && !name.includes('.')) {
+                        const target = resolveTypeDeclaration(file, name, getSourceFile, knownContents, true)
+                        if (target) {
+                            if (ts.isInterfaceDeclaration(target.decl)) {
+                                collectInterfaceDecl(target.decl, target.sf, target.file, prefix, depth, visitedTypes)
+                            }
+                            else {
+                                const aliasType = unwrapTypeNode(target.decl.type)
+                                // Skip unresolvable mapped targets like `ReturnType<typeof fn>` cleanly.
+                                if (
+                                    ts.isTypeLiteralNode(aliasType)
+                                    || ts.isIntersectionTypeNode(aliasType)
+                                    || (ts.isTypeReferenceNode(aliasType) && !BUILTIN_TYPE_NAMES.has(getTypeNameText(aliasType.typeName)))
+                                ) {
+                                    collectTypeNode(aliasType, target.sf, target.file, prefix, depth, visitedTypes)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Otherwise skip unresolvable mapped type cleanly rather than producing false positives.
+        }
+    }
+
+    function collectUnionEvents(
+        typeNode: ts.TypeNode,
+        sf: ts.SourceFile,
+        file: string,
+        visitedTypes: Set<string>,
+    ): boolean {
+        const cur = unwrapTypeNode(typeNode)
+        if (!ts.isUnionTypeNode(cur)) return false
+        let foundAny = false
+
+        const visitBranch = (branch: ts.TypeNode, bSf: ts.SourceFile, bFile: string): void => {
+            const b = unwrapTypeNode(branch)
+            if (ts.isUnionTypeNode(b)) {
+                for (const sub of b.types) visitBranch(sub, bSf, bFile)
+                return
+            }
+            if (ts.isTypeLiteralNode(b)) {
+                const lits = extractDiscriminantFromTypeLiteral(b.members, bSf, bFile, getSourceFile, knownContents)
+                for (const lit of lits) {
+                    foundAny = true
+                    addEndpoint(lit.text, lit.line, lit.file, true)
+                }
+                return
+            }
+            if (ts.isIntersectionTypeNode(b)) {
+                for (const part of b.types) visitBranch(part, bSf, bFile)
+                return
+            }
+            if (ts.isTypeReferenceNode(b)) {
+                const name = getTypeNameText(b.typeName)
+                if (BUILTIN_TYPE_NAMES.has(name) || name.includes('.')) return
+                const key = `union:${bFile}#${name}`
+                if (visitedTypes.has(key)) return
+                visitedTypes.add(key)
+                const target = resolveTypeDeclaration(bFile, name, getSourceFile, knownContents, true)
+                if (!target) return
+                if (ts.isInterfaceDeclaration(target.decl)) {
+                    const lits = extractDiscriminantFromTypeLiteral(target.decl.members, target.sf, target.file, getSourceFile, knownContents)
+                    for (const lit of lits) {
+                        foundAny = true
+                        addEndpoint(lit.text, lit.line, lit.file, true)
+                    }
+                }
+                else {
+                    visitBranch(target.decl.type, target.sf, target.file)
+                }
+            }
+        }
+
+        for (const branch of cur.types) {
+            visitBranch(branch, sf, file)
+        }
+        return foundAny
+    }
+
+    const visitedTypes = new Set<string>()
+    if (ts.isInterfaceDeclaration(resolved.decl)) {
+        collectInterfaceDecl(resolved.decl, resolved.sf, resolved.file, '', 0, visitedTypes)
+    }
+    else {
+        const aliasType = unwrapTypeNode(resolved.decl.type)
+        if (spec.mode === 'events' && ts.isUnionTypeNode(aliasType)) {
+            collectUnionEvents(aliasType, resolved.sf, resolved.file, visitedTypes)
+        }
+        else {
+            collectTypeNode(aliasType, resolved.sf, resolved.file, '', 0, visitedTypes)
+        }
+    }
+
+    return { endpoints, resolvedFile: resolved.file }
+}
+
+/**
+ * Extract the property-access chain for an expression (e.g. `api.acp?.renameSession` -> `['api', 'acp', 'renameSession']`).
+ */
+function extractAccessChain(expr: ts.Expression): string[] {
+    const cur = unwrapExpr(expr)
+    if (ts.isIdentifier(cur)) return [cur.text]
+    if (ts.isPropertyAccessExpression(cur)) {
+        const left = extractAccessChain(cur.expression)
+        return [...left, cur.name.text]
+    }
+    if (ts.isElementAccessExpression(cur) && cur.argumentExpression) {
+        const key = getStringLiteralValue(unwrapExpr(cur.argumentExpression))
+        if (key !== undefined) {
+            const left = extractAccessChain(cur.expression)
+            return [...left, key]
+        }
+    }
+    return []
+}
+
+function recordChainSuffixes(chain: string[], out: Set<string>, aliases?: ReadonlyMap<string, string[]>): void {
+    if (chain.length === 0) return
+    const variants: string[][] = [chain]
+    if (aliases && chain.length >= 2) {
+        const mapped = aliases.get(chain[0])
+        if (mapped && mapped.length > 0) {
+            variants.push([...mapped, ...chain.slice(1)])
+        }
+    }
+    for (const seq of variants) {
+        if (seq.length >= 2) {
+            out.add(`${seq[seq.length - 2]}.${seq[seq.length - 1]}`)
+        }
+        if (seq.length >= 3) {
+            out.add(`${seq[seq.length - 3]}.${seq[seq.length - 2]}.${seq[seq.length - 1]}`)
+        }
+    }
+}
+
+/**
+ * Extract client-side RPC calls and reads (supporting top-level methods, nested property chains,
+ * optional chaining, destructuring, local namespace aliases, and string-literal RPC invocations).
+ */
+function extractRpcClientFacts(sf: ts.SourceFile): RpcClientFacts {
+    const topLevelReads = new Set<string>()
+    const qualifiedPaths = new Set<string>()
+    const rpcCallLiterals = new Set<string>()
+    const localAliases = new Map<string, string[]>()
+
+    // First pass: capture simple local namespace aliases like `const acp = api.acp` or `const { acp } = api`.
+    function collectAliases(node: ts.Node): void {
+        if (isSkippedAstSubtree(node)) return
+        if (ts.isVariableDeclaration(node) && node.initializer) {
+            const init = unwrapExpr(node.initializer)
+            if (ts.isIdentifier(node.name)) {
+                const chain = extractAccessChain(init)
+                if (chain.length >= 2) {
+                    localAliases.set(node.name.text, chain.slice(-2))
+                }
+            }
+        }
+        ts.forEachChild(node, collectAliases)
+    }
+    collectAliases(sf)
+
+    function recordDestructuredPattern(pattern: ts.ObjectBindingPattern, baseChain: string[]): void {
+        for (const el of pattern.elements) {
+            const propKey = el.propertyName
+                ? getPropertyNameText(el.propertyName)
+                : ts.isIdentifier(el.name)
+                    ? el.name.text
+                    : undefined
+            if (!propKey) continue
+            topLevelReads.add(propKey)
+            const nextChain = [...baseChain, propKey]
+            recordChainSuffixes(nextChain, qualifiedPaths, localAliases)
+            if (ts.isObjectBindingPattern(el.name)) {
+                recordDestructuredPattern(el.name, nextChain)
+            }
+        }
+    }
+
+    function visit(node: ts.Node): void {
+        if (isSkippedAstSubtree(node)) return
+
+        if (ts.isPropertyAccessExpression(node)) {
+            if (!isAssignmentTarget(node)) {
+                topLevelReads.add(node.name.text)
+                const chain = extractAccessChain(node)
+                recordChainSuffixes(chain, qualifiedPaths, localAliases)
+            }
+        }
+        else if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+            if (!isAssignmentTarget(node)) {
+                const key = getStringLiteralValue(unwrapExpr(node.argumentExpression))
+                if (key !== undefined) {
+                    topLevelReads.add(key)
+                    const chain = extractAccessChain(node)
+                    recordChainSuffixes(chain, qualifiedPaths, localAliases)
+                }
+            }
+        }
+        else if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name)) {
+            const baseChain = node.initializer ? extractAccessChain(node.initializer) : []
+            recordDestructuredPattern(node.name, baseChain)
+        }
+        else if (ts.isParameter(node) && ts.isObjectBindingPattern(node.name)) {
+            recordDestructuredPattern(node.name, [])
+        }
+        else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+            const { receiver, name } = getCalleeInfo(node.expression)
+            const excludedReceiver = receiver !== undefined && NON_IPC_RECEIVERS.has(receiver)
+            const excludedDirect = receiver === undefined && name !== undefined && NON_RPC_LOG_CALLEES.has(name)
+            if (!excludedReceiver && !excludedDirect) {
+                const arg0 = getStringLiteralValue(unwrapExpr(node.arguments[0]))
+                if (arg0 !== undefined) {
+                    rpcCallLiterals.add(arg0)
+                }
+                if (name === 'dispatch' && node.arguments.length >= 2) {
+                    const arg1 = getStringLiteralValue(unwrapExpr(node.arguments[1]))
+                    if (arg1 !== undefined) rpcCallLiterals.add(arg1)
+                }
+            }
+        }
+
+        ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+    return { topLevelReads, qualifiedPaths, rpcCallLiterals }
+}
+
+function extractStringArrayArg(expr: ts.Expression): string[] {
+    const unwrapped = unwrapExpr(expr)
+    if (!ts.isArrayLiteralExpression(unwrapped)) return []
+    const out: string[] = []
+    for (const el of unwrapped.elements) {
+        const val = getStringLiteralValue(unwrapExpr(el))
+        if (val !== undefined) out.push(val)
+    }
+    return out
+}
+
+function getObjectLiteralContext(node: ts.ObjectLiteralExpression, sf: ts.SourceFile): string {
+    const wrapped = unwrapParentExpressionWrapper(node)
+    const parent = wrapped.parent
+    if (parent && ts.isVariableDeclaration(parent) && parent.initializer === wrapped) {
+        const varName = ts.isIdentifier(parent.name) ? parent.name.text : ''
+        const typeText = parent.type ? parent.type.getText(sf) : ''
+        return `${varName} ${typeText}`.trim()
+    }
+    if (parent && ts.isCallExpression(parent)) {
+        const { receiver, name } = getCalleeInfo(parent.expression)
+        return `${receiver ?? ''} ${name ?? ''}`.trim()
+    }
+    if (parent && ts.isReturnStatement(parent)) {
+        return 'return'
+    }
+    return ''
+}
+
+/**
+ * Extract server-side RPC implementation facts (nested object literals, `pick(ns, [...])`,
+ * delegated namespace properties like `routes: host.routes`, class methods, switch cases, and RPC registrations).
+ */
+function extractRpcServerFacts(sf: ts.SourceFile): RpcServerFacts {
+    const topLevelDefs = new Set<string>()
+    const nestedDefs = new Set<string>()
+    const explicitNamespaces = new Set<string>()
+    const delegatedCandidates: DelegatedNamespaceCandidate[] = []
+    const dotPathLiterals = new Set<string>()
+    const pickBareLiterals = new Set<string>()
+    const caseLiterals = new Set<string>()
+
+    function extractPickMembers(expr: ts.Expression, namespacePrefix?: string): boolean {
+        const cur = unwrapExpr(expr)
+        if (!ts.isCallExpression(cur) || cur.arguments.length < 2) return false
+        const { name } = getCalleeInfo(cur.expression)
+        if (name !== 'pick') return false
+        const keys = extractStringArrayArg(cur.arguments[1])
+        if (keys.length === 0) return false
+        const targetChain = extractAccessChain(cur.arguments[0])
+        const inferredNs = namespacePrefix ?? (targetChain.length > 0 ? targetChain[targetChain.length - 1] : undefined)
+        for (const k of keys) {
+            topLevelDefs.add(k)
+            pickBareLiterals.add(k)
+            if (inferredNs) {
+                nestedDefs.add(`${inferredNs}.${k}`)
+            }
+        }
+        if (namespacePrefix) {
+            explicitNamespaces.add(namespacePrefix)
+        }
+        return true
+    }
+
+    function walkObjectLiteral(obj: ts.ObjectLiteralExpression, prefix: string, depth: number, contextText: string): void {
+        const siblingKeys = new Set<string>()
+        let hasSpread = false
+        for (const prop of obj.properties) {
+            if (ts.isSpreadAssignment(prop)) {
+                hasSpread = true
+                continue
+            }
+            if (ts.isPropertyAssignment(prop) || ts.isMethodDeclaration(prop)) {
+                const k = getPropertyNameText(prop.name)
+                if (k) siblingKeys.add(k)
+            }
+            else if (ts.isShorthandPropertyAssignment(prop)) {
+                siblingKeys.add(prop.name.text)
+            }
+        }
+
+        if (prefix && !hasSpread) {
+            explicitNamespaces.add(prefix)
+        }
+        if (prefix && hasSpread) {
+            delegatedCandidates.push({ namespace: prefix, siblingKeys, contextText })
+        }
+
+        for (const prop of obj.properties) {
+            if (ts.isMethodDeclaration(prop)) {
+                const key = getPropertyNameText(prop.name)
+                if (!key) continue
+                if (!prefix) topLevelDefs.add(key)
+                else nestedDefs.add(`${prefix}.${key}`)
+                continue
+            }
+            if (ts.isShorthandPropertyAssignment(prop)) {
+                const key = prop.name.text
+                if (!prefix) {
+                    topLevelDefs.add(key)
+                    if (depth === 0) {
+                        delegatedCandidates.push({ namespace: key, siblingKeys, contextText })
+                    }
+                }
+                else {
+                    nestedDefs.add(`${prefix}.${key}`)
+                }
+                continue
+            }
+            if (!ts.isPropertyAssignment(prop)) continue
+            const key = getPropertyNameText(prop.name)
+            if (!key) continue
+            const fullKey = prefix ? `${prefix}.${key}` : key
+            if (!prefix) topLevelDefs.add(key)
+            else nestedDefs.add(fullKey)
+
+            const init = unwrapExpr(prop.initializer)
+            if (depth < 2 && ts.isObjectLiteralExpression(init)) {
+                walkObjectLiteral(init, fullKey, depth + 1, contextText)
+            }
+            else if (depth < 2 && extractPickMembers(init, fullKey)) {
+                // handled by extractPickMembers
+            }
+            else if (
+                depth < 2
+                && !isFunctionLikeValue(init)
+                && (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init) || ts.isCallExpression(init))
+            ) {
+                delegatedCandidates.push({ namespace: fullKey, siblingKeys, contextText })
+            }
+        }
+    }
+
+    const walkedObjects = new Set<ts.ObjectLiteralExpression>()
+
+    function visit(node: ts.Node): void {
+        if (isSkippedAstSubtree(node)) return
+
+        if (ts.isObjectLiteralExpression(node)) {
+            if (!walkedObjects.has(node)) {
+                walkedObjects.add(node)
+                // Only start a top-level object walk if not nested directly as a property value of an already-walked object.
+                const wrapped = unwrapParentExpressionWrapper(node)
+                const parent = wrapped.parent
+                const isDirectChildProp = parent && ts.isPropertyAssignment(parent) && parent.initializer === wrapped
+                if (!isDirectChildProp) {
+                    walkObjectLiteral(node, '', 0, getObjectLiteralContext(node, sf))
+                }
+            }
+        }
+        else if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+            const className = node.name?.text ?? ''
+            const heritage = node.heritageClauses?.map(c => c.getText(sf)).join(' ') ?? ''
+            const contextText = `${className} ${heritage}`.trim()
+            const siblingKeys = new Set<string>()
+            for (const member of node.members) {
+                if (
+                    (ts.isMethodDeclaration(member) || ts.isPropertyDeclaration(member) || ts.isGetAccessorDeclaration(member))
+                    && member.name
+                ) {
+                    const key = getPropertyNameText(member.name)
+                    if (key) siblingKeys.add(key)
+                }
+            }
+            for (const member of node.members) {
+                if (ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member)) {
+                    const key = getPropertyNameText(member.name)
+                    if (key) topLevelDefs.add(key)
+                }
+                else if (ts.isPropertyDeclaration(member)) {
+                    const key = getPropertyNameText(member.name)
+                    if (!key) continue
+                    topLevelDefs.add(key)
+                    if (member.initializer) {
+                        const init = unwrapExpr(member.initializer)
+                        if (ts.isObjectLiteralExpression(init)) {
+                            walkedObjects.add(init)
+                            walkObjectLiteral(init, key, 1, contextText)
+                        }
+                        else if (!extractPickMembers(init, key) && !isFunctionLikeValue(init) && (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init) || ts.isCallExpression(init))) {
+                            delegatedCandidates.push({ namespace: key, siblingKeys, contextText })
+                        }
+                    }
+                }
+            }
+        }
+        else if (ts.isCaseClause(node)) {
+            const lit = getStringLiteralValue(unwrapExpr(node.expression))
+            if (lit !== undefined) {
+                topLevelDefs.add(lit)
+                caseLiterals.add(lit)
+                if (lit.includes('.')) dotPathLiterals.add(lit)
+            }
+        }
+        else if (ts.isCallExpression(node)) {
+            if (!extractPickMembers(node)) {
+                const { receiver, name } = getCalleeInfo(node.expression)
+                const excludedReceiver = receiver !== undefined && NON_IPC_RECEIVERS.has(receiver)
+                const excludedDirect = receiver === undefined && name !== undefined && NON_RPC_LOG_CALLEES.has(name)
+                if (!excludedReceiver && !excludedDirect && node.arguments.length >= 1) {
+                    const arg0 = getStringLiteralValue(unwrapExpr(node.arguments[0]))
+                    if (arg0 !== undefined) {
+                        if (node.arguments.length >= 2 || (name !== undefined && IPC_SINGLE_ARG_VERB_RE.test(name))) {
+                            topLevelDefs.add(arg0)
+                            if (arg0.includes('.')) dotPathLiterals.add(arg0)
+                        }
+                    }
+                }
+            }
+        }
+        else if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+            if (node.text.includes('.')) {
+                const parent = node.parent
+                if (parent && ts.isCallExpression(parent)) {
+                    const { receiver, name } = getCalleeInfo(parent.expression)
+                    const excluded = (receiver !== undefined && NON_IPC_RECEIVERS.has(receiver))
+                        || (receiver === undefined && name !== undefined && NON_RPC_LOG_CALLEES.has(name))
+                    if (!excluded) dotPathLiterals.add(node.text)
+                }
+                else if (
+                    parent
+                    && (ts.isPropertyAssignment(parent) || ts.isArrayLiteralExpression(parent) || ts.isBinaryExpression(parent) || ts.isVariableDeclaration(parent))
+                ) {
+                    dotPathLiterals.add(node.text)
+                }
+            }
+        }
+
+        ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+    return {
+        topLevelDefs,
+        nestedDefs,
+        explicitNamespaces,
+        delegatedCandidates,
+        dotPathLiterals,
+        pickBareLiterals,
+        caseLiterals,
+    }
+}
+
+/**
+ * Extract server-side event emissions (`events.foo(...)`, `emit('foo', ...)`, `{ type: 'foo', ... }`).
+ */
+function extractEventServerFacts(sf: ts.SourceFile): EventServerFacts {
+    const propertyReads = new Set<string>()
+    const discriminantObjects = new Set<string>()
+    const emitCallArg0 = new Set<string>()
+
+    function visit(node: ts.Node): void {
+        if (isSkippedAstSubtree(node)) return
+
+        if (ts.isPropertyAccessExpression(node)) {
+            if (!isAssignmentTarget(node)) {
+                propertyReads.add(node.name.text)
+            }
+        }
+        else if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+            if (!isAssignmentTarget(node)) {
+                const key = getStringLiteralValue(unwrapExpr(node.argumentExpression))
+                if (key !== undefined) propertyReads.add(key)
+            }
+        }
+        else if (ts.isPropertyAssignment(node)) {
+            const propName = getPropertyNameText(node.name)
+            if (propName && EVENT_DISCRIMINANT_KEYS.has(propName)) {
+                const val = getStringLiteralValue(unwrapExpr(node.initializer))
+                if (val !== undefined) discriminantObjects.add(val)
+            }
+        }
+        else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+            const { receiver, name } = getCalleeInfo(node.expression)
+            const excludedReceiver = receiver !== undefined && NON_IPC_RECEIVERS.has(receiver)
+            const excludedDirect = receiver === undefined && name !== undefined && NON_RPC_LOG_CALLEES.has(name)
+            if (!excludedReceiver && !excludedDirect) {
+                const arg0 = getStringLiteralValue(unwrapExpr(node.arguments[0]))
+                if (arg0 !== undefined && (name !== undefined && EVENT_EMIT_VERB_RE.test(name))) {
+                    emitCallArg0.add(arg0)
+                }
+            }
+        }
+
+        ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+    return { propertyReads, discriminantObjects, emitCallArg0 }
+}
+
+/**
+ * Extract client-side event listeners (`case 'foo':`, `e.type === 'foo'`, `on('foo', fn)`,
+ * handler map objects `{ foo: (...) => ... }`, and `events.foo` reads).
+ */
+function extractEventClientFacts(sf: ts.SourceFile): EventClientFacts {
+    const caseAndCompareLiterals = new Set<string>()
+    const listenerCallArg0 = new Set<string>()
+    const handlerMapKeys = new Set<string>()
+    const propertyReads = new Set<string>()
+
+    function visit(node: ts.Node): void {
+        if (isSkippedAstSubtree(node)) return
+
+        if (ts.isCaseClause(node)) {
+            const lit = getStringLiteralValue(unwrapExpr(node.expression))
+            if (lit !== undefined) caseAndCompareLiterals.add(lit)
+        }
+        else if (ts.isBinaryExpression(node)) {
+            const op = node.operatorToken.kind
+            if (
+                op === ts.SyntaxKind.EqualsEqualsEqualsToken
+                || op === ts.SyntaxKind.EqualsEqualsToken
+                || op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+                || op === ts.SyntaxKind.ExclamationEqualsToken
+            ) {
+                const leftLit = getStringLiteralValue(unwrapExpr(node.left))
+                const rightLit = getStringLiteralValue(unwrapExpr(node.right))
+                if (leftLit !== undefined) caseAndCompareLiterals.add(leftLit)
+                if (rightLit !== undefined) caseAndCompareLiterals.add(rightLit)
+            }
+        }
+        else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+            const { receiver, name } = getCalleeInfo(node.expression)
+            const excludedReceiver = receiver !== undefined && NON_IPC_RECEIVERS.has(receiver)
+            const excludedDirect = receiver === undefined && name !== undefined && NON_RPC_LOG_CALLEES.has(name)
+            if (!excludedReceiver && !excludedDirect) {
+                const arg0 = getStringLiteralValue(unwrapExpr(node.arguments[0]))
+                if (arg0 !== undefined && name !== undefined && EVENT_LISTEN_VERB_RE.test(name)) {
+                    listenerCallArg0.add(arg0)
+                }
+            }
+        }
+        else if (ts.isObjectLiteralExpression(node)) {
+            const ctx = getObjectLiteralContext(node, sf)
+            const isEventHandlerObj = /event|handler|listener|callback|hook|sink/i.test(ctx)
+            for (const prop of node.properties) {
+                if (ts.isMethodDeclaration(prop)) {
+                    const key = getPropertyNameText(prop.name)
+                    if (key) handlerMapKeys.add(key)
+                }
+                else if (ts.isPropertyAssignment(prop)) {
+                    const key = getPropertyNameText(prop.name)
+                    if (key && (isFunctionLikeValue(prop.initializer) || isEventHandlerObj)) {
+                        handlerMapKeys.add(key)
+                    }
+                }
+                else if (ts.isShorthandPropertyAssignment(prop) && isEventHandlerObj) {
+                    handlerMapKeys.add(prop.name.text)
+                }
+            }
+        }
+        else if (ts.isPropertyAccessExpression(node)) {
+            if (!isAssignmentTarget(node)) {
+                propertyReads.add(node.name.text)
+            }
+        }
+        else if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+            if (!isAssignmentTarget(node)) {
+                const key = getStringLiteralValue(unwrapExpr(node.argumentExpression))
+                if (key !== undefined) propertyReads.add(key)
+            }
+        }
+
+        ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+    return { caseAndCompareLiterals, listenerCallArg0, handlerMapKeys, propertyReads }
+}
+
+/**
+ * Extract shared internal non-type imports and defined/called symbols from a parity group member.
+ */
+function extractParityMemberFacts(sf: ts.SourceFile, relPath: string): ParityMemberFacts {
+    const importsByModule = new Map<string, Set<string>>()
+    const symbolToModule = new Map<string, string>()
+    const allSymbols = new Set<string>()
+
+    for (const stmt of sf.statements) {
+        if (!ts.isImportDeclaration(stmt) || !stmt.importClause) continue
+        if (stmt.importClause.isTypeOnly) continue
+        if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue
+
+        const rawSpec = stmt.moduleSpecifier.text
+        const canonicalMod = canonicalizeInternalModule(relPath, rawSpec)
+        const bindings = stmt.importClause.namedBindings
+
+        if (stmt.importClause.name) {
+            allSymbols.add(stmt.importClause.name.text)
+        }
+        if (bindings && ts.isNamedImports(bindings)) {
+            for (const el of bindings.elements) {
+                if (el.isTypeOnly) continue
+                const local = el.name.text
+                const original = el.propertyName ? el.propertyName.text : local
+                allSymbols.add(original)
+                allSymbols.add(local)
+                if (canonicalMod) {
+                    addToMapSet(importsByModule, canonicalMod, original)
+                    if (!symbolToModule.has(original)) {
+                        symbolToModule.set(original, canonicalMod)
+                    }
+                }
+            }
+        }
+    }
+
+    function visit(node: ts.Node): void {
+        if (isSkippedAstSubtree(node)) return
+
+        if (ts.isFunctionDeclaration(node) && node.name) {
+            allSymbols.add(node.name.text)
+        }
+        else if (ts.isClassDeclaration(node) && node.name) {
+            allSymbols.add(node.name.text)
+        }
+        else if (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
+            const key = getPropertyNameText(node.name)
+            if (key) allSymbols.add(key)
+        }
+        else if (ts.isPropertyDeclaration(node)) {
+            const key = getPropertyNameText(node.name)
+            if (key) allSymbols.add(key)
+        }
+        else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && hasExportModifier(node.parent.parent)) {
+            allSymbols.add(node.name.text)
+        }
+        else if (ts.isPropertyAccessExpression(node)) {
+            allSymbols.add(node.name.text)
+        }
+        else if (ts.isCallExpression(node)) {
+            const { name } = getCalleeInfo(node.expression)
+            if (name) allSymbols.add(name)
+        }
+        else if (ts.isIdentifier(node)) {
+            allSymbols.add(node.text)
+        }
+
+        ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+    return { importsByModule, symbolToModule, allSymbols }
+}
+
 function buildDeadFinding(params: {
     kind: DeadContractKind
     contractName: string
@@ -840,6 +2211,8 @@ export function analyzeContracts(params: {
 }): ContractGraphReport {
     const config = params.config ?? {}
     const tables = config.tables ?? []
+    const rpcInterfaces = config.rpcInterfaces ?? []
+    const parityGroups = config.parityGroups ?? []
     const scanRawElectronIpc = config.scanRawElectronIpc !== false
 
     // Normalize file paths and build normalized content lookup.
@@ -857,10 +2230,14 @@ export function analyzeContracts(params: {
         }
     }
 
-    // Lazy per-file AST and fact caches (shared across all tables & raw IPC scan).
+    // Lazy per-file AST and fact caches (shared across all tables, RPC interfaces & raw IPC scan).
     const sourceFileCache = new Map<string, ts.SourceFile | null>()
     const clientReadsCache = new Map<string, Set<string>>()
     const serverFactsCache = new Map<string, ServerFileFacts>()
+    const rpcClientFactsCache = new Map<string, RpcClientFacts>()
+    const rpcServerFactsCache = new Map<string, RpcServerFacts>()
+    const eventClientFactsCache = new Map<string, EventClientFacts>()
+    const eventServerFactsCache = new Map<string, EventServerFacts>()
 
     function getSourceFile(relPath: string): ts.SourceFile | null {
         const cached = sourceFileCache.get(relPath)
@@ -899,6 +2276,71 @@ export function analyzeContracts(params: {
                     handlerMaps: [],
                 }
             serverFactsCache.set(relPath, cached)
+        }
+        return cached
+    }
+
+    function getRpcClientFacts(relPath: string): RpcClientFacts {
+        let cached = rpcClientFactsCache.get(relPath)
+        if (!cached) {
+            const sf = getSourceFile(relPath)
+            cached = sf
+                ? extractRpcClientFacts(sf)
+                : { topLevelReads: new Set(), qualifiedPaths: new Set(), rpcCallLiterals: new Set() }
+            rpcClientFactsCache.set(relPath, cached)
+        }
+        return cached
+    }
+
+    function getRpcServerFacts(relPath: string): RpcServerFacts {
+        let cached = rpcServerFactsCache.get(relPath)
+        if (!cached) {
+            const sf = getSourceFile(relPath)
+            cached = sf
+                ? extractRpcServerFacts(sf)
+                : {
+                    topLevelDefs: new Set(),
+                    nestedDefs: new Set(),
+                    explicitNamespaces: new Set(),
+                    delegatedCandidates: [],
+                    dotPathLiterals: new Set(),
+                    pickBareLiterals: new Set(),
+                    caseLiterals: new Set(),
+                }
+            rpcServerFactsCache.set(relPath, cached)
+        }
+        return cached
+    }
+
+    function getEventClientFacts(relPath: string): EventClientFacts {
+        let cached = eventClientFactsCache.get(relPath)
+        if (!cached) {
+            const sf = getSourceFile(relPath)
+            cached = sf
+                ? extractEventClientFacts(sf)
+                : {
+                    caseAndCompareLiterals: new Set(),
+                    listenerCallArg0: new Set(),
+                    handlerMapKeys: new Set(),
+                    propertyReads: new Set(),
+                }
+            eventClientFactsCache.set(relPath, cached)
+        }
+        return cached
+    }
+
+    function getEventServerFacts(relPath: string): EventServerFacts {
+        let cached = eventServerFactsCache.get(relPath)
+        if (!cached) {
+            const sf = getSourceFile(relPath)
+            cached = sf
+                ? extractEventServerFacts(sf)
+                : {
+                    propertyReads: new Set(),
+                    discriminantObjects: new Set(),
+                    emitCallArg0: new Set(),
+                }
+            eventServerFactsCache.set(relPath, cached)
         }
         return cached
     }
@@ -1025,7 +2467,235 @@ export function analyzeContracts(params: {
         })
     }
 
-    // 2. Zero-config Raw Electron IPC pairing
+    // 2. Configured TypeScript RPC / Event Interfaces
+    for (const spec of rpcInterfaces) {
+        const { endpoints } = parseRpcInterface(spec, getSourceFile, normalizedContents)
+        const allowUnused = new Set(spec.allowUnused ?? [])
+        const allServerPrefixes = [...spec.serverPrefixes, ...(spec.serverFiles ?? [])]
+        // Note: Do NOT auto-ignore contractFile/resolvedFile for TS interfaces/type aliases:
+        // type declarations are already skipped by `isSkippedAstSubtree`, and real codebases
+        // frequently co-locate `export interface HostEvents` with the runtime emitter (`host.ts`).
+        const ignoredList = [...(spec.ignoreFiles ?? [])]
+
+        const clientFiles: string[] = []
+        const serverFiles: string[] = []
+        for (const file of normalizedFiles) {
+            if (isSkippedSourceFile(file) || isIgnoredFile(file, ignoredList)) continue
+            const isServer = matchesAnyPrefix(file, allServerPrefixes)
+            if (isServer) {
+                serverFiles.push(file)
+            }
+            else if (matchesAnyPrefix(file, spec.clientPrefixes)) {
+                clientFiles.push(file)
+            }
+        }
+
+        let deadCount = 0
+
+        if (spec.mode === 'rpc') {
+            // Collect known top-level keys/namespaces of this interface so delegated namespace checks stay precise.
+            const interfaceTopKeys = new Set<string>()
+            for (const ep of endpoints) {
+                const top = ep.endpoint.split('.')[0]
+                if (top) interfaceTopKeys.add(top)
+            }
+
+            // Build inverted client indices.
+            const clientTopIndex = new Map<string, Set<string>>()
+            const clientQualifiedIndex = new Map<string, Set<string>>()
+            const clientLiteralIndex = new Map<string, Set<string>>()
+            for (const file of clientFiles) {
+                const facts = getRpcClientFacts(file)
+                for (const name of facts.topLevelReads) addToMapSet(clientTopIndex, name, file)
+                for (const q of facts.qualifiedPaths) addToMapSet(clientQualifiedIndex, q, file)
+                for (const lit of facts.rpcCallLiterals) addToMapSet(clientLiteralIndex, lit, file)
+            }
+
+            // Build inverted server indices.
+            const serverTopIndex = new Map<string, Set<string>>()
+            const serverNestedIndex = new Map<string, Set<string>>()
+            const serverDotLiteralIndex = new Map<string, Set<string>>()
+            const serverDelegatedNsIndex = new Map<string, Set<string>>()
+            const serverPickBareIndex = new Map<string, Set<string>>()
+            const serverCaseIndex = new Map<string, Set<string>>()
+            const serverExplicitNamespaces = new Set<string>()
+
+            for (const file of serverFiles) {
+                const facts = getRpcServerFacts(file)
+                for (const name of facts.topLevelDefs) addToMapSet(serverTopIndex, name, file)
+                for (const nested of facts.nestedDefs) addToMapSet(serverNestedIndex, nested, file)
+                for (const lit of facts.dotPathLiterals) addToMapSet(serverDotLiteralIndex, lit, file)
+                for (const k of facts.pickBareLiterals) addToMapSet(serverPickBareIndex, k, file)
+                for (const k of facts.caseLiterals) addToMapSet(serverCaseIndex, k, file)
+                for (const ns of facts.explicitNamespaces) serverExplicitNamespaces.add(ns)
+
+                for (const cand of facts.delegatedCandidates) {
+                    const topNs = cand.namespace.split('.')[0]
+                    if (!interfaceTopKeys.has(topNs)) continue
+                    let matchingSiblings = 0
+                    for (const sib of cand.siblingKeys) {
+                        if (interfaceTopKeys.has(sib)) matchingSiblings++
+                    }
+                    const ctxMatches = cand.contextText.includes(spec.interfaceExport)
+                        || SERVER_HANDLER_VAR_RE.test(cand.contextText)
+                        || /\bimpl\b/i.test(cand.contextText)
+                    const enoughSiblings = matchingSiblings >= 2 || (interfaceTopKeys.size === 1 && matchingSiblings === 1)
+                    if (ctxMatches || enoughSiblings) {
+                        addToMapSet(serverDelegatedNsIndex, cand.namespace, file)
+                    }
+                }
+            }
+
+            for (const ep of endpoints) {
+                if (allowUnused.has(ep.endpoint)) continue
+
+                const clientRefSet = new Set<string>()
+                const serverRefSet = new Set<string>()
+                const addAll = (target: Set<string>, set?: Set<string>) => {
+                    if (!set) return
+                    for (const f of set) target.add(f)
+                }
+
+                if (!ep.namespace) {
+                    addAll(clientRefSet, clientTopIndex.get(ep.endpoint))
+                    addAll(clientRefSet, clientLiteralIndex.get(ep.endpoint))
+                    addAll(serverRefSet, serverTopIndex.get(ep.endpoint))
+                }
+                else {
+                    addAll(clientRefSet, clientQualifiedIndex.get(ep.endpoint))
+                    addAll(clientRefSet, clientLiteralIndex.get(ep.endpoint))
+
+                    addAll(serverRefSet, serverNestedIndex.get(ep.endpoint))
+                    addAll(serverRefSet, serverDotLiteralIndex.get(ep.endpoint))
+                    // Only apply namespace delegation or bare pick/case fallback when no server file
+                    // explicitly enumerated that namespace as an object literal or `pick(ns, [...])`.
+                    if (!serverExplicitNamespaces.has(ep.namespace)) {
+                        addAll(serverRefSet, serverDelegatedNsIndex.get(ep.namespace))
+                        const rootNs = ep.namespace.split('.')[0]
+                        if (rootNs !== ep.namespace && !serverExplicitNamespaces.has(rootNs)) {
+                            addAll(serverRefSet, serverDelegatedNsIndex.get(rootNs))
+                        }
+                        addAll(serverRefSet, serverPickBareIndex.get(ep.leaf))
+                        addAll(serverRefSet, serverCaseIndex.get(ep.leaf))
+                    }
+                }
+
+                const clientRefs = [...clientRefSet].sort()
+                const serverRefs = [...serverRefSet].sort()
+
+                let kind: DeadContractKind | undefined
+                if (clientRefs.length === 0 && serverRefs.length === 0) {
+                    kind = 'orphan-contract-endpoint'
+                }
+                else if (clientRefs.length === 0 && serverRefs.length > 0) {
+                    kind = 'dead-client-endpoint'
+                }
+                else if (clientRefs.length > 0 && serverRefs.length === 0) {
+                    kind = 'dead-server-endpoint'
+                }
+
+                if (kind) {
+                    deadCount++
+                    deadEndpoints.push(buildDeadFinding({
+                        kind,
+                        contractName: spec.name,
+                        endpoint: ep.endpoint,
+                        endpointKind: 'call',
+                        channelRef: `${spec.interfaceExport}.${ep.endpoint}`,
+                        contractFile: ep.sourceFile,
+                        line: ep.line,
+                        clientRefs,
+                        serverRefs,
+                    }))
+                }
+            }
+        }
+        else {
+            // mode === 'events'
+            const clientCaseIndex = new Map<string, Set<string>>()
+            const clientListenArg0Index = new Map<string, Set<string>>()
+            const clientHandlerKeyIndex = new Map<string, Set<string>>()
+            const clientPropReadIndex = new Map<string, Set<string>>()
+
+            for (const file of clientFiles) {
+                const facts = getEventClientFacts(file)
+                for (const v of facts.caseAndCompareLiterals) addToMapSet(clientCaseIndex, v, file)
+                for (const v of facts.listenerCallArg0) addToMapSet(clientListenArg0Index, v, file)
+                for (const v of facts.handlerMapKeys) addToMapSet(clientHandlerKeyIndex, v, file)
+                for (const v of facts.propertyReads) addToMapSet(clientPropReadIndex, v, file)
+            }
+
+            const serverPropReadIndex = new Map<string, Set<string>>()
+            const serverDiscriminantIndex = new Map<string, Set<string>>()
+            const serverEmitArg0Index = new Map<string, Set<string>>()
+
+            for (const file of serverFiles) {
+                const facts = getEventServerFacts(file)
+                for (const v of facts.propertyReads) addToMapSet(serverPropReadIndex, v, file)
+                for (const v of facts.discriminantObjects) addToMapSet(serverDiscriminantIndex, v, file)
+                for (const v of facts.emitCallArg0) addToMapSet(serverEmitArg0Index, v, file)
+            }
+
+            for (const ep of endpoints) {
+                if (allowUnused.has(ep.endpoint)) continue
+
+                const clientRefSet = new Set<string>()
+                const serverRefSet = new Set<string>()
+                const addAll = (target: Set<string>, set?: Set<string>) => {
+                    if (!set) return
+                    for (const f of set) target.add(f)
+                }
+
+                addAll(clientRefSet, clientCaseIndex.get(ep.endpoint))
+                addAll(clientRefSet, clientListenArg0Index.get(ep.endpoint))
+                addAll(clientRefSet, clientHandlerKeyIndex.get(ep.endpoint))
+                if (!ep.isDiscriminatedUnion) {
+                    addAll(clientRefSet, clientPropReadIndex.get(ep.endpoint))
+                }
+
+                addAll(serverRefSet, serverDiscriminantIndex.get(ep.endpoint))
+                addAll(serverRefSet, serverEmitArg0Index.get(ep.endpoint))
+                addAll(serverRefSet, serverPropReadIndex.get(ep.endpoint))
+
+                const clientRefs = [...clientRefSet].sort()
+                const serverRefs = [...serverRefSet].sort()
+
+                let kind: DeadContractKind | undefined
+                if (clientRefs.length === 0 && serverRefs.length === 0) {
+                    kind = 'orphan-contract-endpoint'
+                }
+                else if (clientRefs.length === 0 && serverRefs.length > 0) {
+                    kind = 'dead-client-endpoint'
+                }
+                else if (clientRefs.length > 0 && serverRefs.length === 0) {
+                    kind = 'dead-server-endpoint'
+                }
+
+                if (kind) {
+                    deadCount++
+                    deadEndpoints.push(buildDeadFinding({
+                        kind,
+                        contractName: spec.name,
+                        endpoint: ep.endpoint,
+                        endpointKind: 'push',
+                        channelRef: `${spec.interfaceExport}.${ep.endpoint}`,
+                        contractFile: ep.sourceFile,
+                        line: ep.line,
+                        clientRefs,
+                        serverRefs,
+                    }))
+                }
+            }
+        }
+
+        byContract.push({
+            name: spec.name,
+            total: endpoints.length,
+            dead: deadCount,
+        })
+    }
+
+    // 3. Zero-config Raw Electron IPC pairing
     if (scanRawElectronIpc) {
         interface RawChannelEntry {
             channel: string
@@ -1120,6 +2790,124 @@ export function analyzeContracts(params: {
         }
     }
 
+    // 4. Sibling Implementation Parity Matrix
+    const parityGaps: ParityGap[] = []
+    for (const group of parityGroups) {
+        const resolvedMembers: Array<{ id: string, file: string, facts: ParityMemberFacts }> = []
+        for (const member of group.members) {
+            const normFile = normalizePath(member.file)
+            const sf = getSourceFile(normFile)
+            if (!sf) continue
+            resolvedMembers.push({
+                id: member.id,
+                file: normFile,
+                facts: extractParityMemberFacts(sf, normFile),
+            })
+        }
+        if (resolvedMembers.length < 2) continue
+
+        const coveredSymbols = new Set<string>()
+
+        // 4a. Explicit requiredSymbols check.
+        for (const sym of group.requiredSymbols ?? []) {
+            coveredSymbols.add(sym)
+            const presentIn: string[] = []
+            const missingIn: Array<{ id: string, file: string }> = []
+            const moduleVotes = new Map<string, number>()
+
+            for (const m of resolvedMembers) {
+                if (m.facts.allSymbols.has(sym)) {
+                    presentIn.push(m.id)
+                    const mod = m.facts.symbolToModule.get(sym)
+                    if (mod) moduleVotes.set(mod, (moduleVotes.get(mod) ?? 0) + 1)
+                }
+                else {
+                    missingIn.push({ id: m.id, file: m.file })
+                }
+            }
+
+            if (missingIn.length > 0) {
+                let sourceModule: string | undefined
+                let bestCount = 0
+                for (const [mod, count] of moduleVotes) {
+                    if (count > bestCount) {
+                        bestCount = count
+                        sourceModule = mod
+                    }
+                }
+                presentIn.sort()
+                missingIn.sort((a, b) => a.id.localeCompare(b.id))
+                const missingList = missingIn.map(m => `${m.id} (${m.file})`).join(', ')
+                parityGaps.push({
+                    groupName: group.name,
+                    symbol: sym,
+                    sourceModule,
+                    presentIn,
+                    missingIn,
+                    detail: `Required contract symbol "${sym}" in parity group "${group.name}" is present in ${presentIn.length}/${resolvedMembers.length} members and missing in: ${missingList}.`,
+                    fix: sourceModule
+                        ? `Import and use "${sym}" from "${sourceModule}" (or implement equivalent handling) in: ${missingList}.`
+                        : `Adopt or implement "${sym}" consistently in: ${missingList}.`,
+                })
+            }
+        }
+
+        // 4b. Auto-consensus check on shared internal imported contract symbols.
+        const threshold = group.consensusThreshold ?? 0.65
+        const minConsensusCount = Math.max(3, Math.ceil(resolvedMembers.length * threshold))
+        if (resolvedMembers.length >= 3 && minConsensusCount < resolvedMembers.length) {
+            // Count how many members import each canonical internal module.
+            const moduleImporters = new Map<string, Set<string>>()
+            const symbolImporters = new Map<string, { sourceModule: string, symbol: string, members: Set<string> }>()
+
+            for (const m of resolvedMembers) {
+                for (const [mod, syms] of m.facts.importsByModule) {
+                    addToMapSet(moduleImporters, mod, m.id)
+                    for (const sym of syms) {
+                        if (GENERIC_PARITY_HELPERS.has(sym) || coveredSymbols.has(sym)) continue
+                        const key = `${mod}::${sym}`
+                        let entry = symbolImporters.get(key)
+                        if (!entry) {
+                            entry = { sourceModule: mod, symbol: sym, members: new Set() }
+                            symbolImporters.set(key, entry)
+                        }
+                        entry.members.add(m.id)
+                    }
+                }
+            }
+
+            for (const entry of symbolImporters.values()) {
+                const modCount = moduleImporters.get(entry.sourceModule)?.size ?? 0
+                if (modCount < 3) continue
+                if (entry.members.size < minConsensusCount || entry.members.size >= resolvedMembers.length) continue
+
+                const presentIn = [...entry.members].sort()
+                const missingIn = resolvedMembers
+                    .filter(m => !entry.members.has(m.id))
+                    .map(m => ({ id: m.id, file: m.file }))
+                    .sort((a, b) => a.id.localeCompare(b.id))
+                const missingList = missingIn.map(m => `${m.id} (${m.file})`).join(', ')
+
+                parityGaps.push({
+                    groupName: group.name,
+                    symbol: entry.symbol,
+                    sourceModule: entry.sourceModule,
+                    presentIn,
+                    missingIn,
+                    detail: `Shared contract symbol "${entry.symbol}" (from "${entry.sourceModule}") is used by ${presentIn.length}/${resolvedMembers.length} members of "${group.name}" (${presentIn.join(', ')}) but missing in: ${missingList}.`,
+                    fix: `Verify whether ${missingList} should also import and apply "${entry.symbol}" from "${entry.sourceModule}" to stay consistent with sibling implementations.`,
+                })
+            }
+        }
+    }
+
+    parityGaps.sort((a, b) =>
+        a.groupName.localeCompare(b.groupName)
+        || a.missingIn.length - b.missingIn.length
+        || a.symbol.localeCompare(b.symbol)
+        || (a.sourceModule ?? '').localeCompare(b.sourceModule ?? ''),
+    )
+
     deadEndpoints.sort((a, b) =>
         a.contractName.localeCompare(b.contractName)
         || a.kind.localeCompare(b.kind)
@@ -1133,5 +2921,6 @@ export function analyzeContracts(params: {
         totalEndpoints,
         deadEndpoints,
         byContract,
+        parityGaps,
     }
 }

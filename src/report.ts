@@ -8,6 +8,7 @@
 //   Horizontal (`--rule <name>`)              Full repo slice for a single rule
 //   Flat (`--all`)                            Full untruncated diagnostic across all categories
 import type { ApiHygieneReport } from './apiHygiene'
+import type { AsyncRaceReport } from './asyncRace'
 import type { BootLeakReport } from './bootLeak'
 import type { ResolvedRemeltConfig } from './config'
 import type { ContractGraphReport } from './contractGraph'
@@ -19,6 +20,9 @@ import type { CloneGroup } from './dupes'
 import type { GenerationComparison } from './generation'
 import type { CoChangePair } from './gitHistory'
 import type { GravityReport } from './gravity'
+import type { KeepAliveLeakReport } from './keepAliveLeak'
+import type { LifecycleLeakReport } from './lifecycleLeak'
+import type { PlatformHygieneReport } from './platformHygiene'
 import type {
     AccessSite,
     ContainerCohesion,
@@ -163,18 +167,26 @@ export function printSummaryTable(report: ArchReport, elapsedMs: number) {
     const hasGlobalData = report.bootLeak.bootEntries.length > 0
         || report.reactiveStorm.detectedReactiveStores.length > 0
         || report.contracts.totalEndpoints > 0
+        || report.keepAliveLeak.keepAliveRoots.length > 0
         || (s.bootLeak ?? 0) > 0
         || (s.reactiveWriteBurst ?? 0) > 0
         || (s.reactiveBroadcastStorm ?? 0) > 0
         || (s.deadContract ?? 0) > 0
+        || (s.lifecycleLeak ?? 0) > 0
+        || (s.platformHygiene ?? 0) > 0
+        || (s.asyncRace ?? 0) > 0
+        || (s.keepAliveLeak ?? 0) > 0
     if (hasGlobalData) {
         const meta: string[] = []
         if (report.bootLeak.bootFileCount > 0) meta.push(`${report.bootLeak.bootFileCount} boot files`)
         if (report.reactiveStorm.detectedReactiveStores.length > 0) meta.push(`${report.reactiveStorm.detectedReactiveStores.length} reactive stores`)
         if (report.contracts.totalEndpoints > 0) meta.push(`${report.contracts.totalEndpoints} contract endpoints`)
+        if (report.keepAliveLeak.hostedComponents > 0) meta.push(`${report.keepAliveLeak.hostedComponents} KeepAlive comps`)
         console.log(`  Global Topology & Runtime Impact (${meta.join(', ')}):`)
         console.log(`  ${fmt('bootLeak', s.bootLeak ?? 0)}    ${fmt('reactiveWriteBurst', s.reactiveWriteBurst ?? 0)}`)
         console.log(`  ${fmt('reactiveBroadcastStorm', s.reactiveBroadcastStorm ?? 0)}    ${fmt('deadContract', s.deadContract ?? 0)}`)
+        console.log(`  ${fmt('lifecycleLeak', s.lifecycleLeak ?? 0)}    ${fmt('platformHygiene', s.platformHygiene ?? 0)}`)
+        console.log(`  ${fmt('asyncRace', s.asyncRace ?? 0)}    ${fmt('keepAliveLeak', s.keepAliveLeak ?? 0)}`)
     }
 }
 
@@ -1481,6 +1493,18 @@ export function printRuleReport(report: ArchReport, rule: RuleFilter, elapsedMs:
     else if (rule === 'gravity') {
         count = printGravityReport(report.gravity)
     }
+    else if (rule === 'lifecycleLeak') {
+        count = printLifecycleLeakReport(report.lifecycleLeak)
+    }
+    else if (rule === 'platformHygiene') {
+        count = printPlatformHygieneReport(report.platformHygiene)
+    }
+    else if (rule === 'asyncRace') {
+        count = printAsyncRaceReport(report.asyncRace)
+    }
+    else if (rule === 'keepAliveLeak') {
+        count = printKeepAliveLeakReport(report.keepAliveLeak)
+    }
     else if (rule === 'expanded') {
         count = report.expandedHotFunctions.length
         printExpandedHotFunctions(report.expandedHotFunctions, undefined, true)
@@ -1630,7 +1654,7 @@ export function printFullReport(report: ArchReport, elapsedMs: number, delta?: D
         report.frontend.perfBugs,
         true,
     )
-    if (report.bootLeak.vendorLeaks.length > 0 || report.bootLeak.lazyBarrelLeaks.length > 0) {
+    if (report.bootLeak.vendorLeaks.length > 0 || report.bootLeak.lazyBarrelLeaks.length > 0 || report.bootLeak.startupWaterfalls.length > 0) {
         printBootLeakReport(report.bootLeak)
     }
     if (
@@ -1640,8 +1664,20 @@ export function printFullReport(report: ArchReport, elapsedMs: number, delta?: D
     ) {
         printReactiveStormReport(report.reactiveStorm)
     }
-    if (report.contracts.deadEndpoints.length > 0) {
+    if (report.contracts.deadEndpoints.length > 0 || report.contracts.parityGaps.length > 0) {
         printContractsReport(report.contracts)
+    }
+    if (report.lifecycleLeak.findings.length > 0) {
+        printLifecycleLeakReport(report.lifecycleLeak)
+    }
+    if (report.platformHygiene.findings.length > 0) {
+        printPlatformHygieneReport(report.platformHygiene)
+    }
+    if (report.asyncRace.staleWrites > 0 || report.asyncRace.wallClockRaces > 0) {
+        printAsyncRaceReport(report.asyncRace)
+    }
+    if (report.keepAliveLeak.unguardedEffects > 0) {
+        printKeepAliveLeakReport(report.keepAliveLeak)
     }
 
     if (report.splitExports.length > 0) {
@@ -2166,12 +2202,12 @@ export function printMutationReport(mut: MutationReport, elapsedMs: number): boo
 // (`--rule boot`, `--rule reactive`, `--rule contracts`, `--rule gravity`)
 // ============================================================================
 function printBootLeakReport(bl: BootLeakReport): number {
-    const total = bl.vendorLeaks.length + bl.lazyBarrelLeaks.length
-    console.log(`\nBoot-Graph Leak Audit (${bl.bootEntries.length} entry, ${bl.bootFileCount} static boot files):`)
+    const total = bl.vendorLeaks.length + bl.lazyBarrelLeaks.length + bl.startupWaterfalls.length
+    console.log(`\nBoot-Graph Leak & Startup Audit (${bl.bootEntries.length} entry, ${bl.bootFileCount} static boot files):`)
     if (bl.vendorLeaks.length > 0) {
-        console.log(`\n  Heavy Vendor Boot Leaks (${bl.vendorLeaks.length}):`)
+        console.log(`\n  Heavy Vendor / Forbidden Boot Leaks (${bl.vendorLeaks.length}):`)
         for (const v of bl.vendorLeaks) {
-            const kb = v.estimatedBytes > 0 ? `${Math.round(v.estimatedBytes / 1024)}KB` : 'known-heavy'
+            const kb = v.estimatedBytes > 0 ? `${Math.round(v.estimatedBytes / 1024)}KB` : v.kind === 'forbidden-boot-import' ? 'forbidden' : 'known-heavy'
             console.log(`    [${kb.padStart(11)}] ${v.vendor}  <-  ${v.culpritFile}:${v.line}`)
             console.log(`                  chain: ${v.chain.join(' -> ')}`)
             console.log(`                  fix:   ${v.fix}`)
@@ -2183,6 +2219,13 @@ function printBootLeakReport(bl: BootLeakReport): number {
             const vendors = l.pulledHeavyVendors.length > 0 ? ` pulls=[${l.pulledHeavyVendors.join(', ')}]` : ''
             console.log(`    ${l.barrelFile}:${l.line} -> ${l.targetFile}  {${l.exportedNames.join(', ')}} (${l.subtreeFileCount} files${vendors})`)
             console.log(`      fix: ${l.fix}`)
+        }
+    }
+    if (bl.startupWaterfalls.length > 0) {
+        console.log(`\n  Startup Critical-Path Waterfalls (${bl.startupWaterfalls.length}):`)
+        for (const w of bl.startupWaterfalls) {
+            console.log(`    [${w.kind.padEnd(21)}] ${w.file}:${w.line}  ${w.detail}`)
+            console.log(`      fix: ${w.fix}`)
         }
     }
     return total
@@ -2245,6 +2288,15 @@ function printContractsReport(cr: ContractGraphReport): number {
             console.log(`      fix: ${d.fix}`)
         }
     }
+    if (cr.parityGaps.length > 0) {
+        console.log(`\n  Sibling Implementation Parity Gaps (${cr.parityGaps.length}):`)
+        for (const p of cr.parityGaps) {
+            console.log(
+                `    [${p.groupName}] ${p.symbol}${p.sourceModule ? ` (${p.sourceModule})` : ''}: present in [${p.presentIn.join(', ')}], missing in [${p.missingIn.map(m => m.id).join(', ')}]`,
+            )
+            console.log(`      fix: ${p.fix}`)
+        }
+    }
     return cr.deadEndpoints.length
 }
 
@@ -2276,4 +2328,71 @@ function printGravityReport(gr: GravityReport): number {
         }
     }
     return gr.parallelDriftClusters.length + gr.shotgunSpreads.length
+}
+
+function printLifecycleLeakReport(lr: LifecycleLeakReport): number {
+    console.log(
+        `\nLifecycle & Teardown Symmetry Audit (${lr.uncleanedResources} uncleaned resources, ${lr.poisonedGates} poisoned in-flight gates):`,
+    )
+    if (lr.findings.length > 0) {
+        for (const f of lr.findings) {
+            const td = f.teardownMethod ? ` (teardown: ${f.teardownMethod})` : ''
+            console.log(`  [${f.kind.padEnd(22)}] ${f.file}:${f.line}  ${f.owner}.${f.resource}${td}`)
+            console.log(`    detail: ${f.detail}`)
+            console.log(`    fix:    ${f.fix}`)
+        }
+    }
+    return lr.findings.length
+}
+
+function printPlatformHygieneReport(pr: PlatformHygieneReport): number {
+    console.log(`\nPlatform Boundary & Runtime Hygiene Audit (${pr.findings.length} finding(s)):`)
+    if (pr.findings.length > 0) {
+        for (const f of pr.findings) {
+            console.log(`  [${f.kind.padEnd(21)}] ${f.file}:${f.line}  ${f.symbol}`)
+            console.log(`    detail: ${f.detail}`)
+            console.log(`    fix:    ${f.fix}`)
+        }
+    }
+    return pr.findings.length
+}
+
+function printAsyncRaceReport(ar: AsyncRaceReport): number {
+    const errors = ar.findings.filter(f => f.severity === 'error')
+    const advisories = ar.findings.filter(f => f.severity === 'advisory')
+    console.log(
+        `\nAsync Race & State-Machine Guard Audit (${ar.staleWrites} stale write-after-await, ${ar.wallClockRaces} wall-clock race, ${ar.unserializedMutators} advisory):`,
+    )
+    if (errors.length > 0) {
+        console.log(`\n  Errors (${errors.length}):`)
+        for (const f of errors) {
+            const guard = f.guardHint ? ` [guards: ${f.guardHint}]` : ''
+            console.log(`    [${f.kind.padEnd(22)}] ${f.file}:${f.line}  ${f.owner}.${f.method}() -> ${f.mutatedField}${guard}`)
+            console.log(`      fix: ${f.fix}`)
+        }
+    }
+    if (advisories.length > 0) {
+        console.log(`\n  Advisory (${advisories.length}):`)
+        for (const f of advisories.slice(0, 20)) {
+            console.log(`    [${f.kind.padEnd(25)}] ${f.file}:${f.line}  ${f.owner}.${f.method}() -> ${f.mutatedField}`)
+            console.log(`      fix: ${f.fix}`)
+        }
+        if (advisories.length > 20) console.log(`    ... (+${advisories.length - 20} more)`)
+    }
+    return errors.length
+}
+
+function printKeepAliveLeakReport(kr: KeepAliveLeakReport): number {
+    console.log(
+        `\nKeepAlive Hidden-View Leak Audit (${kr.keepAliveRoots.length} roots, ${kr.hostedComponents} hosted components, ${kr.unguardedEffects} unguarded effects, ${kr.unguardedSubscriptions} advisory subscriptions):`,
+    )
+    if (kr.findings.length > 0) {
+        for (const f of kr.findings) {
+            const tag = f.severity === 'advisory' ? 'advisory' : 'error'
+            console.log(`  [${tag.padEnd(8)} ${f.resource.padEnd(26)}] ${f.file}:${f.line}  ${f.component}`)
+            console.log(`    chain: ${f.keepAliveChain.join(' -> ')}`)
+            console.log(`    fix:   ${f.fix}`)
+        }
+    }
+    return kr.unguardedEffects
 }
