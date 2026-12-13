@@ -31,7 +31,7 @@ npx archray
 ## 为什么做 archray
 
 - **默认安静，出事直给**：全绿时只输出 2 行回执；有违规时只打印 `> 0` 的指标并附带前 5 条 `file:line` 精准坐标，不刷屏 35 行全 0 表格，建议型雷达默认折叠（需要时加 `--radar` / `--verbose`）。
-- **把 React 当一等公民**：构建真实 React Fiber 组件图，直接识别 Zustand v5 / React 19 不稳定 selector 无限重渲染白屏（`useStore(s => s.items ?? [])`）、`useEffect` 派生状态级联、遗漏 cleanup、渲染期副作用、组件内嵌套定义组件导致的重挂载陷阱、以及跨层 prop drilling。
+- **基于统一 State IR 的 React 生态一等公民**：将 **React 19**（`useState`/`useRef`/`useEffect`）、**Zustand v5**、**Jotai**、**Recoil**、**Valtio**、**TanStack Query**、**SWR**、**MobX**、**Redux / RTK** 以及 **Next.js App Router（RSC / SSR）** 归一化进同一张跨文件 Function–State 图（按 `import` 门控、未用近 0ms 开销）。自动打通跨库响应式反馈环、混用状态库的组件 LCOM4 聚类、不稳定 selector 死循环崩溃、渲染期建 atom/派生环、`queryKey` 漏依赖、漏包 `observer()`、`await` 后未包 `runInAction`、RSC 服务端密钥泄漏进 `'use client'`，并在 `L2`/`L3`/`--guard`/`--distill`/`--rule state-ir` 中直接透视全仓读写面。
 - **专抓真实线上炸点，不管代码风格**：所有全局运行时检测器均从真实线上 Bug 提炼——启动期误拉重型依赖、未批处理的状态写入风暴、跨进程/前后端死契约（IPC/RPC 孤儿端点）、异步竞态覆写、阻断进程退出的 keepalive 句柄、事件监听与流生命周期泄漏、原子写与 IO 容错、以及零误报安全红线（`unsafe-basename-join`、`unsafe-shell-spawn`、`unvalidated-open-external`、`hardcoded-secret-fallback`）。
 - **为 AI 自主重构闭环设计**：内置改前契约简报（`--guard`）、无实现细节的模块基因蒸馏（`--distill`）、代际晋级门禁（`--compare`）、防糊弄 Diff 审计（`--diff`）、以及零工作区污染的增量变异测试（`--mutation`）。
 
@@ -53,7 +53,7 @@ archray --diff [base]            # 防弱化 Diff 审计（抓删断言、放宽
 archray --mutation [base|file]   # 零工作区污染的增量变异测试
 
 # 链路追踪与 CI 门禁
-archray --rule <name>            # 按单条规则切片（如 ioResilience、frontend、lifecycleLeak）
+archray --rule <name>            # 按单条规则切片（如 state-ir、frontend、ioResilience、lifecycleLeak）
 archray --trace-path <A> <B>     # 查两文件间最短依赖链
 archray --trace-dep <pkg>        # 查某个 npm 包的全仓引用点
 archray --ratchet                # CI 单调不回退门禁
@@ -79,7 +79,7 @@ archray --auto-ratchet           # 改善时自动压低基线，回退直接失
 | 维度 | 核心能力 |
 |---|---|
 | **架构与依赖图** | 进程/区域边界、单向分层、Feature 胶囊隔离、静态/动态循环依赖、符号环、模块环、LCOM4 低内聚容器拆分、多写者共享状态、认知与展开复杂度、高扇出 Hub、过浅目录、逻辑克隆、Knip 死代码 |
-| **React 与前端一等公民** | Fiber 渲染树分析、Zustand v5 不稳定 selector 死循环崩溃、`useEffect` 派生状态级联与缺 cleanup、Hook/组件内聚度、渲染期副作用、嵌套组件定义、跨层 Prop Drilling |
+| **React 与生态一等公民** | Fiber 渲染树与 Hook/组件内聚度（LCOM4）、渲染期副作用、嵌套组件定义、跨层 Prop Drilling；**Zustand v5** 不稳定 selector 死循环崩溃；**Jotai / Recoil / Valtio**（渲染期建 atom、跨文件派生环、无淘汰 `atomFamily`、Recoil 重复 key、Valtio 读原始 proxy / 改 snapshot / 漏取消订阅）；**TanStack Query / SWR**（渲染期 `new QueryClient`、`queryKey`/`useSWR` 漏依赖、`useEffect` 镜像 data、忽略 `AbortSignal`）；**MobX / Redux RTK**（组件漏包 `observer`、reaction 泄漏、`await` 后无 `runInAction`、computed 副作用、`useSelector` 返回新引用、reducer 外直接改 state）；**Next.js / RSC / SSR**（Server Component 调客户端 Hook/DOM、服务端模块泄漏进 `'use client'` 依赖链、客户端漏 `NEXT_PUBLIC_` 前缀、SSR 模块级可变全局状态） |
 | **全局运行时与可靠性** | 启动期重型同步泄漏、状态写入风暴、跨端死 IPC/RPC 契约、异步竞态与缺 `AbortSignal`、未 `unref()` 的定时器/句柄、事件监听与流/Server 生命周期泄漏、原子写与 IO 容错、零误报安全红线 |
 | **验证与测试卫生** | 黑盒种子测试可移植性分级、未测 CRAP 热点、低信号/弱化测试、测试脆弱项（`rmSync` 重试、git 身份、时区日期、固定 sleep）、Diff 防糊弄审计、增量变异测试 |
 

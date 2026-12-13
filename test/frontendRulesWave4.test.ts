@@ -277,15 +277,15 @@ export function AsyncRaces({ id, token, active }: { id: string, token: string, a
 `,
         })
 
-        const hits = report.effectHazards.filter(h => h.kind === 'uncleaned-async-effect')
-        expect(hits).toHaveLength(5)
-        expect(hits.map(h => h.symbol)).toEqual([
-            'useEffect@13',
-            'useEffect@19',
-            'useEffect@26',
-            'useLayoutEffect@34',
-            'useEffect@42',
-        ])
+        // Every async effect is reported exactly once (no duplicate on the same file:line):
+        // effects 2, 3, 4 are covered by async-effect-no-cancel; effects 1 (token/active) and 5 (expression-body void) by uncleaned-async-effect.
+        const asyncHazards = report.effectHazards.filter(
+            h => h.kind === 'async-effect-no-cancel' || h.kind === 'uncleaned-async-effect',
+        )
+        expect(asyncHazards).toHaveLength(5)
+        expect(asyncHazards.map(h => h.line).sort((a, b) => a - b)).toEqual([13, 19, 26, 34, 42])
+        const uncleanedHits = report.effectHazards.filter(h => h.kind === 'uncleaned-async-effect')
+        expect(uncleanedHits.map(h => h.symbol)).toEqual(['useEffect@13', 'useEffect@42'])
     })
 
     it('abstains on empty deps, cleanup returns, AbortController, ref/generation counters, and fire-and-forget non-state async calls', () => {
@@ -384,5 +384,178 @@ export function SuppressedEffect({ id }: { id: string }) {
         })
 
         expect(report.effectHazards).toEqual([])
+    })
+
+    it('deduplicates uncleaned-async-effect when async-effect-no-cancel already fires on the same (file, line)', () => {
+        const report = analyzeFiles({
+            'src/features/DedupEffect.tsx': `
+import { useEffect, useState } from 'react'
+declare function fetchUser(id: string): Promise<string>
+
+export function DedupEffect({ id }: { id: string }) {
+    const [user, setUser] = useState('')
+    useEffect(() => {
+        void fetchUser(id).then(res => setUser(res))
+    }, [id])
+    return <div>{user}</div>
+}
+`,
+        })
+
+        const sameLine = report.effectHazards.filter(h => h.file === 'src/features/DedupEffect.tsx' && h.line === 7)
+        expect(sameLine).toHaveLength(1)
+        expect(sameLine[0].kind).toBe('async-effect-no-cancel')
+        expect(report.effectHazards.filter(h => h.kind === 'uncleaned-async-effect')).toEqual([])
+    })
+})
+
+describe('frontendRules — SPA entry detection & broken-code-split attribution', () => {
+    function parseFacts(rel: string, code: string) {
+        const kind = rel.endsWith('.tsx') || rel.endsWith('.jsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+        const sf = ts.createSourceFile(rel, code, ts.ScriptTarget.Latest, true, kind)
+        return extractFrontendFileFacts(rel, sf)
+    }
+
+    it('ignores createRoot inside template string literals', () => {
+        const facts = parseFacts(
+            'src/components/TsxRenderer.tsx',
+            `
+export function renderSandboxHtml(code: string) {
+    return \`<!DOCTYPE html>
+<html>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { createRoot } from 'react-dom/client'
+      createRoot(document.getElementById('root')).render(App())
+      \${code}
+    </script>
+  </body>
+</html>\`
+}
+`,
+        )
+        expect(facts.isSpaEntry).toBe(false)
+    })
+
+    it('ignores imperative modal/portal createRoot on document.createElement containers', () => {
+        const directCall = parseFacts(
+            'src/lib/utils/toast.tsx',
+            `
+import { createRoot } from 'react-dom/client'
+export function showToast(msg: string) {
+    createRoot(document.createElement('div')).render(<div>{msg}</div>)
+}
+`,
+        )
+        expect(directCall.isSpaEntry).toBe(false)
+
+        const viaLocalVar = parseFacts(
+            'src/lib/utils/confirm.tsx',
+            `
+import { createRoot } from 'react-dom/client'
+export function confirmDialog(msg: string): Promise<boolean> {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    return new Promise(resolve => {
+        const root = createRoot(container)
+        root.render(<button onClick={() => { root.unmount(); resolve(true) }}>{msg}</button>)
+    })
+}
+`,
+        )
+        expect(viaLocalVar.isSpaEntry).toBe(false)
+    })
+
+    it('treats real SPA boot entries calling createRoot / hydrateRoot on mount roots as SPA entries', () => {
+        const directRoot = parseFacts(
+            'src/main.tsx',
+            `
+import { createRoot } from 'react-dom/client'
+import { App } from './App'
+createRoot(document.getElementById('root')!).render(<App />)
+`,
+        )
+        expect(directRoot.isSpaEntry).toBe(true)
+
+        const bootstrapFn = parseFacts(
+            'src/bootstrap.tsx',
+            `
+import ReactDOM from 'react-dom/client'
+import { App } from './App'
+export function mountApp() {
+    const el = document.getElementById('root')!
+    ReactDOM.createRoot(el).render(<App />)
+}
+`,
+        )
+        expect(bootstrapFn.isSpaEntry).toBe(true)
+
+        const hydrateEntry = parseFacts(
+            'src/hydrate.tsx',
+            `
+import { hydrateRoot } from 'react-dom/client'
+import { App } from './App'
+hydrateRoot(document.getElementById('root')!, <App />)
+`,
+        )
+        expect(hydrateEntry.isSpaEntry).toBe(true)
+    })
+
+    it('attributes broken-code-split to the importer file matching dyn.line while preserving eager chain details', () => {
+        const sources: Record<string, string> = {
+            'src/main.tsx': `
+import { createRoot } from 'react-dom/client'
+import { initChatStore } from './store/chat'
+initChatStore()
+createRoot(document.getElementById('root')!).render(<div />)
+`,
+            'src/store/chat.ts': `
+import { migrateV1Chat } from '../models/migrateV1Chat'
+export function initChatStore() {
+    return migrateV1Chat()
+}
+export async function lazyMigrate() {
+    const mod = await import('../models/migrateV1Chat')
+    return mod.migrateV1Chat()
+}
+`,
+            'src/models/migrateV1Chat.ts': `
+export function migrateV1Chat() { return 1 }
+`,
+        }
+        const reactFiles = []
+        const frontendFiles = []
+        for (const [rel, code] of Object.entries(sources)) {
+            const kind = rel.endsWith('.tsx') || rel.endsWith('.jsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+            const sf = ts.createSourceFile(rel, code, ts.ScriptTarget.Latest, true, kind)
+            reactFiles.push({ file: rel, facts: extractReactGraphFileFacts(rel, sf) })
+            frontendFiles.push({ file: rel, facts: extractFrontendFileFacts(rel, sf) })
+        }
+        const report = analyzeFrontendRules({
+            reactFiles,
+            frontendFiles,
+            storeShallowMap: {},
+            staticValueImports: new Map([
+                ['src/main.tsx', ['src/store/chat.ts']],
+                ['src/store/chat.ts', ['src/models/migrateV1Chat.ts']],
+            ]),
+            resolveDynamicSpecifier: (fromFile, spec) =>
+                fromFile === 'src/store/chat.ts' && spec === '../models/migrateV1Chat'
+                    ? 'src/models/migrateV1Chat.ts'
+                    : null,
+        })
+
+        const hits = report.perfBugs.filter(p => p.kind === 'broken-code-split')
+        expect(hits).toHaveLength(1)
+        expect(hits[0]).toMatchObject({
+            kind: 'broken-code-split',
+            file: 'src/store/chat.ts',
+            symbol: '../models/migrateV1Chat',
+            line: 7,
+        })
+        expect(hits[0].detail).toContain('src/store/chat.ts:7')
+        expect(hits[0].detail).toContain('src/main.tsx -> src/store/chat.ts -> src/models/migrateV1Chat.ts')
+        expect(hits[0].fix).toContain('src/models/migrateV1Chat.ts')
     })
 })

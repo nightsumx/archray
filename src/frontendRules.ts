@@ -8,6 +8,30 @@
 //   4. perfBugs:      layoutThrashing, highFreqStateBomb, blobUrlLeak, nestedInteractiveHtml, brokenCodeSplit
 import ts from 'typescript'
 import type {
+    AtomEffectHazardKind,
+    AtomMemoLeakKind,
+    AtomPerfBugKind,
+    AtomRenderBugKind,
+} from './ecosystemAtoms'
+import type {
+    MobxReduxEffectHazardKind,
+    MobxReduxMemoLeakKind,
+    MobxReduxPerfBugKind,
+    MobxReduxRenderBugKind,
+} from './ecosystemMobxRedux'
+import type {
+    NextRscEffectHazardKind,
+    NextRscMemoLeakKind,
+    NextRscPerfBugKind,
+    NextRscRenderBugKind,
+} from './ecosystemNextRsc'
+import type {
+    QueryEffectHazardKind,
+    QueryMemoLeakKind,
+    QueryPerfBugKind,
+    QueryRenderBugKind,
+} from './ecosystemQuery'
+import type {
     ReactGraphFileInput,
     ReactMemoKind,
     ReactUnitFacts,
@@ -132,6 +156,10 @@ export type FrontendRenderBugKind =
     | 'direct-state-mutation'
     | 'stateful-index-key'
     | 'unstable-store-selector'
+    | AtomRenderBugKind
+    | QueryRenderBugKind
+    | MobxReduxRenderBugKind
+    | NextRscRenderBugKind
 
 export interface FrontendRenderBug {
     kind: FrontendRenderBugKind
@@ -147,6 +175,10 @@ export type FrontendMemoLeakKind =
     | 'broken-memo-boundary'
     | 'unstable-context-value'
     | 'unstable-selector'
+    | AtomMemoLeakKind
+    | QueryMemoLeakKind
+    | MobxReduxMemoLeakKind
+    | NextRscMemoLeakKind
 
 export interface FrontendMemoLeak {
     kind: FrontendMemoLeakKind
@@ -162,6 +194,11 @@ export type FrontendEffectHazardKind =
     | 'async-effect-no-cancel'
     | 'effect-missing-cleanup'
     | 'uncleaned-async-effect'
+    | 'cross-library-state-cycle'
+    | AtomEffectHazardKind
+    | QueryEffectHazardKind
+    | MobxReduxEffectHazardKind
+    | NextRscEffectHazardKind
 
 export interface FrontendEffectHazard {
     kind: FrontendEffectHazardKind
@@ -179,6 +216,10 @@ export type FrontendPerfBugKind =
     | 'blob-url-leak'
     | 'nested-interactive-html'
     | 'broken-code-split'
+    | AtomPerfBugKind
+    | QueryPerfBugKind
+    | MobxReduxPerfBugKind
+    | NextRscPerfBugKind
 
 export interface FrontendPerfBug {
     kind: FrontendPerfBugKind
@@ -219,10 +260,110 @@ function unwrapExpr(expr: ts.Expression): ts.Expression {
     return cur
 }
 
+function isCreateElementCall(expr: ts.Expression): boolean {
+    const inner = unwrapExpr(expr)
+    if (!ts.isCallExpression(inner)) return false
+    const callee = unwrapExpr(inner.expression)
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'createElement') return false
+    const obj = unwrapExpr(callee.expression)
+    if (ts.isIdentifier(obj)) {
+        return obj.text === 'document' || obj.text === 'doc' || obj.text === 'ownerDocument'
+    }
+    if (ts.isPropertyAccessExpression(obj)) {
+        return obj.name.text === 'document' || obj.name.text === 'ownerDocument'
+    }
+    return false
+}
+
 function isSpaEntryFile(rel: string, sf: ts.SourceFile): boolean {
     if (!rel.endsWith('.tsx') && !rel.endsWith('.jsx') && !rel.endsWith('.ts')) return false
-    const text = sf.getText()
-    return /\b(?:createRoot|hydrateRoot)\s*\(/.test(text)
+
+    const scopes: Map<string, boolean>[] = [new Map()]
+
+    const lookupCreateElement = (name: string): boolean => {
+        for (let i = scopes.length - 1; i >= 0; i--) {
+            const val = scopes[i].get(name)
+            if (val !== undefined) return val
+        }
+        return false
+    }
+
+    const markAssigned = (name: string, isCreated: boolean) => {
+        for (let i = scopes.length - 1; i >= 0; i--) {
+            if (scopes[i].has(name)) {
+                scopes[i].set(name, isCreated)
+                return
+            }
+        }
+        scopes[scopes.length - 1].set(name, isCreated)
+    }
+
+    const exprIsCreatedElement = (expr: ts.Expression): boolean => {
+        const inner = unwrapExpr(expr)
+        if (isCreateElementCall(inner)) return true
+        if (ts.isIdentifier(inner)) return lookupCreateElement(inner.text)
+        return false
+    }
+
+    let found = false
+
+    const walk = (n: ts.Node) => {
+        if (found || ts.isTypeNode(n)) return
+
+        const pushesScope =
+            ts.isBlock(n)
+            || ts.isFunctionDeclaration(n)
+            || ts.isFunctionExpression(n)
+            || ts.isArrowFunction(n)
+            || ts.isMethodDeclaration(n)
+            || ts.isConstructorDeclaration(n)
+            || ts.isModuleBlock(n)
+            || ts.isCaseClause(n)
+            || ts.isDefaultClause(n)
+
+        if (pushesScope) {
+            const scope = new Map<string, boolean>()
+            if (ts.isFunctionLike(n)) {
+                for (const p of n.parameters) {
+                    if (ts.isIdentifier(p.name)) scope.set(p.name.text, false)
+                }
+            }
+            scopes.push(scope)
+        }
+
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+            const isCreated = n.initializer ? exprIsCreatedElement(n.initializer) : false
+            scopes[scopes.length - 1].set(n.name.text, isCreated)
+        }
+        else if (
+            ts.isBinaryExpression(n)
+            && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
+            && ts.isIdentifier(n.left)
+        ) {
+            markAssigned(n.left.text, exprIsCreatedElement(n.right))
+        }
+        else if (ts.isCallExpression(n)) {
+            const callee = unwrapExpr(n.expression)
+            const isRootCall =
+                (ts.isIdentifier(callee) && (callee.text === 'createRoot' || callee.text === 'hydrateRoot'))
+                || (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'createRoot' || callee.name.text === 'hydrateRoot'))
+            if (isRootCall) {
+                const containerArg = n.arguments[0]
+                if (!containerArg || !exprIsCreatedElement(containerArg)) {
+                    found = true
+                    if (pushesScope) scopes.pop()
+                    return
+                }
+            }
+        }
+
+        ts.forEachChild(n, walk)
+
+        if (pushesScope) scopes.pop()
+    }
+
+    walk(sf)
+    return found
 }
 
 function scanLoopBodyForThrash(body: ts.Node): { reads: string[], writes: string[] } {
@@ -1351,7 +1492,7 @@ function detectBrokenCodeSplits(
             }
             perfBugs.push({
                 kind: 'broken-code-split',
-                file: target,
+                file,
                 symbol: dyn.specifier,
                 line: dyn.line,
                 detail: `Dynamic chunk (${file}:${dyn.line}) is also statically imported on the eager boot path: ${chain.join(' -> ')}`,
@@ -1401,6 +1542,13 @@ export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrand
         }
     }
 
+    const asyncNoCancelSites = new Set<string>()
+    for (const h of effectHazards) {
+        if (h.kind === 'async-effect-no-cancel') {
+            asyncNoCancelSites.add(`${h.file}:${h.line}`)
+        }
+    }
+
     for (const { file, facts } of input.frontendFiles) {
         for (const sel of facts.unstableStoreSelectors ?? []) {
             if (!sel.isDirectUseStore) {
@@ -1422,6 +1570,7 @@ export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrand
             })
         }
         for (const eff of facts.uncleanedAsyncEffects ?? []) {
+            if (asyncNoCancelSites.has(`${file}:${eff.line}`)) continue
             effectHazards.push({
                 kind: 'uncleaned-async-effect',
                 file,

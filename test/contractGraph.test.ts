@@ -408,6 +408,156 @@ ipcMain.handle('orphan:raw', () => {})
         expect(disabled.deadEndpoints).toEqual([])
     })
 
+    it('pairs raw Electron IPC channels through contextBridge.exposeInMainWorld generic bridges while flagging uncalled handlers dead', () => {
+        // Put renderer files BEFORE preload to verify two-pass bridge discovery is order-independent.
+        const report = runWithFiles({
+            'src/auth.ts': `
+export async function login() {
+    return (window as any).electronAPI.invoke('oauth:google')
+}
+`,
+            'src/tools.ts': `
+export async function runTool(name: string, args: unknown) {
+    return (window as any).electronAPI.invoke('execute-tool', { name, args })
+}
+`,
+            'src/updater.ts': `
+declare const electronAPI: any
+export function setupUpdater() {
+    window.electronAPI.on('update:ready', () => {})
+    window.electronAPI!.invoke('update:quitAndInstall')
+    window.electronAPI?.invoke('update:check')
+    globalThis.electronAPI.send('telemetry:ping', { ok: true })
+    electronAPI.once('app:booted', () => {})
+    electronAPI.addListener('app:focus', () => {})
+    const api = (window as any).electronAPI
+    api?.invoke('settings:load')
+    window.ipcRenderer.invoke('window:minimize')
+    // Non-existent server handler called through bridge should still be flagged dead-server-endpoint
+    window.electronAPI!.invoke('missing:bridge-handler')
+}
+`,
+            'electron/preload/index.ts': `
+import { contextBridge, ipcRenderer } from 'electron'
+
+contextBridge.exposeInMainWorld('ipcRenderer', {
+    on(...args: any[]) {
+        const [channel, listener] = args
+        return ipcRenderer.on(channel, (event, ...rest) => listener(event, ...rest))
+    },
+    invoke(...args: any[]) {
+        const [channel, ...omit] = args
+        return ipcRenderer.invoke(channel, ...omit)
+    },
+})
+
+contextBridge.exposeInMainWorld('electronAPI', {
+    invoke: (channel: string, ...args: any[]) => ipcRenderer.invoke(channel, ...args),
+    send: (channel: string, ...args: any[]) => ipcRenderer.send(channel, ...args),
+    on: (channel: string, callback: (...args: any[]) => void) => {
+        ipcRenderer.on(channel, (_, ...args) => callback(...args))
+    },
+    once: (channel: string, callback: (...args: any[]) => void) => {
+        ipcRenderer.once(channel, (_, ...args) => callback(...args))
+    },
+    addListener: (channel: string, callback: (...args: any[]) => void) => {
+        ipcRenderer.addListener(channel, (_, ...args) => callback(...args))
+    },
+    off: (channel: string, callback: (...args: any[]) => void) => {
+        ipcRenderer.removeListener(channel, callback)
+    },
+})
+
+// Non-IPC object exposed on window should NOT be treated as a generic IPC bridge
+contextBridge.exposeInMainWorld('appMeta', {
+    version: '1.0.0',
+    on: (name: string) => name,
+})
+`,
+            'electron/main.ts': `
+import { ipcMain } from 'electron'
+ipcMain.handle('oauth:google', async () => ({ token: 'abc' }))
+ipcMain.handle('execute-tool', async () => ({ ok: true }))
+ipcMain.handle('update:quitAndInstall', () => {})
+ipcMain.handle('update:check', async () => false)
+ipcMain.handle('settings:load', async () => ({}))
+ipcMain.handle('window:minimize', () => {})
+ipcMain.on('telemetry:ping', () => {})
+// Truly dead handlers with ZERO callers anywhere
+ipcMain.handle('get-available-tools', async () => [])
+ipcMain.handle('select-directory', async () => null)
+
+export function notify(win: any) {
+    win.webContents.send('update:ready')
+    win.webContents.send('app:booted')
+    win.webContents.send('app:focus')
+    // Non-IPC appMeta.on('meta:unused') must not pair this push channel
+    win.webContents.send('meta:unused')
+}
+`,
+            'src/meta.ts': `
+export function checkMeta() {
+    return (window as any).appMeta.on('meta:unused')
+}
+`,
+        })
+
+        expect(report.byContract).toEqual([{ name: 'electron-raw-ipc', total: 14, dead: 4 }])
+        expect(report.deadEndpoints.map(d => ({
+            endpoint: d.endpoint,
+            kind: d.kind,
+            endpointKind: d.endpointKind,
+        }))).toEqual([
+            {
+                endpoint: 'get-available-tools',
+                kind: 'dead-client-endpoint',
+                endpointKind: 'call',
+            },
+            {
+                endpoint: 'select-directory',
+                kind: 'dead-client-endpoint',
+                endpointKind: 'call',
+            },
+            {
+                endpoint: 'meta:unused',
+                kind: 'dead-client-endpoint',
+                endpointKind: 'push',
+            },
+            {
+                endpoint: 'missing:bridge-handler',
+                kind: 'dead-server-endpoint',
+                endpointKind: 'call',
+            },
+        ])
+    })
+
+    it('discovers exposed bridge when contextBridge.exposeInMainWorld passes a local variable or helper reference', () => {
+        const report = runWithFiles({
+            'electron/preload.ts': `
+import { contextBridge, ipcRenderer } from 'electron'
+const invoke = (ch: string, ...args: unknown[]) => ipcRenderer.invoke(ch, ...args)
+const bridgeObj = { invoke }
+contextBridge.exposeInMainWorld('bridge', bridgeObj)
+`,
+            'electron/main.ts': `
+import { ipcMain } from 'electron'
+ipcMain.handle('db:query', async () => [])
+ipcMain.handle('db:dead', async () => [])
+`,
+            'src/client.ts': `
+export function query() {
+    const { bridge } = window as any
+    return bridge.invoke('db:query')
+}
+`,
+        })
+
+        expect(report.byContract).toEqual([{ name: 'electron-raw-ipc', total: 2, dead: 1 }])
+        expect(report.deadEndpoints.map(d => [d.endpoint, d.kind])).toEqual([
+            ['db:dead', 'dead-client-endpoint'],
+        ])
+    })
+
     it('handles separate export, Object.freeze, spread sub-tables, and missing contract files gracefully', () => {
         const report = runWithFiles(
             {
@@ -812,5 +962,38 @@ export class AgyTuiAgent {
         // SerialLane is only in 2/5 (< 4/5 consensus) and `log` is a generic helper — neither should be flagged.
         expect(bySymbol.has('SerialLane')).toBe(false)
         expect(bySymbol.has('log')).toBe(false)
+    })
+
+    it('does not treat typed preload APIs or shadowed function params as raw IPC bridges', () => {
+        const report = runWithFiles({
+            'electron/preload.ts': `
+import { contextBridge, ipcRenderer } from 'electron'
+const onChannel = (ch: string, cb: (...args: any[]) => void) => ipcRenderer.on(ch, (_e, ...args) => cb(...args))
+contextBridge.exposeInMainWorld('pi', {
+    onAgentEvent: (cb: any) => onChannel('agent:event', cb),
+})
+contextBridge.exposeInMainWorld('electronAPI', {
+    invoke: (ch: string, ...args: any[]) => ipcRenderer.invoke(ch, ...args),
+    on: (ch: string, cb: any) => ipcRenderer.on(ch, cb),
+})
+`,
+            'electron/main.ts': `
+import { ipcMain } from 'electron'
+ipcMain.handle('ping', () => 'pong')
+`,
+            'src/renderer.ts': `
+export function run() {
+    return window.electronAPI.invoke('ping')
+}
+`,
+            'packages/ext/approval.ts': `
+export default function (pi: any, electronAPI: any) {
+    pi.on('turn_start', () => {})
+    electronAPI.on('shadowed_event', () => {})
+}
+`,
+        })
+
+        expect(report.deadEndpoints).toEqual([])
     })
 })

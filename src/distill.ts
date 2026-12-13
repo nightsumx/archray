@@ -107,6 +107,16 @@ export interface ReactComponentGene {
     renderedChildren: string[]
 }
 
+export interface StateContractGene {
+    library: string
+    name: string
+    file: string
+    line: number
+    role: 'owned' | 'read' | 'write'
+    externalReaders: number
+    externalWriters: number
+}
+
 export interface ModuleGenePackage {
     scopePath: string
     scopeKind: 'dir' | 'file'
@@ -131,6 +141,7 @@ export interface ModuleGenePackage {
     untestedHotspots: UntestedHotspot[]
     seedTestCommand: string | null
     reactGenes: ReactComponentGene[]
+    stateContracts?: StateContractGene[]
     v1Rot: {
         violationsOut: number
         violationsIn: number
@@ -1072,6 +1083,73 @@ export function distillModule(
         }))
         .sort((a, b) => b.lcom4 - a.lcom4 || b.stateCount - a.stateCount || a.file.localeCompare(b.file))
 
+    const entityById = new Map(report.stateIr.entities.map(e => [e.id, e]))
+    const extReadersByEntity = new Map<string, Set<string>>()
+    const extWritersByEntity = new Map<string, Set<string>>()
+    for (const r of report.stateIr.reads) {
+        if (!scopeFiles.has(r.file)) {
+            let set = extReadersByEntity.get(r.entityId)
+            if (!set) { set = new Set(); extReadersByEntity.set(r.entityId, set) }
+            set.add(r.file)
+        }
+    }
+    for (const w of report.stateIr.writes) {
+        if (!scopeFiles.has(w.file)) {
+            let set = extWritersByEntity.get(w.entityId)
+            if (!set) { set = new Set(); extWritersByEntity.set(w.entityId, set) }
+            set.add(w.file)
+        }
+    }
+    const stateContracts: StateContractGene[] = []
+    const seenStateContract = new Set<string>()
+    for (const e of report.stateIr.entities) {
+        if (!scopeFiles.has(e.file)) continue
+        const extR = extReadersByEntity.get(e.id)?.size ?? 0
+        const extW = extWritersByEntity.get(e.id)?.size ?? 0
+        if (extR === 0 && extW === 0 && !e.exported) continue
+        seenStateContract.add(`owned:${e.id}`)
+        stateContracts.push({
+            library: e.library,
+            name: e.name,
+            file: e.file,
+            line: e.line,
+            role: 'owned',
+            externalReaders: extR,
+            externalWriters: extW,
+        })
+    }
+    for (const w of report.stateIr.writes) {
+        if (!scopeFiles.has(w.file)) continue
+        const e = entityById.get(w.entityId)
+        if (!e || scopeFiles.has(e.file) || seenStateContract.has(`write:${e.id}`)) continue
+        seenStateContract.add(`write:${e.id}`)
+        stateContracts.push({
+            library: e.library,
+            name: e.name,
+            file: e.file,
+            line: e.line,
+            role: 'write',
+            externalReaders: extReadersByEntity.get(e.id)?.size ?? 0,
+            externalWriters: extWritersByEntity.get(e.id)?.size ?? 0,
+        })
+    }
+    for (const r of report.stateIr.reads) {
+        if (!scopeFiles.has(r.file)) continue
+        const e = entityById.get(r.entityId)
+        if (!e || scopeFiles.has(e.file) || seenStateContract.has(`write:${e.id}`) || seenStateContract.has(`read:${e.id}`)) continue
+        seenStateContract.add(`read:${e.id}`)
+        stateContracts.push({
+            library: e.library,
+            name: e.name,
+            file: e.file,
+            line: e.line,
+            role: 'read',
+            externalReaders: extReadersByEntity.get(e.id)?.size ?? 0,
+            externalWriters: extWritersByEntity.get(e.id)?.size ?? 0,
+        })
+    }
+    stateContracts.sort((a, b) => a.role.localeCompare(b.role) || b.externalReaders - a.externalReaders || a.name.localeCompare(b.name))
+
     const killSignal = report.killSignals.find(k => k.dirPath === scope.path || k.module === scope.path)
 
     return {
@@ -1098,6 +1176,7 @@ export function distillModule(
         untestedHotspots,
         seedTestCommand,
         reactGenes,
+        ...(stateContracts.length > 0 ? { stateContracts } : {}),
         v1Rot,
     }
 }

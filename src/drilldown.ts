@@ -41,6 +41,7 @@ import type { ShallowDirEntry } from './shallowDirs'
 import type { TestReachability, UntestedHotspot } from './untested'
 import { findSCCs } from './graph'
 import { classifyFile, COGNITIVE_LIMIT, computeRootCauseHubs } from './rules'
+import { getSymbolStateSurface } from './stateIr'
 import { computeCrapScore, getTestReachability } from './untested'
 
 export interface NodeMetrics {
@@ -148,6 +149,7 @@ export interface SymbolInspection {
     tests?: TestImpact
     testReachability: TestReachability
     crapScore?: number
+    stateIr?: ReturnType<typeof getSymbolStateSurface>
 }
 
 export interface CycleWithEdges {
@@ -232,6 +234,7 @@ export const RULE_FILTERS = [
     'keepAliveLeak',
     'ioResilience',
     'testHygiene',
+    'stateIr',
     'expanded',
     'dupes',
     'cochange',
@@ -356,6 +359,11 @@ const RULE_ALIASES: Record<string, RuleFilter> = {
     testhygiene: 'testHygiene',
     'test-hygiene': 'testHygiene',
     flaky: 'testHygiene',
+    stateir: 'stateIr',
+    'state-ir': 'stateIr',
+    stategraph: 'stateIr',
+    'state-graph': 'stateIr',
+    state: 'stateIr',
     unisolated: 'lifecycleLeak',
     cog: 'cognitive',
     cognitive: 'cognitive',
@@ -1199,6 +1207,13 @@ export function inspectSymbol(
         ? computeCrapScore(complexity.cyclomatic, 0)
         : undefined
 
+    const symStateIr = getSymbolStateSurface(report.stateIr, file, displayName)
+    const hasStateIr = Boolean(
+        symStateIr.entity
+        || symStateIr.readsEntities.length > 0
+        || symStateIr.writesEntities.length > 0,
+    )
+
     return {
         file,
         query,
@@ -1227,6 +1242,7 @@ export function inspectSymbol(
         tests: report.testImpact.get(file),
         testReachability,
         crapScore,
+        ...(hasStateIr ? { stateIr: symStateIr } : {}),
     }
 }
 

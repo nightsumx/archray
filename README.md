@@ -31,7 +31,7 @@ npx archray
 ## Why archray
 
 - **Quiet by default, ruthless on failure**: Passing runs print 2 lines. Failing runs print *only* metrics `> 0` with top `file:line` locations — no 35-row wall of zeros, no advisory spam unless you pass `--radar` or `--verbose`.
-- **Understands React like a senior frontend engineer**: Builds a real React Fiber component graph — catches Zustand v5 / React 19 unstable selector crashes (`useStore(s => s.items ?? [])`), `useEffect` state-mirror cascades, missing listener/timer cleanups, render-time state mutations, component-inside-component remount traps, and prop drilling.
+- **Understands React & its ecosystem via a Unified State IR**: Normalizes **React 19** (`useState`/`useRef`/`useEffect`), **Zustand v5**, **Jotai**, **Recoil**, **Valtio**, **TanStack Query**, **SWR**, **MobX**, **Redux / RTK**, and **Next.js App Router (RSC / SSR)** into one cross-file Function–State Graph (import-gated, ~0ms when unused). Catches cross-library reactive cycles, component LCOM4 splits across mixed state hooks, unstable selector crashes, atom-in-render/cycle bugs, stale query keys, missing `observer()`, async mutations outside `action`, RSC server-secret leaks to client bundles, and surfaces unified cross-file readers/writers in `L2`, `L3`, `--guard`, `--distill`, and `--rule state-ir`.
 - **Catches real production bugs, not style nits**: Every runtime detector was distilled from recurring real-world bugs across Electron, Node, and browser apps — boot-time eager heavy imports, unbatched store write storms, dead IPC/RPC contracts, stale async races, unref'd keepalive handles, atomic temp-file collisions, unsafe `path.basename` / `shell: true` / `openExternal` security redlines, and flaky tests.
 - **Built for AI-driven refactoring loops**: Includes pre-edit contract briefs (`--guard`), implementation-free module gene specs (`--distill`), generational promotion gates (`--compare`), diff anti-weakening audits (`--diff`), and zero-pollution incremental mutation testing (`--mutation`).
 
@@ -53,7 +53,7 @@ archray --diff [base]            # Anti-weakening audit (catches deleted asserti
 archray --mutation [base|file]   # Zero-working-tree-edit incremental mutation testing
 
 # Tracing & CI gates
-archray --rule <name>            # Slice by a specific rule (e.g. ioResilience, frontend, lifecycleLeak)
+archray --rule <name>            # Slice by a specific rule (e.g. state-ir, frontend, ioResilience, lifecycleLeak)
 archray --trace-path <A> <B>     # Shortest import chain between two files
 archray --trace-dep <pkg>        # Every import site for an npm package
 archray --ratchet                # CI monotonic non-regression gate against baseline
@@ -79,7 +79,7 @@ archray --auto-ratchet           # Automatically lower baseline on improvement
 | Pillar | Highlights |
 |---|---|
 | **Architecture & Graph** | Process/zone boundaries, unidirectional layers, cross-feature isolation, static/dynamic file cycles, symbol cycles, module cycles, LCOM4 split containers, multi-writer shared state, cognitive & expanded complexity, fan-out hubs, shallow dirs, logic clones, Knip dead code |
-| **First-Class React & Frontend** | Fiber render graph, Zustand v5 unstable selector infinite-loop traps, `useEffect` derived-state cascades & missing cleanup, hook/component cohesion, render-phase side effects, nested component definitions, prop drilling |
+| **First-Class React & Ecosystem** | Fiber render graph, hook/component LCOM4 cohesion, render-phase side effects, nested component definitions, prop drilling; **Zustand v5** unstable selector infinite-loop traps; **Jotai / Recoil / Valtio** (`atom-in-render`, derived atom cycles, unbounded `atomFamily`, duplicate Recoil keys, raw proxy reads / snapshot mutations / subscribe leaks); **TanStack Query / SWR** (`QueryClient` in render, missing `queryKey`/`useSWR` deps, `useEffect` data mirroring, ignored `AbortSignal`); **MobX / Redux RTK** (missing `observer`, reaction leaks, post-`await` mutations outside `action`, computed side effects, unstable `useSelector`, state mutation outside reducer); **Next.js / RSC / SSR** (client hooks in Server Components, server secrets imported into `'use client'` graphs, missing `NEXT_PUBLIC_` env prefix, SSR module mutable state) |
 | **Global Runtime & Reliability** | Boot-time heavy/sync leaks, reactive store write storms, dead IPC/RPC contracts, async stale-write races & missing `AbortSignal`, unref'd timers/sockets (`keepAliveLeak`), listener/stream/socket lifecycle leaks, atomic write & `JSON.parse`/stream IO resilience, zero-FP security redlines (`unsafe-basename-join`, `unsafe-shell-spawn`, `unvalidated-open-external`, `hardcoded-secret-fallback`) |
 | **Verification & Test Hygiene** | Portable black-box seed test classification, untested CRAP hotspots, low-signal/weakened tests, flaky test patterns (`rmSync` retry, git identity, local timezone, fixed sleeps), diff anti-weakening audit, incremental mutation testing |
 

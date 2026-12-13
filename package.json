@@ -1,6 +1,6 @@
 {
     "name": "archray",
-    "version": "0.1.1",
+    "version": "0.2.0",
     "description": "High-density static architecture profiler, React Fiber analyzer, and runtime defect gate for TypeScript repositories.",
     "type": "module",
     "main": "./dist/index.js",

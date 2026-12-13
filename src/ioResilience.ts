@@ -3,7 +3,8 @@
 // Pure TypeScript AST static analyzer detecting high-impact I/O, stream,
 // parsing, and memory resilience hazards with strict false-positive suppression:
 //   1. fetch-without-timeout       Unbounded `fetch()` / `globalThis.fetch()` / `window.fetch()`
-//                                  calls with no `signal` property (and no spread/dynamic init).
+//                                  calls with no `signal` property (and no spread/dynamic init
+//                                  or `keepalive: true` beacon).
 //   2. spawn-without-error-handler `child_process.spawn()` calls whose ChildProcess never attaches
 //                                  an `'error'` listener and is never returned or handed to a helper.
 //   3. non-atomic-json-write       Direct `writeFile` / `writeFileSync` of JSON payloads without
@@ -1067,7 +1068,14 @@ function objectLiteralHasSignalOrSpread(obj: ts.ObjectLiteralExpression): boolea
     for (const prop of obj.properties) {
         if (ts.isSpreadAssignment(prop)) return true
         if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'signal') return true
-        if (ts.isPropertyAssignment(prop) || ts.isGetAccessorDeclaration(prop)) {
+        if (ts.isPropertyAssignment(prop)) {
+            const key = getPropertyNameText(prop.name)
+            if (key === 'signal') return true
+            if (key === 'keepalive' && unwrapExpr(prop.initializer).kind === ts.SyntaxKind.TrueKeyword) {
+                return true
+            }
+        }
+        else if (ts.isGetAccessorDeclaration(prop)) {
             if (getPropertyNameText(prop.name) === 'signal') return true
         }
     }

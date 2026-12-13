@@ -32,6 +32,7 @@ import type { ReactGraphReport } from './reactGraph'
 import type { ReactHealthReport } from './reactHealth'
 import type { ReactiveStormReport } from './reactiveStorm'
 import type { ShallowDirEntry } from './shallowDirs'
+import type { StateIrReport } from './stateIr'
 import type { TestHygieneReport } from './testHygiene'
 import type { TestPortabilityReport } from './testPortability'
 import type { UntestedHotspot } from './untested'
@@ -50,6 +51,11 @@ import { analyzeContracts } from './contractGraph'
 import { EMPTY_DEAD_REPORT, runKnip } from './dead'
 import { detectKillSignals } from './distill'
 import { detectLogicClones } from './dupes'
+import { analyzeAtomEcosystem } from './ecosystemAtoms'
+import { analyzeMobxReduxEcosystem } from './ecosystemMobxRedux'
+import { analyzeNextRscEcosystem } from './ecosystemNextRsc'
+import { analyzeStateIr } from './stateIr'
+import { analyzeQueryEcosystem } from './ecosystemQuery'
 import { analyzeGitHistory, EMPTY_GIT_HISTORY } from './gitHistory'
 import { buildFunctionStateGraph, findSCCs, listProdFiles, scanTestImpact } from './graph'
 import { analyzeGravityAndDrift } from './gravity'
@@ -255,6 +261,7 @@ export interface ArchReport {
     reactHealth: ReactHealthReport
     reactGraph: ReactGraphReport
     frontend: FrontendGrandmasterReport
+    stateIr: StateIrReport
     bootLeak: BootLeakReport
     reactiveStorm: ReactiveStormReport
     contracts: ContractGraphReport
@@ -753,35 +760,7 @@ export function analyzeSources(
     }
     const sortedReactDerived = Object.fromEntries(Object.keys(reactDerivedMap).sort().map(k => [k, reactDerivedMap[k]]))
 
-    const feRenderMap: Record<string, number> = {}
-    for (const rb of graph.frontend.renderBugs) {
-        const key = `${rb.file}::${rb.kind}:${rb.component}:${rb.symbol}`
-        feRenderMap[key] = (feRenderMap[key] ?? 0) + 1
-    }
-    const sortedFeRender = Object.fromEntries(Object.keys(feRenderMap).sort().map(k => [k, feRenderMap[k]]))
-
-    const feMemoMap: Record<string, number> = {}
-    for (const ml of graph.frontend.memoLeaks) {
-        const key = `${ml.file}::${ml.kind}:${ml.component}:${ml.symbol}`
-        feMemoMap[key] = (feMemoMap[key] ?? 0) + 1
-    }
-    const sortedFeMemo = Object.fromEntries(Object.keys(feMemoMap).sort().map(k => [k, feMemoMap[k]]))
-
-    const feEffectMap: Record<string, number> = {}
-    for (const eh of graph.frontend.effectHazards) {
-        const key = `${eh.file}::${eh.kind}:${eh.component}`
-        feEffectMap[key] = (feEffectMap[key] ?? 0) + 1
-    }
-    const sortedFeEffect = Object.fromEntries(Object.keys(feEffectMap).sort().map(k => [k, feEffectMap[k]]))
-
-    const fePerfMap: Record<string, number> = {}
-    for (const pb of graph.frontend.perfBugs) {
-        const key = `${pb.file}::${pb.kind}:${pb.symbol}`
-        fePerfMap[key] = (fePerfMap[key] ?? 0) + 1
-    }
-    const sortedFePerf = Object.fromEntries(Object.keys(fePerfMap).sort().map(k => [k, fePerfMap[k]]))
-
-    // Global topology analyzers (boot-graph leaks, reactive storms, cross-process contracts, gravity/drift)
+    // Global topology & ecosystem analyzers (single shared AST parse pool)
     const {
         bootLeak,
         reactiveStorm,
@@ -791,6 +770,11 @@ export function analyzeSources(
         asyncRace,
         keepAliveLeak,
         ioResilience,
+        atomEcosystem,
+        queryEcosystem,
+        mobxReduxEcosystem,
+        nextRscEcosystem,
+        stateIr,
     } = withAstPool(() => {
         const bootLeak = analyzeBootLeaks({
             repoRoot: graphOpts?.cacheRoot ?? '',
@@ -816,6 +800,14 @@ export function analyzeSources(
         const asyncRace = analyzeAsyncRaces(sources, config.asyncRace)
         const keepAliveLeak = analyzeKeepAliveLeaks(sources, fileEdges, graph.reactGraph, config.keepAlive)
         const ioResilience = analyzeIoResilienceSources(sources, config.ioResilience)
+        const atomEcosystem = analyzeAtomEcosystem(sources)
+        const queryEcosystem = analyzeQueryEcosystem(sources)
+        const stateIr = analyzeStateIr(sources)
+        const mobxReduxEcosystem = analyzeMobxReduxEcosystem(sources, {
+            repoRoot: graphOpts?.cacheRoot ?? '',
+            stateIr,
+        })
+        const nextRscEcosystem = analyzeNextRscEcosystem(sources)
         return {
             bootLeak,
             reactiveStorm,
@@ -825,8 +817,103 @@ export function analyzeSources(
             asyncRace,
             keepAliveLeak,
             ioResilience,
+            atomEcosystem,
+            queryEcosystem,
+            mobxReduxEcosystem,
+            nextRscEcosystem,
+            stateIr,
         }
     })
+
+    // Merge ecosystem findings into FrontendGrandmasterReport with deduplication on overlapping selector sites
+    const existingSelectorSites = new Set<string>()
+    for (const rb of graph.frontend.renderBugs) {
+        if (rb.kind === 'unstable-store-selector') existingSelectorSites.add(`${rb.file}:${rb.line}`)
+    }
+    for (const ml of graph.frontend.memoLeaks) {
+        if (ml.kind === 'unstable-selector') existingSelectorSites.add(`${ml.file}:${ml.line}`)
+    }
+    const mergedRenderBugs = [
+        ...graph.frontend.renderBugs,
+        ...atomEcosystem.renderBugs,
+        ...queryEcosystem.renderBugs,
+        ...mobxReduxEcosystem.renderBugs,
+        ...nextRscEcosystem.renderBugs,
+    ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
+    const mergedMemoLeaks = [
+        ...graph.frontend.memoLeaks,
+        ...atomEcosystem.memoLeaks,
+        ...queryEcosystem.memoLeaks,
+        ...mobxReduxEcosystem.memoLeaks.filter(m =>
+            m.kind !== 'redux-unstable-selector' || !existingSelectorSites.has(`${m.file}:${m.line}`),
+        ),
+        ...nextRscEcosystem.memoLeaks,
+    ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
+    const existingCycleSites = new Set<string>([
+        ...graph.reactGraph.effectCycles.map(c => `${c.file}:${c.line}`),
+        ...atomEcosystem.renderBugs.filter(b => b.kind === 'atom-derived-cycle').map(b => `${b.file}:${b.line}`),
+    ])
+    const crossLibCycleHazards = stateIr.crossLibraryCycles
+        .filter(c => !existingCycleSites.has(`${c.file}:${c.line}`))
+        .map(c => ({
+            kind: 'cross-library-state-cycle' as const,
+            file: c.file,
+            component: c.libraries.join(' <-> '),
+            symbol: c.names.join(' -> '),
+            line: c.line,
+            detail: c.detail,
+            fix: c.fix,
+        }))
+    const mergedEffectHazards = [
+        ...graph.frontend.effectHazards,
+        ...atomEcosystem.effectHazards,
+        ...queryEcosystem.effectHazards,
+        ...mobxReduxEcosystem.effectHazards,
+        ...nextRscEcosystem.effectHazards,
+        ...crossLibCycleHazards,
+    ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
+    const mergedPerfBugs = [
+        ...graph.frontend.perfBugs,
+        ...atomEcosystem.perfBugs,
+        ...queryEcosystem.perfBugs,
+        ...mobxReduxEcosystem.perfBugs,
+        ...nextRscEcosystem.perfBugs,
+    ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
+    const frontend: FrontendGrandmasterReport = {
+        renderBugs: mergedRenderBugs,
+        memoLeaks: mergedMemoLeaks,
+        effectHazards: mergedEffectHazards,
+        perfBugs: mergedPerfBugs,
+        eagerEntryFiles: graph.frontend.eagerEntryFiles,
+    }
+
+    const feRenderMap: Record<string, number> = {}
+    for (const rb of frontend.renderBugs) {
+        const key = `${rb.file}::${rb.kind}:${rb.component}:${rb.symbol}`
+        feRenderMap[key] = (feRenderMap[key] ?? 0) + 1
+    }
+    const sortedFeRender = Object.fromEntries(Object.keys(feRenderMap).sort().map(k => [k, feRenderMap[k]]))
+
+    const feMemoMap: Record<string, number> = {}
+    for (const ml of frontend.memoLeaks) {
+        const key = `${ml.file}::${ml.kind}:${ml.component}:${ml.symbol}`
+        feMemoMap[key] = (feMemoMap[key] ?? 0) + 1
+    }
+    const sortedFeMemo = Object.fromEntries(Object.keys(feMemoMap).sort().map(k => [k, feMemoMap[k]]))
+
+    const feEffectMap: Record<string, number> = {}
+    for (const eh of frontend.effectHazards) {
+        const key = `${eh.file}::${eh.kind}:${eh.component}`
+        feEffectMap[key] = (feEffectMap[key] ?? 0) + 1
+    }
+    const sortedFeEffect = Object.fromEntries(Object.keys(feEffectMap).sort().map(k => [k, feEffectMap[k]]))
+
+    const fePerfMap: Record<string, number> = {}
+    for (const pb of frontend.perfBugs) {
+        const key = `${pb.file}::${pb.kind}:${pb.symbol}`
+        fePerfMap[key] = (fePerfMap[key] ?? 0) + 1
+    }
+    const sortedFePerf = Object.fromEntries(Object.keys(fePerfMap).sort().map(k => [k, fePerfMap[k]]))
     const reactHookCountByFile = new Map<string, number>()
     for (const fn of graph.functionComplexities) {
         if (fn.react) {
@@ -952,10 +1039,10 @@ export function analyzeSources(
         reactDerivedEffect: graph.reactGraph.derivedStateEffects.length,
         reactStateMultiWriter: graph.reactGraph.stateMultiWriters.length,
         reactWideSubscription: graph.reactGraph.wideSubscriptions.length,
-        reactRenderBug: graph.frontend.renderBugs.length,
-        reactMemoLeak: graph.frontend.memoLeaks.length,
-        reactEffectHazard: graph.frontend.effectHazards.length,
-        frontendPerfBug: graph.frontend.perfBugs.length,
+        reactRenderBug: frontend.renderBugs.length,
+        reactMemoLeak: frontend.memoLeaks.length,
+        reactEffectHazard: frontend.effectHazards.length,
+        frontendPerfBug: frontend.perfBugs.length,
         bootLeak: bootLeak.vendorLeaks.length + bootLeak.lazyBarrelLeaks.length + bootLeak.startupWaterfalls.length,
         reactiveWriteBurst: reactiveStorm.unbatchedWrites.length,
         reactiveBroadcastStorm: reactiveStorm.broadcastInList.length + reactiveStorm.selectorCollectionLeaks.length,
@@ -996,7 +1083,8 @@ export function analyzeSources(
         lowSignalTests: EMPTY_LOW_SIGNAL_REPORT,
         reactHealth: graph.reactHealth,
         reactGraph: graph.reactGraph,
-        frontend: graph.frontend,
+        frontend,
+        stateIr,
         bootLeak,
         reactiveStorm,
         contracts,

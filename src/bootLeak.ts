@@ -58,18 +58,31 @@ export const DEFAULT_ALLOWED_BOOT_VENDORS: ReadonlySet<string> = new Set([
     'scheduler',
     'react-router',
     'react-router-dom',
+    'mobx',
+    'mobx-react-lite',
+    'mobx-react',
     'zustand',
+    'jotai',
+    'recoil',
+    'valtio',
+    '@reduxjs/toolkit',
+    'react-redux',
     'use-sync-external-store',
+    '@tanstack/react-query',
+    '@tanstack/react-virtual',
+    'swr',
+    'localforage',
+    'dayjs',
+    'date-fns',
+    'es-toolkit',
+    'lodash-es',
+    'lucide-react',
+    'immer',
+    'zod',
     'clsx',
     'tailwind-merge',
     'class-variance-authority',
-    'lucide-react',
     'sonner',
-    'immer',
-    'jotai',
-    'recoil',
-    '@tanstack/react-query',
-    '@tanstack/react-virtual',
 ])
 
 const DEFAULT_ALLOWED_BOOT_PREFIXES: readonly string[] = ['@radix-ui/']
@@ -81,6 +94,7 @@ export const DEFAULT_HEAVY_VENDORS: ReadonlySet<string> = new Set([
     'codemirror',
     '@codemirror/view',
     '@codemirror/state',
+    'tiptap',
     'xterm',
     '@xterm/xterm',
     'mermaid',
@@ -89,19 +103,30 @@ export const DEFAULT_HEAVY_VENDORS: ReadonlySet<string> = new Set([
     'd3',
     'three',
     'katex',
+    'sucrase',
     'pdfjs-dist',
     'pdf-lib',
     'typescript',
+    'prettier',
     'elkjs',
     'cytoscape',
     'xlsx',
     'highlight.js',
     'prismjs',
+    'moment',
     'lodash',
 ])
 
+const DEFAULT_HEAVY_VENDOR_PREFIXES: readonly string[] = ['@codemirror/', '@tiptap/']
+
 const VENDOR_SKIP_DIRS: ReadonlySet<string> = new Set([
     'node_modules',
+    'locale',
+    'locales',
+    'fp',
+    'i18n',
+    'lang',
+    'langs',
     'test',
     'tests',
     '__tests__',
@@ -119,8 +144,11 @@ const VENDOR_SKIP_DIRS: ReadonlySet<string> = new Set([
 
 const VENDOR_SCAN_SUBDIRS = ['dist', 'esm', 'lib', 'build'] as const
 const RUNTIME_ASSET_EXT_RE = /\.(?:[cm]?js|wasm)$/i
+const RUNTIME_JS_EXT_RE = /\.[cm]?js$/i
 const NON_ESM_BUILD_FILE_RE = /(?:\.cjs$|\.(?:cjs|umd|iife)\.)/i
 const STATIC_ASSET_IMPORT_RE = /\.(?:css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot)(?:\?.*)?$/i
+const STATIC_REL_IMPORT_RE = /(?:\bimport\s*["'](\.\.?\/[^"']+)["']|\b(?:import|export)(?:\s+|(?=[{*]))[^"'`;()]*?\bfrom\s*["'](\.\.?\/[^"']+)["']|\brequire\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\))/g
+const MAX_ENTRY_SCAN_FILE_BYTES = 1_000_000
 
 export interface BootEntryRule {
     /** Repo-relative entry file (e.g. 'remote/web/main.tsx'). */
@@ -151,6 +179,8 @@ export interface BootLeakConfig {
     allowedBootVendors?: readonly string[]
     /** External packages explicitly flagged as heavy/lazy-only if reachable from boot (even if node_modules size cannot be read). */
     heavyVendors?: readonly string[]
+    /** External package/subpath patterns forbidden across all boot entries (exact package or subpath prefix match). Overrides allowlist and tree-shaking checks. */
+    forbiddenVendors?: readonly string[]
     /** Size threshold in bytes for auto-detecting heavy node_modules packages (default: 200_000 = 200 KB). */
     heavyVendorBytes?: number
     /** Regex identifying lazy barrel files (default: /(?:^|\/)lazy\.[cm]?tsx?$/). */
@@ -246,6 +276,8 @@ interface ExternalImportSite {
     pkg: string
     spec: string
     line: number
+    /** True when AST confirms every static import/re-export of `spec` in this file uses named bindings only. */
+    namedOnly?: boolean
 }
 
 interface StaticReexportDecl {
@@ -360,8 +392,18 @@ function resolvePackageEntryFile(pkgDir: string, pkgJson: Record<string, unknown
         const base = path.resolve(normalizedPkgDir, rel)
         if (base !== normalizedPkgDir && !base.startsWith(prefix)) continue
 
-        const probes = [base, `${base}.js`, `${base}.mjs`, `${base}.cjs`, path.join(base, 'index.js')]
+        const probes = [
+            base,
+            `${base}.js`,
+            `${base}.mjs`,
+            `${base}.cjs`,
+            path.join(base, 'index.js'),
+            path.join(base, 'index.mjs'),
+            path.join(base, 'index.cjs'),
+        ]
         for (const probe of probes) {
+            if (!RUNTIME_JS_EXT_RE.test(probe)) continue
+            if (probe.endsWith('.map') || /\.d\.[cm]?ts$/i.test(probe)) continue
             try {
                 const st = fs.statSync(probe)
                 if (st.isFile()) return probe
@@ -434,9 +476,146 @@ function scanRuntimeAssetBytes(rootDir: string, preferEsm = false): number {
     return totalBytes
 }
 
+function readPackageJson(pkgDir: string): Record<string, unknown> | undefined {
+    try {
+        const raw = fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8')
+        const parsed: unknown = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            return parsed as Record<string, unknown>
+        }
+    }
+    catch {
+        // ignore malformed package.json
+    }
+    return undefined
+}
+
+function isPackageSideEffectsFalse(
+    repoRoot: string,
+    pkg: string,
+    cache?: Map<string, boolean>,
+): boolean {
+    const cacheKey = `${repoRoot}\0${pkg}`
+    const cached = cache?.get(cacheKey)
+    if (cached !== undefined) return cached
+
+    let result = false
+    const pkgDir = findPackageDir(repoRoot, pkg)
+    if (pkgDir) {
+        const pkgJson = readPackageJson(pkgDir)
+        result = pkgJson?.sideEffects === false
+    }
+
+    cache?.set(cacheKey, result)
+    return result
+}
+
+function resolveRelativePackageFile(
+    fromFile: string,
+    relSpec: string,
+    resolvedPkgDir: string,
+    pkgPrefix: string,
+): string | undefined {
+    const cleanRel = relSpec.split('?', 1)[0]!
+    const base = path.resolve(path.dirname(fromFile), cleanRel)
+    if (base !== resolvedPkgDir && !base.startsWith(pkgPrefix)) return undefined
+
+    const probes = [
+        base,
+        `${base}.js`,
+        `${base}.mjs`,
+        `${base}.cjs`,
+        path.join(base, 'index.js'),
+        path.join(base, 'index.mjs'),
+        path.join(base, 'index.cjs'),
+    ]
+    for (const probe of probes) {
+        if (!RUNTIME_JS_EXT_RE.test(probe)) continue
+        if (probe.endsWith('.map') || /\.d\.[cm]?ts$/i.test(probe)) continue
+        const relToPkg = path.relative(resolvedPkgDir, probe)
+        const segments = relToPkg.split(path.sep)
+        if (segments.slice(0, -1).some(seg => VENDOR_SKIP_DIRS.has(seg))) continue
+        try {
+            if (fs.statSync(probe).isFile()) return probe
+        }
+        catch {
+            // try next probe
+        }
+    }
+    return undefined
+}
+
+/**
+ * Measure the resolved entry file plus any static relative JS chunks reachable from it
+ * inside the package (and co-located `.wasm` payloads in the entry directory), without
+ * double-counting sibling CJS/UMD/dev/prod builds or unreferenced locale/fp/test/docs trees.
+ */
+function measureEntryBundleBytes(resolvedPkgDir: string, primaryEntry: string): number {
+    const pkgPrefix = resolvedPkgDir.endsWith(path.sep) ? resolvedPkgDir : resolvedPkgDir + path.sep
+    const entryAbs = path.resolve(primaryEntry)
+    const visited = new Set<string>([entryAbs])
+    const queue: string[] = [entryAbs]
+    let totalBytes = 0
+
+    for (let head = 0; head < queue.length; head++) {
+        const file = queue[head]!
+        let size = 0
+        try {
+            size = fs.statSync(file).size
+        }
+        catch {
+            continue
+        }
+        totalBytes += size
+
+        if (visited.size >= MAX_VENDOR_SCAN_FILES || size > MAX_ENTRY_SCAN_FILE_BYTES) continue
+
+        let text: string
+        try {
+            text = fs.readFileSync(file, 'utf8')
+        }
+        catch {
+            continue
+        }
+
+        STATIC_REL_IMPORT_RE.lastIndex = 0
+        let match: RegExpExecArray | null
+        while ((match = STATIC_REL_IMPORT_RE.exec(text)) !== null) {
+            const relSpec = match[1] ?? match[2] ?? match[3]
+            if (!relSpec) continue
+            const target = resolveRelativePackageFile(file, relSpec, resolvedPkgDir, pkgPrefix)
+            if (target && !visited.has(target)) {
+                visited.add(target)
+                queue.push(target)
+                if (visited.size >= MAX_VENDOR_SCAN_FILES) break
+            }
+        }
+    }
+
+    // Include co-located `.wasm` payloads in the entry directory (loaded via URL/fetch/fs rather than ES import).
+    const entryDir = path.dirname(entryAbs)
+    try {
+        for (const ent of fs.readdirSync(entryDir, { withFileTypes: true })) {
+            if (!ent.isFile() || !ent.name.endsWith('.wasm')) continue
+            try {
+                totalBytes += fs.statSync(path.join(entryDir, ent.name)).size
+            }
+            catch {
+                // ignore unreadable wasm asset
+            }
+        }
+    }
+    catch {
+        // ignore unreadable entry directory
+    }
+
+    return totalBytes
+}
+
 /**
  * Estimate the shipped JS/WASM size in bytes of an external package under `node_modules`.
- * Walks up parent directories for monorepo layouts and bounds file scans for speed.
+ * Prefers measuring the resolved entry bundle graph from `package.json` (`exports['.']`, `module`,
+ * `browser`, `main`), falling back to a bounded directory scan only when no entry file is found.
  */
 export function estimateVendorBytes(
     repoRoot: string,
@@ -450,40 +629,15 @@ export function estimateVendorBytes(
     let bytes = 0
     const pkgDir = findPackageDir(repoRoot, pkg)
     if (pkgDir) {
-        let pkgJson: Record<string, unknown> | undefined
-        try {
-            const raw = fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8')
-            const parsed: unknown = JSON.parse(raw)
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                pkgJson = parsed as Record<string, unknown>
-            }
-        }
-        catch {
-            // ignore malformed package.json
-        }
-
-        const primaryEntry = pkgJson ? resolvePackageEntryFile(pkgDir, pkgJson) : undefined
-        let entryBytes = 0
-        if (primaryEntry) {
-            try {
-                entryBytes = fs.statSync(primaryEntry).size
-            }
-            catch {
-                entryBytes = 0
-            }
-        }
-
         const resolvedPkgDir = path.resolve(pkgDir)
-        let scanDir: string | undefined
+        const pkgJson = readPackageJson(resolvedPkgDir)
+        const primaryEntry = pkgJson ? resolvePackageEntryFile(resolvedPkgDir, pkgJson) : undefined
 
         if (primaryEntry) {
-            const entryDir = path.dirname(path.resolve(primaryEntry))
-            if (entryDir !== resolvedPkgDir) {
-                scanDir = entryDir
-            }
+            bytes = measureEntryBundleBytes(resolvedPkgDir, primaryEntry)
         }
-
-        if (!scanDir) {
+        else {
+            let scanDir: string | undefined
             for (const sub of VENDOR_SCAN_SUBDIRS) {
                 const candidate = path.join(resolvedPkgDir, sub)
                 try {
@@ -496,13 +650,8 @@ export function estimateVendorBytes(
                     // try next standard build directory
                 }
             }
+            bytes = scanRuntimeAssetBytes(scanDir ?? resolvedPkgDir, false)
         }
-
-        const preferEsm = Boolean(
-            primaryEntry && !NON_ESM_BUILD_FILE_RE.test(path.basename(primaryEntry)),
-        )
-        const scannedBytes = scanRuntimeAssetBytes(scanDir ?? resolvedPkgDir, preferEsm)
-        bytes = Math.max(entryBytes, scannedBytes)
     }
 
     cache?.set(cacheKey, bytes)
@@ -543,6 +692,7 @@ function parseStaticExternalImports(
 
     for (const stmt of sf.statements) {
         let spec: string | undefined
+        let namedOnly = false
 
         if (ts.isImportDeclaration(stmt)) {
             if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
@@ -558,6 +708,7 @@ function parseStaticExternalImports(
                 ) {
                     continue
                 }
+                namedOnly = Boolean(!name && namedBindings && ts.isNamedImports(namedBindings))
             }
             spec = stmt.moduleSpecifier.text
         }
@@ -572,6 +723,7 @@ function parseStaticExternalImports(
             ) {
                 continue
             }
+            namedOnly = Boolean(stmt.exportClause && ts.isNamedExports(stmt.exportClause))
             spec = stmt.moduleSpecifier.text
         }
         else {
@@ -582,7 +734,7 @@ function parseStaticExternalImports(
         const pkg = normalizeExternalPackage(spec)
         if (!pkg) continue
         const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1
-        sites.push({ pkg, spec, line })
+        sites.push({ pkg, spec, line, namedOnly })
     }
 
     return sites
@@ -1361,8 +1513,10 @@ export function analyzeBootLeaks(params: {
 
     const threshold = config?.heavyVendorBytes ?? DEFAULT_HEAVY_VENDOR_BYTES
     const lazyBarrelPattern = stripStatefulFlags(config?.lazyBarrelPattern ?? DEFAULT_LAZY_BARREL_PATTERN)
-    const userHeavy = new Set(config?.heavyVendors ?? [])
-    const allHeavy = new Set<string>([...DEFAULT_HEAVY_VENDORS, ...userHeavy])
+    const userHeavyMatchers = parseVendorMatchers(config?.heavyVendors)
+    const allHeavyExact = new Set<string>([...DEFAULT_HEAVY_VENDORS, ...userHeavyMatchers.exact])
+    const allHeavyPrefixes = [...DEFAULT_HEAVY_VENDOR_PREFIXES, ...userHeavyMatchers.prefixes]
+    const globalForbiddenVendors = config?.forbiddenVendors ?? []
 
     // 1. Build static runtime internal edge map, reexport index, and external import map (keyed by raw spec).
     const internalEdgeDedup = new Map<string, Map<string, InternalEdgeTarget>>()
@@ -1430,6 +1584,7 @@ export function analyzeBootLeaks(params: {
     }
 
     const vendorBytesCache = new Map<string, number>()
+    const sideEffectsCache = new Map<string, boolean>()
 
     const createVendorInspector = (entryRule?: MergedEntryRule) => {
         const entryThreshold = entryRule?.heavyVendorBytes ?? threshold
@@ -1439,31 +1594,51 @@ export function analyzeBootLeaks(params: {
         ])
         const decisionCache = new Map<string, { heavy: boolean, estimatedBytes: number }>()
 
-        return (pkg: string): { heavy: boolean, estimatedBytes: number } => {
-            const cached = decisionCache.get(pkg)
+        return (pkg: string, namedOnly = false): { heavy: boolean, estimatedBytes: number } => {
+            const cacheKey = `${pkg}\0${namedOnly ? '1' : '0'}`
+            const cached = decisionCache.get(cacheKey)
             if (cached) return cached
 
             // Explicit user/entry allow-list overrides defaults and size thresholds.
             if (matchesPatternList(pkg, allowedMatchers.exact, allowedMatchers.prefixes)) {
                 const res = { heavy: false, estimatedBytes: 0 }
-                decisionCache.set(pkg, res)
+                decisionCache.set(cacheKey, res)
                 return res
             }
 
-            // Default framework allow-list unless user explicitly marked it as heavy.
+            const isUserHeavy = matchesPatternList(pkg, userHeavyMatchers.exact, userHeavyMatchers.prefixes)
+
+            // Default framework/runtime/utility allow-list unless user explicitly marked it as heavy.
             if (
                 matchesPatternList(pkg, DEFAULT_ALLOWED_BOOT_VENDORS, DEFAULT_ALLOWED_BOOT_PREFIXES)
-                && !userHeavy.has(pkg)
+                && !isUserHeavy
             ) {
                 const res = { heavy: false, estimatedBytes: 0 }
-                decisionCache.set(pkg, res)
+                decisionCache.set(cacheKey, res)
+                return res
+            }
+
+            // Known non-tree-shakeable / heavy runtimes are always flagged regardless of named import syntax.
+            const isKnownHeavy = matchesPatternList(pkg, allHeavyExact, allHeavyPrefixes)
+            if (isKnownHeavy) {
+                const estimatedBytes = estimateVendorBytes(repoRoot, pkg, vendorBytesCache)
+                const res = { heavy: true, estimatedBytes }
+                decisionCache.set(cacheKey, res)
+                return res
+            }
+
+            // Tree-shakeable named-only imports from packages declaring `"sideEffects": false`
+            // do not pull the entire library into the boot bundle.
+            if (namedOnly && isPackageSideEffectsFalse(repoRoot, pkg, sideEffectsCache)) {
+                const res = { heavy: false, estimatedBytes: 0 }
+                decisionCache.set(cacheKey, res)
                 return res
             }
 
             const estimatedBytes = estimateVendorBytes(repoRoot, pkg, vendorBytesCache)
-            const heavy = allHeavy.has(pkg) || estimatedBytes >= entryThreshold
+            const heavy = estimatedBytes >= entryThreshold
             const res = { heavy, estimatedBytes }
-            decisionCache.set(pkg, res)
+            decisionCache.set(cacheKey, res)
             return res
         }
     }
@@ -1482,7 +1657,7 @@ export function analyzeBootLeaks(params: {
     const getExternalImportsForFile = (file: string): Map<string, ExternalImportSite> | undefined => {
         if (!parsedExternalFiles.has(file)) {
             parsedExternalFiles.add(file)
-            const sourceText = fileContents?.get(file)
+            const sourceText = readSourceText(repoRoot, file, fileContents, diskSourceCache)
             if (sourceText !== undefined) {
                 const internalSpecs = internalEdgeSpecsByFile.get(file)
                 const sites = parseStaticExternalImports(file, sourceText, internalSpecs)
@@ -1492,9 +1667,32 @@ export function analyzeBootLeaks(params: {
                         perFile = new Map()
                         externalByFile.set(file, perFile)
                     }
+                    const astBySpec = new Map<string, ExternalImportSite>()
                     for (const site of sites) {
-                        if (!perFile.has(site.spec)) {
-                            perFile.set(site.spec, site)
+                        const prev = astBySpec.get(site.spec)
+                        if (!prev) {
+                            astBySpec.set(site.spec, { ...site })
+                        }
+                        else {
+                            const combinedNamedOnly = Boolean(prev.namedOnly && site.namedOnly)
+                            const chosenLine = prev.namedOnly && !site.namedOnly
+                                ? site.line
+                                : (!prev.namedOnly && site.namedOnly ? prev.line : Math.min(prev.line, site.line))
+                            astBySpec.set(site.spec, {
+                                pkg: prev.pkg,
+                                spec: prev.spec,
+                                line: chosenLine,
+                                namedOnly: combinedNamedOnly,
+                            })
+                        }
+                    }
+                    for (const [spec, astSite] of astBySpec) {
+                        const existing = perFile.get(spec)
+                        if (!existing) {
+                            perFile.set(spec, astSite)
+                        }
+                        else if (existing.namedOnly === undefined) {
+                            existing.namedOnly = astSite.namedOnly
                         }
                     }
                 }
@@ -1510,7 +1708,10 @@ export function analyzeBootLeaks(params: {
     for (const entry of bootEntries) {
         const entryRule = entryRuleMap.get(entry)
         const entryAliased = entryRule?.aliasedSpecifiers ?? []
-        const entryForbiddenVendors = entryRule?.forbiddenVendors ?? []
+        const entryForbiddenVendors = [
+            ...globalForbiddenVendors,
+            ...(entryRule?.forbiddenVendors ?? []),
+        ]
         const entryForbiddenInternal = entryRule?.forbiddenInternalPrefixes ?? []
         const inspectVendor = createVendorInspector(entryRule)
 
@@ -1526,7 +1727,7 @@ export function analyzeBootLeaks(params: {
                 if (!extMap) continue
                 for (const site of extMap.values()) {
                     if (entryAliased.length > 0 && findMatchingSpecifierPattern(site.spec, entryAliased)) continue
-                    if (inspectVendor(site.pkg).heavy) {
+                    if (inspectVendor(site.pkg, site.namedOnly).heavy) {
                         heavySet.add(site.pkg)
                     }
                 }
@@ -1605,7 +1806,7 @@ export function analyzeBootLeaks(params: {
                     }
 
                     if (reportedVendors.has(site.pkg)) continue
-                    const verdict = inspectVendor(site.pkg)
+                    const verdict = inspectVendor(site.pkg, site.namedOnly)
                     if (!verdict.heavy) continue
 
                     reportedVendors.add(site.pkg)

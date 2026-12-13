@@ -676,4 +676,265 @@ describe('analyzeBootLeaks', () => {
         expect(report.startupWaterfalls[0]!.detail).toContain('2 consecutive independent awaits')
         expect(report.startupWaterfalls[0]!.detail).toContain('lines 2-3')
     })
+
+    it('measures resolved entry bundle size without summing sibling builds, locales, fp, docs, tests, or sourcemaps', () => {
+        const repoRoot = makeTempDir()
+
+        // 1. dayjs-like package: tiny root main entry with huge locale/ & plugin/ & esm/locale/ trees
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/mini-date/package.json',
+            JSON.stringify({ name: 'mini-date', main: 'mini-date.min.js' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/mini-date/mini-date.min.js', 'd'.repeat(7_200))
+        writeFixtureFile(repoRoot, 'node_modules/mini-date/locale/zh-cn.js', 'l'.repeat(150_000))
+        writeFixtureFile(repoRoot, 'node_modules/mini-date/locales/en.js', 'l'.repeat(150_000))
+        writeFixtureFile(repoRoot, 'node_modules/mini-date/esm/locale/fr.js', 'l'.repeat(150_000))
+        writeFixtureFile(repoRoot, 'node_modules/mini-date/fp/index.js', 'f'.repeat(150_000))
+
+        // 2. localforage-like package: single dist entry with multiple sibling alternative builds
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/kv-store/package.json',
+            JSON.stringify({ name: 'kv-store', main: 'dist/kv-store.js' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/kv-store/dist/kv-store.js', 'k'.repeat(90_000))
+        writeFixtureFile(repoRoot, 'node_modules/kv-store/dist/kv-store.min.js', 'k'.repeat(30_000))
+        writeFixtureFile(repoRoot, 'node_modules/kv-store/dist/kv-store.nopromises.js', 'k'.repeat(85_000))
+        writeFixtureFile(repoRoot, 'node_modules/kv-store/dist/kv-store.nopromises.min.js', 'k'.repeat(25_000))
+
+        // 3. mobx-like package: ESM entry alongside ESM dev/prod, CJS, UMD, sourcemaps, and types
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/state-lib/package.json',
+            JSON.stringify({ name: 'state-lib', main: 'dist/index.js', module: 'dist/state.esm.js' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/state-lib/dist/state.esm.js', 's'.repeat(120_000))
+        writeFixtureFile(repoRoot, 'node_modules/state-lib/dist/state.esm.development.js', 's'.repeat(120_000))
+        writeFixtureFile(repoRoot, 'node_modules/state-lib/dist/state.esm.production.min.js', 's'.repeat(55_000))
+        writeFixtureFile(repoRoot, 'node_modules/state-lib/dist/state.umd.development.js', 's'.repeat(130_000))
+        writeFixtureFile(repoRoot, 'node_modules/state-lib/dist/state.esm.js.map', 'm'.repeat(400_000))
+        writeFixtureFile(repoRoot, 'node_modules/state-lib/dist/state.d.ts', 't'.repeat(200_000))
+
+        // 4. Fallback bounded scan (no entry field in package.json): must skip locale/, locales/, fp/, tests/, docs/, .d.ts, .map
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/no-entry-pkg/package.json',
+            JSON.stringify({ name: 'no-entry-pkg' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/no-entry-pkg/dist/core.js', 'c'.repeat(20_000))
+        writeFixtureFile(repoRoot, 'node_modules/no-entry-pkg/dist/locale/de.js', 'l'.repeat(250_000))
+        writeFixtureFile(repoRoot, 'node_modules/no-entry-pkg/dist/locales/ja.js', 'l'.repeat(250_000))
+        writeFixtureFile(repoRoot, 'node_modules/no-entry-pkg/dist/fp/map.js', 'f'.repeat(250_000))
+        writeFixtureFile(repoRoot, 'node_modules/no-entry-pkg/dist/tests/a.js', 't'.repeat(250_000))
+        writeFixtureFile(repoRoot, 'node_modules/no-entry-pkg/dist/docs/a.js', 'd'.repeat(250_000))
+        writeFixtureFile(repoRoot, 'node_modules/no-entry-pkg/dist/core.d.ts', 't'.repeat(250_000))
+        writeFixtureFile(repoRoot, 'node_modules/no-entry-pkg/dist/core.js.map', 'm'.repeat(250_000))
+
+        expect(estimateVendorBytes(repoRoot, 'mini-date')).toBe(7_200)
+        expect(estimateVendorBytes(repoRoot, 'kv-store')).toBe(90_000)
+        expect(estimateVendorBytes(repoRoot, 'state-lib')).toBe(120_000)
+        expect(estimateVendorBytes(repoRoot, 'no-entry-pkg')).toBe(20_000)
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([
+                ['src/main.tsx', [
+                    `import miniDate from 'mini-date'`,
+                    `import kvStore from 'kv-store'`,
+                    `import { store } from 'state-lib'`,
+                    `import core from 'no-entry-pkg'`,
+                    `export const app = [miniDate, kvStore, store, core]`,
+                ].join('\n')],
+            ]),
+        })
+
+        expect(report.vendorLeaks).toEqual([])
+    })
+
+    it('exempts tree-shakeable named-only imports for sideEffects:false packages while still catching namespace/default/non-treeshakeable/forbidden/known-heavy imports', () => {
+        const repoRoot = makeTempDir()
+
+        // Large tree-shakeable utility package (sideEffects: false)
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/big-utils/package.json',
+            JSON.stringify({ name: 'big-utils', sideEffects: false, exports: { '.': { import: './dist/index.mjs' } } }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/big-utils/dist/index.mjs', 'export * from "./all.mjs"\n')
+        writeFixtureFile(repoRoot, 'node_modules/big-utils/dist/all.mjs', 'u'.repeat(260_000))
+
+        // Large non-tree-shakeable package (sideEffects omitted)
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/opaque-utils/package.json',
+            JSON.stringify({ name: 'opaque-utils', module: './dist/index.mjs' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/opaque-utils/dist/index.mjs', 'o'.repeat(260_000))
+
+        // Known heavy runtime declaring sideEffects: false (like real shiki/recharts) -> MUST still be caught!
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/shiki/package.json',
+            JSON.stringify({ name: 'shiki', sideEffects: false, exports: { '.': './dist/index.mjs' } }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/shiki/dist/index.mjs', 's'.repeat(260_000))
+
+        // 1. Named-only import from sideEffects:false package -> 0 leaks
+        const namedOnlyReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([
+                ['src/main.tsx', [
+                    `import { debounce, type DebounceOpts } from 'big-utils'`,
+                    `export { throttle } from 'big-utils'`,
+                    `export const fn = debounce`,
+                ].join('\n')],
+            ]),
+        })
+        expect(namedOnlyReport.vendorLeaks).toEqual([])
+
+        // 2. Namespace/default/side-effect import of sideEffects:false, non-sideEffects:false named import, and known heavy shiki -> ALL flagged
+        const nonTreeshakenReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([
+                ['src/main.tsx', [
+                    `import { debounce } from 'big-utils'`,
+                    `import * as allUtils from 'big-utils'`,
+                    `import { helper } from 'opaque-utils'`,
+                    `import { createHighlighter } from 'shiki'`,
+                    `export const x = [debounce, allUtils, helper, createHighlighter]`,
+                ].join('\n')],
+            ]),
+        })
+        expect(nonTreeshakenReport.vendorLeaks.map(v => v.vendor).sort()).toEqual([
+            'big-utils',
+            'opaque-utils',
+            'shiki',
+        ])
+
+        // 3. Named-only import of sideEffects:false package MUST still be caught if listed in config.forbiddenVendors
+        const forbiddenReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([
+                ['src/main.tsx', `import { debounce } from 'big-utils'\nexport const x = debounce\n`],
+            ]),
+            config: {
+                forbiddenVendors: ['big-utils'],
+            },
+        })
+        expect(forbiddenReport.vendorLeaks).toHaveLength(1)
+        expect(forbiddenReport.vendorLeaks[0]!.kind).toBe('forbidden-boot-import')
+        expect(forbiddenReport.vendorLeaks[0]!.vendor).toBe('big-utils')
+    })
+
+    it('allows core runtime/state/utility vendors by default unless forbidden, while still catching all genuine heavy vendors', () => {
+        const repoRoot = makeTempDir()
+
+        // Make allowlisted packages artificially huge (> 250 KB) with no sideEffects:false to verify allowlist works directly
+        const coreAllowed = [
+            'mobx',
+            'mobx-react-lite',
+            'mobx-react',
+            'zustand',
+            'jotai',
+            'recoil',
+            'valtio',
+            '@reduxjs/toolkit',
+            'react-redux',
+            '@tanstack/react-query',
+            'swr',
+            'localforage',
+            'dayjs',
+            'date-fns',
+            'es-toolkit',
+            'lodash-es',
+            'lucide-react',
+            'immer',
+            'zod',
+            'clsx',
+            'tailwind-merge',
+            'class-variance-authority',
+            'sonner',
+            'react-router',
+            'react-router-dom',
+        ]
+        for (const pkg of coreAllowed) {
+            writeFixtureFile(
+                repoRoot,
+                `node_modules/${pkg}/package.json`,
+                JSON.stringify({ name: pkg, main: 'index.js' }),
+            )
+            writeFixtureFile(repoRoot, `node_modules/${pkg}/index.js`, 'a'.repeat(260_000))
+        }
+
+        const allowlistSrc = coreAllowed
+            .map((pkg, i) => `import p${i} from '${pkg}'`)
+            .concat(`export const all = [${coreAllowed.map((_, i) => `p${i}`).join(', ')}]`)
+            .join('\n')
+
+        const cleanReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([['src/main.tsx', allowlistSrc]]),
+        })
+        expect(cleanReport.vendorLeaks).toEqual([])
+
+        // Explicit config.forbiddenVendors overrides the core allowlist
+        const overrideReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([['src/main.tsx', `import { observable } from 'mobx'\nimport dayjs from 'dayjs'\nexport const x = [observable, dayjs]\n`]]),
+            config: {
+                forbiddenVendors: ['mobx'],
+            },
+        })
+        expect(overrideReport.vendorLeaks).toHaveLength(1)
+        expect(overrideReport.vendorLeaks[0]!.kind).toBe('forbidden-boot-import')
+        expect(overrideReport.vendorLeaks[0]!.vendor).toBe('mobx')
+
+        // Genuine heavy non-boot vendors MUST still be caught (including @codemirror/*, @tiptap/*, sucrase, prettier, moment)
+        const heavyVendors = [
+            'monaco-editor',
+            'shiki',
+            'highlight.js',
+            'mermaid',
+            'katex',
+            'sucrase',
+            'three',
+            'pdfjs-dist',
+            'echarts',
+            'recharts',
+            'codemirror',
+            '@codemirror/lang-javascript',
+            'tiptap',
+            '@tiptap/react',
+            'xlsx',
+            'typescript',
+            'prettier',
+            'moment',
+            'lodash',
+        ]
+        const heavySrc = heavyVendors
+            .map((pkg, i) => `import { x${i} } from '${pkg}'`)
+            .concat(`export const heavy = [${heavyVendors.map((_, i) => `x${i}`).join(', ')}]`)
+            .join('\n')
+
+        const heavyReport = analyzeBootLeaks({
+            repoRoot,
+            edges: [],
+            spaEntries: ['src/main.tsx'],
+            fileContents: new Map([['src/main.tsx', heavySrc]]),
+        })
+        expect(heavyReport.vendorLeaks.map(v => v.vendor).sort()).toEqual([...heavyVendors].sort())
+    })
 })

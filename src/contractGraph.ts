@@ -260,6 +260,22 @@ const DOM_POSTMESSAGE_RECEIVERS = new Set([
     'ipcRenderer',
 ])
 
+const BRIDGE_FORWARDED_IPC_METHODS = new Set([
+    'invoke',
+    'send',
+    'sendSync',
+    'postMessage',
+    'on',
+    'once',
+    'addListener',
+])
+
+const GLOBAL_BRIDGE_HOSTS = new Set([
+    'window',
+    'globalThis',
+    'self',
+])
+
 const NON_RPC_LOG_CALLEES = new Set([
     ...NON_IPC_DIRECT_CALLEES,
     'degraded',
@@ -950,63 +966,325 @@ function extractServerFileFacts(sf: ts.SourceFile): ServerFileFacts {
     }
 }
 
+function forwardsIpcRenderer(
+    node: ts.Node,
+    localBindings: ReadonlyMap<string, ts.Node>,
+    resolveName: (name: string) => string,
+    visited: Set<ts.Node>,
+): boolean {
+    if (visited.has(node)) return false
+    visited.add(node)
+
+    const root = ts.isExpression(node) ? unwrapObjectContainer(node) : node
+    if (root !== node) {
+        if (visited.has(root)) return false
+        visited.add(root)
+    }
+
+    if (ts.isIdentifier(root)) {
+        if (resolveName(root.text) === 'ipcRenderer') return true
+        const bound = localBindings.get(root.text)
+        return bound ? forwardsIpcRenderer(bound, localBindings, resolveName, visited) : false
+    }
+
+    let found = false
+    function visit(sub: ts.Node): void {
+        if (found || isSkippedAstSubtree(sub)) return
+
+        if (ts.isSpreadAssignment(sub)) {
+            if (forwardsIpcRenderer(sub.expression, localBindings, resolveName, visited)) {
+                found = true
+                return
+            }
+        }
+        else if (ts.isShorthandPropertyAssignment(sub)) {
+            const bound = localBindings.get(sub.name.text)
+            if (bound && forwardsIpcRenderer(bound, localBindings, resolveName, visited)) {
+                found = true
+                return
+            }
+        }
+        else if (ts.isPropertyAccessExpression(sub)) {
+            const recv = unwrapExpr(sub.expression)
+            if (
+                ts.isIdentifier(recv)
+                && resolveName(recv.text) === 'ipcRenderer'
+                && BRIDGE_FORWARDED_IPC_METHODS.has(sub.name.text)
+            ) {
+                const wrapped = unwrapParentExpressionWrapper(sub)
+                const parent = wrapped.parent
+                if (parent && ts.isCallExpression(parent) && parent.expression === wrapped) {
+                    if (parent.arguments.length === 0) {
+                        found = true
+                        return
+                    }
+                    const firstArg = parent.arguments[0]
+                    if (ts.isSpreadElement(firstArg) || getStringLiteralValue(unwrapExpr(firstArg)) === undefined) {
+                        found = true
+                        return
+                    }
+                }
+                else {
+                    found = true
+                    return
+                }
+            }
+        }
+        else if (ts.isIdentifier(sub)) {
+            const parent = sub.parent
+            const isNonValuePos = parent && (
+                (ts.isPropertyAccessExpression(parent) && parent.name === sub)
+                || (ts.isPropertyAssignment(parent) && parent.name === sub)
+                || (ts.isMethodDeclaration(parent) && parent.name === sub)
+                || (ts.isParameter(parent) && parent.name === sub)
+            )
+            if (!isNonValuePos) {
+                const bound = localBindings.get(sub.text)
+                if (bound && forwardsIpcRenderer(bound, localBindings, resolveName, visited)) {
+                    found = true
+                    return
+                }
+            }
+        }
+
+        ts.forEachChild(sub, visit)
+    }
+
+    visit(root)
+    return found
+}
+
+/**
+ * Check whether an exposed bridge object actually exposes a generic raw IPC method
+ * (`invoke`, `send`, `sendSync`, `postMessage`, `on`, `once`, `addListener`) at its surface,
+ * rather than only typed domain methods (e.g. `{ onAgentEvent: (cb) => on('agent:event', cb) }`).
+ */
+function exposesGenericIpcMethodSurface(
+    expr: ts.Node,
+    localBindings: ReadonlyMap<string, ts.Node>,
+    resolveName: (name: string) => string,
+    visited: Set<ts.Node>,
+): boolean {
+    const unwrapped = ts.isExpression(expr) ? unwrapExpr(expr) : expr
+    if (visited.has(unwrapped)) return false
+    visited.add(unwrapped)
+
+    if (ts.isIdentifier(unwrapped)) {
+        if (resolveName(unwrapped.text) === 'ipcRenderer') return true
+        const bound = localBindings.get(unwrapped.text)
+        return bound ? exposesGenericIpcMethodSurface(bound, localBindings, resolveName, visited) : false
+    }
+    if (ts.isObjectLiteralExpression(unwrapped)) {
+        for (const prop of unwrapped.properties) {
+            if (ts.isSpreadAssignment(prop)) {
+                if (exposesGenericIpcMethodSurface(prop.expression, localBindings, resolveName, visited)) {
+                    return true
+                }
+                continue
+            }
+            const name = prop.name ? getPropertyNameText(prop.name) : undefined
+            if (name && BRIDGE_FORWARDED_IPC_METHODS.has(name)) {
+                if (forwardsIpcRenderer(prop, localBindings, resolveName, new Set())) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    return false
+}
+
+/**
+ * Discover window bridge names exposed via `contextBridge.exposeInMainWorld('<name>', obj)`
+ * where the exposed object generically exposes `invoke` / `send` / `on` / `once` / `addListener`
+ * forwarding `ipcRenderer.*`.
+ */
+function extractExposedIpcBridgeNames(sf: ts.SourceFile): Set<string> {
+    const { aliasToOriginal } = extractImportAliases(sf)
+    const resolveName = (name: string): string => aliasToOriginal.get(name) ?? name
+
+    const localBindings = new Map<string, ts.Node>()
+    function collectBindings(node: ts.Node): void {
+        if (isSkippedAstSubtree(node)) return
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+            localBindings.set(node.name.text, node.initializer)
+        }
+        else if (ts.isFunctionDeclaration(node) && node.name) {
+            localBindings.set(node.name.text, node)
+        }
+        ts.forEachChild(node, collectBindings)
+    }
+    collectBindings(sf)
+
+    const bridgeNames = new Set<string>()
+    function visit(node: ts.Node): void {
+        if (isSkippedAstSubtree(node)) return
+        if (ts.isCallExpression(node) && node.arguments.length >= 2) {
+            const callee = unwrapExpr(node.expression)
+            if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'exposeInMainWorld') {
+                const recv = unwrapExpr(callee.expression)
+                const isContextBridge = (ts.isIdentifier(recv) && resolveName(recv.text) === 'contextBridge')
+                    || (ts.isPropertyAccessExpression(recv) && recv.name.text === 'contextBridge')
+                if (isContextBridge) {
+                    const bridgeName = getStringLiteralValue(unwrapExpr(node.arguments[0]))
+                    if (bridgeName && exposesGenericIpcMethodSurface(node.arguments[1], localBindings, resolveName, new Set())) {
+                        bridgeNames.add(bridgeName)
+                    }
+                }
+            }
+        }
+        ts.forEachChild(node, visit)
+    }
+    visit(sf)
+    return bridgeNames
+}
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
+
+function isIpcBridgeReceiver(
+    receiver: ts.Expression,
+    bridgeNames: ReadonlySet<string>,
+    localBridgeAliases: ReadonlySet<string>,
+    shadowedNames: ReadonlySet<string> = EMPTY_STRING_SET,
+): boolean {
+    if (ts.isIdentifier(receiver)) {
+        if (localBridgeAliases.has(receiver.text)) return true
+        return bridgeNames.has(receiver.text) && !shadowedNames.has(receiver.text)
+    }
+    if (ts.isPropertyAccessExpression(receiver)) {
+        if (!bridgeNames.has(receiver.name.text)) return false
+        const host = unwrapExpr(receiver.expression)
+        return ts.isIdentifier(host) && GLOBAL_BRIDGE_HOSTS.has(host.text)
+    }
+    if (ts.isElementAccessExpression(receiver) && receiver.argumentExpression) {
+        const key = getStringLiteralValue(unwrapExpr(receiver.argumentExpression))
+        if (key === undefined || !bridgeNames.has(key)) return false
+        const host = unwrapExpr(receiver.expression)
+        return ts.isIdentifier(host) && GLOBAL_BRIDGE_HOSTS.has(host.text)
+    }
+    return false
+}
+
 /**
  * Scan a file for zero-config raw Electron IPC calls using string literal channels.
  */
-function extractRawElectronIpc(sf: ts.SourceFile, relPath: string): RawIpcFileFacts {
+function extractRawElectronIpc(
+    sf: ts.SourceFile,
+    relPath: string,
+    bridgeNames: ReadonlySet<string> = EMPTY_STRING_SET,
+): RawIpcFileFacts {
     const primary: RawIpcOccurrence[] = []
     const secondaryServerChannels = new Set<string>()
+    const localBridgeAliases = new Set<string>()
+    const shadowedNames = new Set<string>()
+
+    if (bridgeNames.size > 0) {
+        function collectBridgeAliases(node: ts.Node): void {
+            if (isSkippedAstSubtree(node)) return
+            if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
+                shadowedNames.add(node.name.text)
+            }
+            else if (ts.isImportClause(node)) {
+                if (node.name) shadowedNames.add(node.name.text)
+                if (node.namedBindings) {
+                    if (ts.isNamespaceImport(node.namedBindings)) {
+                        shadowedNames.add(node.namedBindings.name.text)
+                    }
+                    else if (ts.isNamedImports(node.namedBindings)) {
+                        for (const el of node.namedBindings.elements) {
+                            shadowedNames.add(el.name.text)
+                        }
+                    }
+                }
+            }
+            else if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
+                shadowedNames.add(node.name.text)
+            }
+            else if (ts.isVariableDeclaration(node)) {
+                if (ts.isIdentifier(node.name)) {
+                    const init = node.initializer ? unwrapExpr(node.initializer) : undefined
+                    if (init && isIpcBridgeReceiver(init, bridgeNames, EMPTY_STRING_SET)) {
+                        localBridgeAliases.add(node.name.text)
+                    }
+                    else {
+                        shadowedNames.add(node.name.text)
+                    }
+                }
+                else if (
+                    ts.isObjectBindingPattern(node.name)
+                    && node.initializer
+                    && ts.isIdentifier(unwrapExpr(node.initializer))
+                    && GLOBAL_BRIDGE_HOSTS.has((unwrapExpr(node.initializer) as ts.Identifier).text)
+                ) {
+                    for (const el of node.name.elements) {
+                        const propKey = el.propertyName
+                            ? getPropertyNameText(el.propertyName)
+                            : ts.isIdentifier(el.name)
+                                ? el.name.text
+                                : undefined
+                        if (propKey && bridgeNames.has(propKey) && ts.isIdentifier(el.name)) {
+                            localBridgeAliases.add(el.name.text)
+                        }
+                    }
+                }
+            }
+            ts.forEachChild(node, collectBridgeAliases)
+        }
+        collectBridgeAliases(sf)
+    }
 
     function visit(node: ts.Node): void {
         if (isSkippedAstSubtree(node)) return
 
-        if (
-            ts.isCallExpression(node)
-            && ts.isPropertyAccessExpression(node.expression)
-            && node.arguments.length >= 1
-        ) {
-            const channel = getStringLiteralValue(unwrapExpr(node.arguments[0]))
-            if (channel !== undefined) {
-                const method = node.expression.name.text
-                const receiver = unwrapExpr(node.expression.expression)
-                const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+        if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+            const callee = unwrapExpr(node.expression)
+            if (ts.isPropertyAccessExpression(callee)) {
+                const channel = getStringLiteralValue(unwrapExpr(node.arguments[0]))
+                if (channel !== undefined) {
+                    const method = callee.name.text
+                    const receiver = unwrapExpr(callee.expression)
+                    const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
-                if (ts.isIdentifier(receiver) && receiver.text === 'ipcMain') {
-                    if (method === 'handle' || method === 'handleOnce') {
-                        primary.push({ channel, side: 'server', endpointKind: 'call', file: relPath, line })
+                    if (ts.isIdentifier(receiver) && receiver.text === 'ipcMain') {
+                        if (method === 'handle' || method === 'handleOnce') {
+                            primary.push({ channel, side: 'server', endpointKind: 'call', file: relPath, line })
+                        }
+                        else if (method === 'on' || method === 'once') {
+                            primary.push({ channel, side: 'server', endpointKind: 'send', file: relPath, line })
+                        }
                     }
-                    else if (method === 'on' || method === 'once') {
-                        primary.push({ channel, side: 'server', endpointKind: 'send', file: relPath, line })
+                    else if (
+                        (ts.isIdentifier(receiver) && receiver.text === 'ipcRenderer')
+                        || (bridgeNames.size > 0 && isIpcBridgeReceiver(receiver, bridgeNames, localBridgeAliases, shadowedNames))
+                    ) {
+                        if (method === 'invoke' || method === 'sendSync') {
+                            primary.push({ channel, side: 'client', endpointKind: 'call', file: relPath, line })
+                        }
+                        else if (method === 'send' || method === 'postMessage') {
+                            primary.push({ channel, side: 'client', endpointKind: 'send', file: relPath, line })
+                        }
+                        else if (method === 'on' || method === 'once' || method === 'addListener') {
+                            primary.push({ channel, side: 'client', endpointKind: 'push', file: relPath, line })
+                        }
                     }
-                }
-                else if (ts.isIdentifier(receiver) && receiver.text === 'ipcRenderer') {
-                    if (method === 'invoke' || method === 'sendSync') {
-                        primary.push({ channel, side: 'client', endpointKind: 'call', file: relPath, line })
+                    else if (
+                        (method === 'send' || method === 'postMessage')
+                        && (
+                            (ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'webContents')
+                            || (ts.isIdentifier(receiver) && receiver.text === 'webContents')
+                        )
+                    ) {
+                        primary.push({ channel, side: 'server', endpointKind: 'push', file: relPath, line })
                     }
                     else if (method === 'send' || method === 'postMessage') {
-                        primary.push({ channel, side: 'client', endpointKind: 'send', file: relPath, line })
-                    }
-                    else if (method === 'on' || method === 'once') {
-                        primary.push({ channel, side: 'client', endpointKind: 'push', file: relPath, line })
-                    }
-                }
-                else if (
-                    (method === 'send' || method === 'postMessage')
-                    && (
-                        (ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'webContents')
-                        || (ts.isIdentifier(receiver) && receiver.text === 'webContents')
-                    )
-                ) {
-                    primary.push({ channel, side: 'server', endpointKind: 'push', file: relPath, line })
-                }
-                else if (method === 'send' || method === 'postMessage') {
-                    const rootName = ts.isIdentifier(receiver)
-                        ? receiver.text
-                        : ts.isPropertyAccessExpression(receiver) && ts.isIdentifier(receiver.expression)
-                            ? receiver.expression.text
-                            : undefined
-                    if (!rootName || !DOM_POSTMESSAGE_RECEIVERS.has(rootName)) {
-                        secondaryServerChannels.add(channel)
+                        const rootName = ts.isIdentifier(receiver)
+                            ? receiver.text
+                            : ts.isPropertyAccessExpression(receiver) && ts.isIdentifier(receiver.expression)
+                                ? receiver.expression.text
+                                : undefined
+                        if (!rootName || !DOM_POSTMESSAGE_RECEIVERS.has(rootName)) {
+                            secondaryServerChannels.add(channel)
+                        }
                     }
                 }
             }
@@ -2703,11 +2981,25 @@ export function analyzeContracts(params: {
         const rawChannels = new Map<string, RawChannelEntry>()
         const secondaryServerByChannel = new Map<string, Set<string>>()
 
+        // Pass 1: discover generic IPC bridge names exposed via `contextBridge.exposeInMainWorld`.
+        const exposedBridgeNames = new Set<string>()
+        for (const file of normalizedFiles) {
+            if (isSkippedSourceFile(file)) continue
+            const content = normalizedContents.get(file)
+            if (!content || !content.includes('exposeInMainWorld')) continue
+            const sf = getSourceFile(file)
+            if (!sf) continue
+            for (const name of extractExposedIpcBridgeNames(sf)) {
+                exposedBridgeNames.add(name)
+            }
+        }
+
+        // Pass 2: extract raw Electron IPC handlers, emitters, and client callers (including exposed bridges).
         for (const file of normalizedFiles) {
             if (isSkippedSourceFile(file)) continue
             const sf = getSourceFile(file)
             if (!sf) continue
-            const facts = extractRawElectronIpc(sf, file)
+            const facts = extractRawElectronIpc(sf, file, exposedBridgeNames)
 
             for (const occ of facts.primary) {
                 if (coveredRawChannels.has(occ.channel)) continue

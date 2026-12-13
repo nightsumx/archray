@@ -71,6 +71,39 @@ describe('ioResilience — 1. fetch-without-timeout', () => {
         expect(scan(code)).toEqual([])
     })
 
+    it('does NOT flag keepalive: true fire-and-forget telemetry beacons, but still flags keepalive: false or dynamic keepalive', () => {
+        const safeCode = [
+            `const TRACK_WORKER = 'https://track.example.com/event'`,
+            `export function track(uid: string, data: Record<string, unknown>) {`,
+            `    fetch(TRACK_WORKER, {`,
+            `        method: 'POST',`,
+            `        headers: { 'Content-Type': 'application/json' },`,
+            `        body: JSON.stringify({ uid, ...data }),`,
+            `        keepalive: true,`,
+            `    }).catch(() => {})`,
+            `    window.fetch(TRACK_WORKER, { method: 'POST', keepalive: true })`,
+            `    fetch(new Request(TRACK_WORKER, { method: 'POST', keepalive: true }))`,
+            `}`,
+        ].join('\n')
+        expect(scan(safeCode)).toEqual([])
+
+        const unsafeCode = [
+            `export async function send(url: string, keepalive: boolean) {`,
+            `    await fetch(url, { method: 'POST', keepalive: false })`,
+            `    await fetch(url, { method: 'POST', keepalive })`,
+            `    await fetch(url, { method: 'POST', keepalive: Boolean(keepalive) })`,
+            `    await fetch(url, { method: 'POST', body: '{}' })`,
+            `}`,
+        ].join('\n')
+        const findings = scan(unsafeCode)
+        expect(findings.map(f => ({ kind: f.kind, line: f.line }))).toEqual([
+            { kind: 'fetch-without-timeout', line: 2 },
+            { kind: 'fetch-without-timeout', line: 3 },
+            { kind: 'fetch-without-timeout', line: 4 },
+            { kind: 'fetch-without-timeout', line: 5 },
+        ])
+    })
+
     it('ignores locally declared, parameterized, custom-imported, and method-call fetch()', () => {
         const customImport = [
             `import { fetch } from './httpClient'`,

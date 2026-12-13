@@ -2177,8 +2177,12 @@ export function App() {
         expect(perfKinds).toContain('broken-code-split')
         // Exactly 1 high-freq bomb (onMouseMove setPos), NOT setIdx(1) and NOT rAF setRafPos
         expect(perfKinds.filter(k => k === 'high-freq-state-bomb')).toHaveLength(1)
-        // Exactly 1 broken-code-split (Heavy/Chunk.ts), NOT Clean/Chunk.ts
-        expect(report.frontend.perfBugs.filter(p => p.kind === 'broken-code-split').map(p => p.file)).toEqual(['src/features/Heavy/Chunk.ts'])
+        // Exactly 1 broken-code-split (import('./features/Heavy/Chunk') in src/App.tsx), NOT Clean/Chunk.ts
+        const brokenSplits = report.frontend.perfBugs.filter(p => p.kind === 'broken-code-split')
+        expect(brokenSplits).toHaveLength(1)
+        expect(brokenSplits[0].file).toBe('src/App.tsx')
+        expect(brokenSplits[0].symbol).toBe('./features/Heavy/Chunk')
+        expect(brokenSplits[0].detail).toContain('src/features/Heavy/Chunk.ts')
 
         expect(normalizeRuleArg('frontend')).toBe('frontend')
         expect(normalizeRuleArg('memo-leak')).toBe('frontend')
@@ -2244,5 +2248,116 @@ export function Workspace() {
         expect(leaks.some(l => l.file === 'src/MenuActions.tsx')).toBe(false)
         // Workspace imports TreeA's FileTree explicitly, so duplicate FileTree in TreeB does not blind it
         expect(leaks.some(l => l.file === 'src/Workspace.tsx' && l.symbol === 'FileTree')).toBe(true)
+    })
+
+    it('wires all 4 React ecosystem analyzers (Atoms, Query/SWR, MobX/Redux, Next.js RSC) into report.frontend and deduplicates Redux selectors', () => {
+        const report = analyzeSources(new Map([
+            ['src/atoms/Comp.tsx', `
+import { atom, useAtom } from 'jotai'
+export function AtomComp() {
+    const localAtom = atom(0)
+    const [v] = useAtom(localAtom)
+    return <div>{v}</div>
+}
+`],
+            ['src/query/Comp.tsx', `
+import { QueryClient, useQuery } from '@tanstack/react-query'
+export function QueryComp({ userId }: { userId: string }) {
+    const qc = new QueryClient()
+    const { data } = useQuery({ queryKey: ['user'], queryFn: () => fetch('/api/' + userId) })
+    return <div>{qc ? String(data) : ''}</div>
+}
+`],
+            ['src/redux/Comp.tsx', `
+import { useSelector } from 'react-redux'
+const selectDone = (s: any) => s.items.filter((x: any) => x.done)
+export function ReduxComp() {
+    const active = useSelector((s: any) => s.items.filter((x: any) => x.active))
+    const done = useSelector(selectDone)
+    return <div>{active.length}{done.length}</div>
+}
+`],
+            ['src/app/page.tsx', `
+import { useState } from 'react'
+import Link from 'next/link'
+export default function ServerPage() {
+    const [n] = useState(0)
+    return <Link href="/">{n}</Link>
+}
+`],
+        ]))
+
+        expect(report.frontend.renderBugs.some(b => b.kind === 'atom-in-render')).toBe(true)
+        expect(report.frontend.renderBugs.some(b => b.kind === 'query-client-in-render')).toBe(true)
+        expect(report.frontend.renderBugs.some(b => b.kind === 'query-key-missing-dep')).toBe(true)
+        expect(report.frontend.renderBugs.some(b => b.kind === 'rsc-client-api-in-server')).toBe(true)
+        expect(report.frontend.perfBugs.some(p => p.kind === 'query-fn-ignores-signal')).toBe(true)
+
+        // Redux selectors:
+        // - line 5 inline selector deduplicates against frontendRules (at most 1 finding on that line across buckets)
+        // - line 6 named unmemoized selector `selectDone` is caught specifically as `redux-unstable-selector`
+        const reduxLine5 = [
+            ...report.frontend.renderBugs.filter(b => b.file === 'src/redux/Comp.tsx' && b.line === 5),
+            ...report.frontend.memoLeaks.filter(m => m.file === 'src/redux/Comp.tsx' && m.line === 5),
+        ]
+        expect(reduxLine5).toHaveLength(1)
+        expect(report.frontend.memoLeaks.some(m => m.file === 'src/redux/Comp.tsx' && m.kind === 'redux-unstable-selector')).toBe(true)
+        expect(report.summary.reactRenderBug).toBe(report.frontend.renderBugs.length)
+        expect(report.summary.reactMemoLeak).toBe(report.frontend.memoLeaks.length)
+        expect(report.summary.reactEffectHazard).toBe(report.frontend.effectHazards.length)
+        expect(report.summary.frontendPerfBug).toBe(report.frontend.perfBugs.length)
+    })
+
+    it('unifies multi-library state into State IR and surfaces cross-library cycles, L3 symbol state, and --guard stateSurface', () => {
+        const report = analyzeSources(new Map([
+            ['src/state/atoms.ts', `
+import { atom } from 'jotai'
+export const filterAtom = atom('all')
+`],
+            ['src/state/store.ts', `
+import { create } from 'zustand'
+export const useCartStore = create<{ filter: string, setFilter: (v: string) => void }>(set => ({
+    filter: 'all',
+    setFilter: v => set({ filter: v }),
+}))
+`],
+            ['src/features/Sync/Bridge.tsx', `
+import { useEffect } from 'react'
+import { useAtom } from 'jotai'
+import { filterAtom } from '../../state/atoms'
+import { useCartStore } from '../../state/store'
+export function SyncBridge() {
+    const [filter, setFilterAtom] = useAtom(filterAtom)
+    const storeFilter = useCartStore(s => s.filter)
+    useEffect(() => {
+        useCartStore.setState({ filter })
+    }, [filter])
+    useEffect(() => {
+        setFilterAtom(storeFilter)
+    }, [storeFilter, setFilterAtom])
+    return <div>{filter}{storeFilter}</div>
+}
+`],
+        ]))
+
+        expect(report.stateIr.librariesDetected).toContain('jotai')
+        expect(report.stateIr.librariesDetected).toContain('zustand')
+        expect(report.stateIr.crossLibraryCycles).toHaveLength(1)
+        expect(report.frontend.effectHazards.some(e => e.kind === 'cross-library-state-cycle')).toBe(true)
+
+        // --guard surfaces unified state ownership & cross-file blast radius
+        const bridgeGuard = buildFileGuard(report, 'src/features/Sync/Bridge.tsx')
+        expect(bridgeGuard.stateSurface?.reads.some(r => r.library === 'jotai' && r.name === 'filterAtom')).toBe(true)
+        expect(bridgeGuard.stateSurface?.writes.some(w => w.library === 'zustand' && w.name === 'useCartStore')).toBe(true)
+
+        // L3 symbol scalpel surfaces cross-file readers/writers for the atom entity
+        const atomInfo = inspectSymbol(report, { file: 'src/state/atoms.ts', query: 'filterAtom', symbolName: 'filterAtom' })
+        expect(atomInfo?.stateIr?.entity?.library).toBe('jotai')
+        expect(atomInfo?.stateIr?.readers.length).toBeGreaterThanOrEqual(1)
+        expect(atomInfo?.stateIr?.writers.length).toBeGreaterThanOrEqual(1)
+
+        // Rule alias
+        expect(normalizeRuleArg('state-ir')).toBe('stateIr')
+        expect(normalizeRuleArg('state-graph')).toBe('stateIr')
     })
 })

@@ -783,19 +783,40 @@ function findLocalConstInitializer(node: ts.Node, identName: string): ts.Express
             for (const stmt of cur.statements) {
                 if (stmt.pos >= node.pos) break
                 if (!ts.isVariableStatement(stmt)) continue
-                if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue
+                const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
                 for (const decl of stmt.declarationList.declarations) {
-                    if (ts.isIdentifier(decl.name) && decl.name.text === identName && decl.initializer) {
-                        return decl.initializer
+                    if (ts.isIdentifier(decl.name) && decl.name.text === identName) {
+                        return isConst && decl.initializer ? decl.initializer : null
+                    }
+                    if (!ts.isIdentifier(decl.name)) {
+                        const names = new Set<string>()
+                        collectBindingNames(decl.name, names)
+                        if (names.has(identName)) return null
                     }
                 }
             }
         }
         if (ts.isFunctionLike(cur)) {
             // Stop if parameter shadows this name
-            if (cur.parameters.some(p => ts.isIdentifier(p.name) && p.name.text === identName)) {
+            const pNames = new Set<string>()
+            for (const p of cur.parameters) collectBindingNames(p.name, pNames)
+            if (pNames.has(identName)) {
                 return null
             }
+        }
+        else if (ts.isCatchClause(cur) && cur.variableDeclaration) {
+            const cNames = new Set<string>()
+            collectBindingNames(cur.variableDeclaration.name, cNames)
+            if (cNames.has(identName)) return null
+        }
+        else if (
+            (ts.isForStatement(cur) || ts.isForInStatement(cur) || ts.isForOfStatement(cur))
+            && cur.initializer
+            && ts.isVariableDeclarationList(cur.initializer)
+        ) {
+            const fNames = new Set<string>()
+            for (const d of cur.initializer.declarations) collectBindingNames(d.name, fNames)
+            if (fNames.has(identName)) return null
         }
         cur = cur.parent
     }
@@ -1344,18 +1365,41 @@ function isCallToSafeHelper(call: ts.CallExpression, safeHelpers: ReadonlySet<st
     return false
 }
 
-function isSafeNewUrlExpr(expr: ts.Expression, safeHelpers: ReadonlySet<string>): boolean {
+function isSafeUrlLiteralOrTemplate(expr: ts.Expression): boolean {
+    const u = unwrapExpr(expr)
+    const lit = getStringLiteralValue(u)
+    if (lit !== null) return isSafeStaticExternalUrl(lit)
+    if (ts.isTemplateExpression(u)) {
+        return isSafeStaticExternalUrl(u.head.text)
+    }
+    return false
+}
+
+function isSafeNewUrlExpr(
+    expr: ts.Expression,
+    anchorNode: ts.Node,
+    safeHelpers: ReadonlySet<string>,
+    depth = 0,
+): boolean {
     const u = unwrapExpr(expr)
     if (!ts.isNewExpression(u) || !u.arguments || u.arguments.length === 0) return false
     const ctor = unwrapExpr(u.expression)
     if (!ts.isIdentifier(ctor) || ctor.text !== 'URL') return false
     const first = unwrapExpr(u.arguments[0]!)
-    const lit = getStringLiteralValue(first)
-    if (lit !== null) {
-        if (isSafeStaticExternalUrl(lit)) return true
-        if (!lit.includes(':') && u.arguments[1]) {
-            const baseLit = getStringLiteralValue(unwrapExpr(u.arguments[1]))
-            if (baseLit !== null && isSafeStaticExternalUrl(baseLit)) return true
+    if (isSafeUrlLiteralOrTemplate(first)) return true
+    if (depth <= 3 && ts.isIdentifier(first)) {
+        const init = findLocalConstInitializer(anchorNode, first.text)
+        if (init && isSafeUrlLiteralOrTemplate(init)) return true
+    }
+    const firstLit = getStringLiteralValue(first)
+    const isSafeRelativeFirst = (firstLit !== null && !firstLit.includes(':'))
+        || (ts.isTemplateExpression(first) && first.head.text.startsWith('/') && !first.head.text.includes(':'))
+    if (isSafeRelativeFirst && u.arguments[1]) {
+        const base = unwrapExpr(u.arguments[1])
+        if (isSafeUrlLiteralOrTemplate(base)) return true
+        if (depth <= 3 && ts.isIdentifier(base)) {
+            const baseInit = findLocalConstInitializer(anchorNode, base.text)
+            if (baseInit && isSafeUrlLiteralOrTemplate(baseInit)) return true
         }
         return false
     }
@@ -1363,41 +1407,65 @@ function isSafeNewUrlExpr(expr: ts.Expression, safeHelpers: ReadonlySet<string>)
     return false
 }
 
+function isConstUrlMutatedInScope(initExpr: ts.Expression, identName: string): boolean {
+    const decl = initExpr.parent
+    const declList = decl?.parent
+    const varStmt = declList?.parent
+    const scope = varStmt?.parent
+    if (!scope || (!ts.isBlock(scope) && !ts.isSourceFile(scope) && !ts.isModuleBlock(scope))) {
+        return false
+    }
+    let mutated = false
+    const walk = (n: ts.Node, isRoot: boolean) => {
+        if (mutated) return
+        if (!isRoot && isScopeNode(n) && scopeDeclaresIdentifier(n, identName)) return
+        if (ts.isBinaryExpression(n) && ASSIGN_OPERATORS.has(n.operatorToken.kind)) {
+            const left = unwrapExpr(n.left)
+            if (ts.isPropertyAccessExpression(left) && (left.name.text === 'href' || left.name.text === 'protocol')) {
+                const recv = unwrapExpr(left.expression)
+                if (ts.isIdentifier(recv) && recv.text === identName) {
+                    mutated = true
+                    return
+                }
+            }
+        }
+        ts.forEachChild(n, child => walk(child, false))
+    }
+    walk(scope, true)
+    return mutated
+}
+
 function isSafeOpenExternalArg(
     arg: ts.Expression,
     anchorNode: ts.Node,
     safeHelpers: ReadonlySet<string>,
+    depth = 0,
 ): boolean {
+    if (depth > 3) return false
     const u = unwrapExpr(arg)
-    const lit = getStringLiteralValue(u)
-    if (lit !== null) return isSafeStaticExternalUrl(lit)
+    if (isSafeUrlLiteralOrTemplate(u)) return true
 
     if (ts.isCallExpression(u)) {
         if (isCallToSafeHelper(u, safeHelpers)) return true
         const callee = unwrapExpr(u.expression)
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'toString' && u.arguments.length === 0) {
-            const recv = unwrapExpr(callee.expression)
-            if (isSafeNewUrlExpr(recv, safeHelpers)) return true
-            if (ts.isCallExpression(recv) && isCallToSafeHelper(recv, safeHelpers)) return true
+            return isSafeOpenExternalArg(callee.expression, anchorNode, safeHelpers, depth + 1)
+        }
+        if (ts.isIdentifier(callee) && callee.text === 'String' && u.arguments.length === 1) {
+            return isSafeOpenExternalArg(u.arguments[0]!, anchorNode, safeHelpers, depth + 1)
         }
     }
 
     if (ts.isPropertyAccessExpression(u) && u.name.text === 'href') {
-        const recv = unwrapExpr(u.expression)
-        if (isSafeNewUrlExpr(recv, safeHelpers)) return true
-        if (ts.isCallExpression(recv) && isCallToSafeHelper(recv, safeHelpers)) return true
+        return isSafeOpenExternalArg(u.expression, anchorNode, safeHelpers, depth + 1)
     }
 
-    if (isSafeNewUrlExpr(u, safeHelpers)) return true
+    if (isSafeNewUrlExpr(u, anchorNode, safeHelpers, depth)) return true
 
     if (ts.isIdentifier(u)) {
         const init = findLocalConstInitializer(anchorNode, u.text)
-        if (init) {
-            const initU = unwrapExpr(init)
-            const initLit = getStringLiteralValue(initU)
-            if (initLit !== null && isSafeStaticExternalUrl(initLit)) return true
-            if (ts.isCallExpression(initU) && isCallToSafeHelper(initU, safeHelpers)) return true
-            if (isSafeNewUrlExpr(initU, safeHelpers)) return true
+        if (init && !isConstUrlMutatedInScope(init, u.text)) {
+            return isSafeOpenExternalArg(init, init, safeHelpers, depth + 1)
         }
     }
 

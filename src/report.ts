@@ -55,9 +55,11 @@ import type { ReactHealthReport } from './reactHealth'
 import type { ReactiveStormReport } from './reactiveStorm'
 import type { ArchReport, FileRule, ModuleCycleInfo, RootCauseHub, SymbolCycleInfo, Violation } from './rules'
 import type { ShallowDirEntry } from './shallowDirs'
+import type { StateIrReport } from './stateIr'
 import type { TestHygieneReport } from './testHygiene'
 import type { TestPortabilityReport } from './testPortability'
 import type { DependencyTraceResult, TracePathResult } from './trace'
+import { getFileStateSurface } from './stateIr'
 import type { UntestedHotspot } from './untested'
 import { diffAuditHasFindings } from './diffAudit'
 import type {
@@ -1477,6 +1479,7 @@ export function printFileReport(report: ArchReport, scope: ResolvedScope, elapse
         if (view.storeInsights.length > 0) {
             for (const si of view.storeInsights) printStoreInsight(si)
         }
+        printFileStateXRay(report, file)
         printReactComponentAnatomies(view.reactAnatomies, report.reactGraph.storeShallowMap)
         printReactHotComponents(view.reactHotComponents, undefined, false)
         printExpandedHotFunctions(view.expandedHotFunctions, undefined, false)
@@ -1516,6 +1519,7 @@ export function printFileReport(report: ArchReport, scope: ResolvedScope, elapse
     }
 
     for (const si of view.storeInsights) printStoreInsight(si)
+    printFileStateXRay(report, file)
 
     printReactGraphFindings(
         view.reactSplits,
@@ -1685,6 +1689,34 @@ export function printSymbolReport(
         if (info.fieldReads.length > 0) console.log(`  Reads:  ${formatAccessSites(info.fieldReads, 24)}`)
     }
 
+    if (info.stateIr) {
+        const s = info.stateIr
+        if (s.entity) {
+            console.log(`\nUnified State Entity [${s.entity.library}] ${s.entity.name} (${s.readers.length} reader(s), ${s.writers.length} writer(s)):`)
+            if (s.readers.length > 0) {
+                console.log(`  Readers: ${s.readers.slice(0, 10).map(r => `${r.file}:${r.line}(${r.symbol})`).join(', ')}${s.readers.length > 10 ? ` +${s.readers.length - 10}` : ''}`)
+            }
+            if (s.writers.length > 0) {
+                console.log(`  Writers: ${s.writers.slice(0, 10).map(w => `${w.file}:${w.line}(${w.symbol}:${w.kind})`).join(', ')}${s.writers.length > 10 ? ` +${s.writers.length - 10}` : ''}`)
+            }
+            if (s.derivedFrom.length > 0) {
+                console.log(`  Derived From: ${s.derivedFrom.slice(0, 8).map(d => `${d.fromEntityId}(${d.via})`).join(', ')}`)
+            }
+            if (s.derivedTo.length > 0) {
+                console.log(`  Feeds Into:   ${s.derivedTo.slice(0, 8).map(d => `${d.toEntityId}(${d.via})`).join(', ')}`)
+            }
+        }
+        if (s.readsEntities.length > 0 || s.writesEntities.length > 0) {
+            console.log(`\nUnified State Touched (reads=${s.readsEntities.length}, writes=${s.writesEntities.length}):`)
+            if (s.readsEntities.length > 0) {
+                console.log(`  Reads:  ${s.readsEntities.slice(0, 10).map(r => `[${r.entity.library}] ${r.entity.name}:${r.site.line}`).join(', ')}`)
+            }
+            if (s.writesEntities.length > 0) {
+                console.log(`  Writes: ${s.writesEntities.slice(0, 10).map(w => `[${w.entity.library}] ${w.entity.name}:${w.site.line}(${w.site.kind})`).join(', ')}`)
+            }
+        }
+    }
+
     if (info.internalCycle) {
         const ic = info.internalCycle
         console.log(`\nInternal SCC Hairball (${ic.size} symbols; in=${ic.inCount}, out=${ic.outCount}):`)
@@ -1850,6 +1882,9 @@ export function printRuleReport(report: ArchReport, rule: RuleFilter, elapsedMs:
     }
     else if (rule === 'testHygiene') {
         count = printTestHygieneReport(report.testHygiene)
+    }
+    else if (rule === 'stateIr') {
+        count = printStateIrReport(report.stateIr)
     }
     else if (rule === 'expanded') {
         count = report.expandedHotFunctions.length
@@ -2223,6 +2258,19 @@ export function printFileGuardReport(g: FileGuardReport, elapsedMs: number) {
     if (g.untestedComplexCount > 0) {
         console.log(`  Coverage:  0 static test reachability (${g.untestedComplexCount} complex function(s))`)
     }
+    if (g.stateSurface) {
+        const parts: string[] = []
+        if (g.stateSurface.owned.length > 0) {
+            parts.push(`owns ${g.stateSurface.owned.slice(0, 3).map(e => `[${e.library}]${e.name}(${e.readers}r/${e.writers}w)`).join(', ')}${g.stateSurface.owned.length > 3 ? ` +${g.stateSurface.owned.length - 3}` : ''}`)
+        }
+        if (g.stateSurface.writes.length > 0) {
+            parts.push(`writes ${g.stateSurface.writes.slice(0, 3).map(w => `[${w.library}]${w.name}(${w.readers}r)`).join(', ')}${g.stateSurface.writes.length > 3 ? ` +${g.stateSurface.writes.length - 3}` : ''}`)
+        }
+        if (g.stateSurface.reads.length > 0) {
+            parts.push(`reads ${g.stateSurface.reads.slice(0, 3).map(r => `[${r.library}]${r.name}`).join(', ')}${g.stateSurface.reads.length > 3 ? ` +${g.stateSurface.reads.length - 3}` : ''}`)
+        }
+        if (parts.length > 0) console.log(`  State IR:  ${parts.join(' | ')}`)
+    }
     console.log(`  Verify:    ${g.verifyCmd ? `\`${g.verifyCmd}\`` : '0 static test files linked (run `bun run typecheck` or add unit test)'}`)
 }
 
@@ -2356,6 +2404,13 @@ export function printDistillReport(pkg: ModuleGenePackage, elapsedMs: number) {
             console.log(`    ${rg.file}:${rg.line}  ${rg.name} [LCOM4=${rg.lcom4}, st=${rg.stateCount}, eff=${rg.effectCount}] ${propsStr}${subStr}${kidsStr}`)
         }
         if (pkg.reactGenes.length > 12) console.log(`    ... +${pkg.reactGenes.length - 12} more`)
+    }
+    if (pkg.stateContracts && pkg.stateContracts.length > 0) {
+        console.log(`\n  Unified State Contracts (${pkg.stateContracts.length}):`)
+        for (const sc of pkg.stateContracts.slice(0, 12)) {
+            console.log(`    [${sc.role.padEnd(5)}/${sc.library}] ${sc.file}:${sc.line}  ${sc.name}  (extReaders=${sc.externalReaders}, extWriters=${sc.externalWriters})`)
+        }
+        if (pkg.stateContracts.length > 12) console.log(`    ... +${pkg.stateContracts.length - 12} more`)
     }
 
     console.log(`\n1. External Contracts (${pkg.externalContracts.length}, implementation bodies stripped):`)
@@ -2793,4 +2848,77 @@ function printTestHygieneReport(tr: TestHygieneReport): number {
         if (advisories.length > 25) console.log(`    ... (+${advisories.length - 25} more)`)
     }
     return errors.length
+}
+
+function printFileStateXRay(report: ArchReport, file: string) {
+    const surface = getFileStateSurface(report.stateIr, file)
+    if (surface.owned.length === 0 && surface.reads.length === 0 && surface.writes.length === 0) return
+    const readersByEntity = new Map<string, number>()
+    const writersByEntity = new Map<string, number>()
+    for (const r of report.stateIr.reads) readersByEntity.set(r.entityId, (readersByEntity.get(r.entityId) ?? 0) + 1)
+    for (const w of report.stateIr.writes) writersByEntity.set(w.entityId, (writersByEntity.get(w.entityId) ?? 0) + 1)
+    console.log(`\nUnified State X-Ray (owned=${surface.owned.length}, reads=${surface.reads.length}, writes=${surface.writes.length}):`)
+    for (const e of surface.owned.slice(0, 10)) {
+        const tags = [e.library, ...(e.isDerived ? ['derived'] : []), ...(e.isServerState ? ['server'] : [])].join('/')
+        console.log(`  own   :${e.line}  [${tags}] ${e.name}  (readers=${readersByEntity.get(e.id) ?? 0}, writers=${writersByEntity.get(e.id) ?? 0})`)
+    }
+    if (surface.owned.length > 10) console.log(`  ... (+${surface.owned.length - 10} more owned entities)`)
+    for (const r of surface.reads.slice(0, 8)) {
+        const fieldStr = r.site.fields && r.site.fields.length > 0 ? `.{${r.site.fields.slice(0, 4).join(',')}}` : ''
+        console.log(`  read  :${r.site.line}  ${r.site.symbol} <- [${r.entity.library}] ${r.entity.name}${fieldStr} (${r.entity.file})  [total R=${r.totalReaders}, W=${r.totalWriters}]`)
+    }
+    if (surface.reads.length > 8) console.log(`  ... (+${surface.reads.length - 8} more reads)`)
+    for (const w of surface.writes.slice(0, 8)) {
+        console.log(`  write :${w.site.line}  ${w.site.symbol} -> [${w.entity.library}] ${w.entity.name} (${w.site.kind}, ${w.entity.file})  [total R=${w.totalReaders}, W=${w.totalWriters}]`)
+    }
+    if (surface.writes.length > 8) console.log(`  ... (+${surface.writes.length - 8} more writes)`)
+}
+
+function printStateIrReport(ir: StateIrReport): number {
+    const libs = ir.librariesDetected.length > 0 ? ir.librariesDetected.join(', ') : 'none'
+    console.log(
+        `\nUnified State IR (${ir.entities.length} entities, ${ir.reads.length} reads, ${ir.writes.length} writes, ${ir.derivedEdges.length} derived edges; libs: ${libs}):`,
+    )
+    if (ir.crossLibraryCycles.length > 0) {
+        console.log(`\n  Cross-Library / Cross-File State Cycles (${ir.crossLibraryCycles.length}):`)
+        for (const c of ir.crossLibraryCycles) {
+            console.log(`    [${c.libraries.join(' <-> ')}] ${c.file}:${c.line}  ${c.names.join(' -> ')}`)
+            console.log(`      detail: ${c.detail}`)
+            console.log(`      fix:    ${c.fix}`)
+        }
+    }
+    if (ir.scatteredWriters.length > 0) {
+        console.log(`\n  Scattered External Writers (${ir.scatteredWriters.length}):`)
+        for (const sw of ir.scatteredWriters.slice(0, 15)) {
+            console.log(`    [${sw.library}] ${sw.file}:${sw.line}  ${sw.name}  (${sw.totalExternalWrites} writes across ${sw.externalWriterFiles.length} external files)`)
+        }
+    }
+    if (ir.writeOnlyEntities.length > 0) {
+        console.log(`\n  Write-Only Entities (${ir.writeOnlyEntities.length}, 0 readers):`)
+        for (const e of ir.writeOnlyEntities.slice(0, 15)) {
+            console.log(`    [${e.library}] ${e.file}:${e.line}  ${e.name}`)
+        }
+    }
+    if (ir.readOnlyEntities.length > 0) {
+        console.log(`\n  Never-Written Entities (${ir.readOnlyEntities.length}, 0 writers):`)
+        for (const e of ir.readOnlyEntities.slice(0, 15)) {
+            console.log(`    [${e.library}] ${e.file}:${e.line}  ${e.name}`)
+        }
+    }
+    if (ir.entities.length > 0) {
+        const readers = new Map<string, number>()
+        const writers = new Map<string, number>()
+        for (const r of ir.reads) readers.set(r.entityId, (readers.get(r.entityId) ?? 0) + 1)
+        for (const w of ir.writes) writers.set(w.entityId, (writers.get(w.entityId) ?? 0) + 1)
+        const ranked = [...ir.entities].sort((a, b) =>
+            ((readers.get(b.id) ?? 0) + (writers.get(b.id) ?? 0))
+            - ((readers.get(a.id) ?? 0) + (writers.get(a.id) ?? 0))
+            || a.id.localeCompare(b.id),
+        )
+        console.log(`\n  Top Shared State Entities (showing ${Math.min(ranked.length, 20)} of ${ranked.length}):`)
+        for (const e of ranked.slice(0, 20)) {
+            console.log(`    [${e.library.padEnd(14)}] ${e.file}:${e.line}  ${e.name}  (R=${readers.get(e.id) ?? 0}, W=${writers.get(e.id) ?? 0})`)
+        }
+    }
+    return ir.crossLibraryCycles.length
 }

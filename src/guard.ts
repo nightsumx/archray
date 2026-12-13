@@ -19,6 +19,7 @@ import {
     fanOutLimitFor,
     MODULE_STATE_WRITERS_LIMIT,
 } from './rules'
+import { getFileStateSurface } from './stateIr'
 
 export interface FileGuardReport {
     file: string
@@ -45,6 +46,11 @@ export interface FileGuardReport {
     untestedComplexCount: number
     commits?: number
     tests?: TestImpact
+    stateSurface?: {
+        owned: Array<{ library: string, name: string, readers: number, writers: number }>
+        reads: Array<{ library: string, name: string, fromFile: string, readers: number }>
+        writes: Array<{ library: string, name: string, fromFile: string, readers: number }>
+    }
     verifyCmd: string | null
 }
 
@@ -179,6 +185,47 @@ export function buildFileGuard(report: ArchReport, file: string): FileGuardRepor
         : null
 
     const hotspot = report.git.hotspots.get(file)
+    const rawSurface = getFileStateSurface(report.stateIr, file)
+    const readersByEntity = new Map<string, number>()
+    const writersByEntity = new Map<string, number>()
+    for (const r of report.stateIr.reads) readersByEntity.set(r.entityId, (readersByEntity.get(r.entityId) ?? 0) + 1)
+    for (const w of report.stateIr.writes) writersByEntity.set(w.entityId, (writersByEntity.get(w.entityId) ?? 0) + 1)
+    const seenRead = new Set<string>()
+    const seenWrite = new Set<string>()
+    const stateSurface = (rawSurface.owned.length > 0 || rawSurface.reads.length > 0 || rawSurface.writes.length > 0)
+        ? {
+            owned: rawSurface.owned.map(e => ({
+                library: e.library,
+                name: e.name,
+                readers: readersByEntity.get(e.id) ?? 0,
+                writers: writersByEntity.get(e.id) ?? 0,
+            })),
+            reads: rawSurface.reads
+                .filter(r => {
+                    if (seenRead.has(r.entity.id)) return false
+                    seenRead.add(r.entity.id)
+                    return true
+                })
+                .map(r => ({
+                    library: r.entity.library,
+                    name: r.entity.name,
+                    fromFile: r.entity.file,
+                    readers: r.totalReaders,
+                })),
+            writes: rawSurface.writes
+                .filter(w => {
+                    if (seenWrite.has(w.entity.id)) return false
+                    seenWrite.add(w.entity.id)
+                    return true
+                })
+                .map(w => ({
+                    library: w.entity.library,
+                    name: w.entity.name,
+                    fromFile: w.entity.file,
+                    readers: w.totalReaders,
+                })),
+        }
+        : undefined
 
     return {
         file,
@@ -205,6 +252,7 @@ export function buildFileGuard(report: ArchReport, file: string): FileGuardRepor
         untestedComplexCount,
         ...(hotspot ? { commits: hotspot.commits } : {}),
         ...(tests ? { tests } : {}),
+        ...(stateSurface ? { stateSurface } : {}),
         verifyCmd,
     }
 }

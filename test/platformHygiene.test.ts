@@ -698,6 +698,58 @@ describe('analyzePlatformHygiene', () => {
             expect(report.findings).toEqual([])
         })
 
+        it('allows local/module const URL objects and safe string/template literals while still flagging dynamic or mutated URLs', () => {
+            const files = new Map<string, string>([
+                ['electron/oauth.ts', [
+                    `import { shell } from 'electron'`,
+                    `const MODULE_URL = new URL('https://accounts.google.com/o/oauth2/v2/auth')`,
+                    `export async function openSafe(clientId: string, port: number, email: string, slug: string) {`,
+                    `    const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth')`,
+                    `    authUrl.searchParams.set('client_id', clientId)`,
+                    `    await shell.openExternal(authUrl.toString())`,
+                    `    await shell.openExternal(authUrl.href)`,
+                    `    await shell.openExternal(String(authUrl))`,
+                    `    await shell.openExternal(authUrl as unknown as string)`,
+                    `    await shell.openExternal(MODULE_URL.toString())`,
+                    `    const localHttp = new URL(\`http://localhost:\${port}/callback\`)`,
+                    `    await shell.openExternal(localHttp.toString())`,
+                    `    const mailUrl = new URL(\`mailto:\${email}\`)`,
+                    `    await shell.openExternal(mailUrl.href)`,
+                    `    const tmplHttps = \`https://example.com/docs/\${slug}\``,
+                    `    const tmplHttp = \`http://localhost:\${port}/status\``,
+                    `    const tmplMail = \`mailto:\${email}?subject=hi\``,
+                    `    await shell.openExternal(tmplHttps)`,
+                    `    await shell.openExternal(tmplHttp)`,
+                    `    await shell.openExternal(tmplMail)`,
+                    `}`,
+                    `export async function openUnsafe(userUrl: string, base: string) {`,
+                    `    const dynUrl = new URL(userUrl)`,
+                    `    await shell.openExternal(dynUrl.toString())`,
+                    `    await shell.openExternal(dynUrl.href)`,
+                    `    await shell.openExternal(String(dynUrl))`,
+                    `    const fileUrl = new URL('file:///etc/passwd')`,
+                    `    await shell.openExternal(fileUrl.toString())`,
+                    `    const dynTmpl = \`\${base}/oauth\``,
+                    `    await shell.openExternal(dynTmpl)`,
+                    `    let mutableStr = 'https://example.com'`,
+                    `    mutableStr = userUrl`,
+                    `    await shell.openExternal(mutableStr)`,
+                    `    let mutableObj = new URL('https://example.com')`,
+                    `    await shell.openExternal(mutableObj.toString())`,
+                    `    const mutatedHref = new URL('https://example.com')`,
+                    `    mutatedHref.href = userUrl`,
+                    `    await shell.openExternal(mutatedHref.toString())`,
+                    `    let MODULE_URL = new URL(userUrl)`,
+                    `    await shell.openExternal(MODULE_URL.toString())`,
+                    `}`,
+                ].join('\n')],
+            ])
+
+            const report = analyzePlatformHygiene(files, openExtConfig)
+            expect(report.counts['unvalidated-open-external']).toBe(9)
+            expect(report.findings.map(f => f.line)).toEqual([24, 25, 26, 28, 30, 33, 35, 38, 40])
+        })
+
         it('isolates sibling handlers and supports custom safeExternalUrlHelpers and checkOpenExternal: false', () => {
             const files = new Map<string, string>([
                 ['electron/ipc.ts', [

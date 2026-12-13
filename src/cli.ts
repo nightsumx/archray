@@ -588,6 +588,7 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
             reactHealth: report.reactHealth,
             reactGraph: report.reactGraph,
             frontend: report.frontend,
+            stateIr: report.stateIr,
             apiHygiene: report.apiHygiene,
             testPortability: report.testPortability,
             killSignals: report.killSignals,
