@@ -8,7 +8,9 @@
 //   Horizontal (`--rule <name>`)              Full repo slice for a single rule
 //   Flat (`--all`)                            Full untruncated diagnostic across all categories
 import type { ApiHygieneReport } from './apiHygiene'
+import type { BootLeakReport } from './bootLeak'
 import type { ResolvedRemeltConfig } from './config'
+import type { ContractGraphReport } from './contractGraph'
 import type { DeadItem } from './dead'
 import type { DeltaReceipt } from './delta'
 import type { DiffAuditReport } from './diffAudit'
@@ -16,6 +18,7 @@ import type { KillSignalEntry, ModuleGenePackage } from './distill'
 import type { CloneGroup } from './dupes'
 import type { GenerationComparison } from './generation'
 import type { CoChangePair } from './gitHistory'
+import type { GravityReport } from './gravity'
 import type {
     AccessSite,
     ContainerCohesion,
@@ -44,6 +47,7 @@ import type {
     ReactWideSubscription,
 } from './reactGraph'
 import type { ReactHealthReport } from './reactHealth'
+import type { ReactiveStormReport } from './reactiveStorm'
 import type { ArchReport, FileRule, ModuleCycleInfo, RootCauseHub, SymbolCycleInfo, Violation } from './rules'
 import type { ShallowDirEntry } from './shallowDirs'
 import type { TestPortabilityReport } from './testPortability'
@@ -155,6 +159,22 @@ export function printSummaryTable(report: ArchReport, elapsedMs: number) {
             const right = k2 ? `    ${fmt(k2, v2)}` : ''
             console.log(`  ${fmt(k1, v1)}${right}`)
         }
+    }
+    const hasGlobalData = report.bootLeak.bootEntries.length > 0
+        || report.reactiveStorm.detectedReactiveStores.length > 0
+        || report.contracts.totalEndpoints > 0
+        || (s.bootLeak ?? 0) > 0
+        || (s.reactiveWriteBurst ?? 0) > 0
+        || (s.reactiveBroadcastStorm ?? 0) > 0
+        || (s.deadContract ?? 0) > 0
+    if (hasGlobalData) {
+        const meta: string[] = []
+        if (report.bootLeak.bootFileCount > 0) meta.push(`${report.bootLeak.bootFileCount} boot files`)
+        if (report.reactiveStorm.detectedReactiveStores.length > 0) meta.push(`${report.reactiveStorm.detectedReactiveStores.length} reactive stores`)
+        if (report.contracts.totalEndpoints > 0) meta.push(`${report.contracts.totalEndpoints} contract endpoints`)
+        console.log(`  Global Topology & Runtime Impact (${meta.join(', ')}):`)
+        console.log(`  ${fmt('bootLeak', s.bootLeak ?? 0)}    ${fmt('reactiveWriteBurst', s.reactiveWriteBurst ?? 0)}`)
+        console.log(`  ${fmt('reactiveBroadcastStorm', s.reactiveBroadcastStorm ?? 0)}    ${fmt('deadContract', s.deadContract ?? 0)}`)
     }
 }
 
@@ -1094,8 +1114,10 @@ export function printFileReport(report: ArchReport, scope: ResolvedScope, elapse
     const fanLimit = view.fanOut[0]?.limit ?? fanOutLimitFor(file, report.config)
 
     const gitTag = view.hotspot ? ` | git: ${view.hotspot.commits} commits (churn=${view.hotspot.weightedChurn})` : ''
+    const fg = report.gravity.fileGravity[file]
+    const gravityTag = fg ? ` | gravity: ${fg.tier} (${fg.score}${fg.fixCommits > 0 ? `, ${fg.fixCommits} fixes` : ''})` : ''
     console.log(`\nFile Scalpel: ${file} (${elapsedMs}ms)`)
-    console.log(`  Layer:  ${cls.process} | layer ${cls.layer} (${cls.layerName}) | module: ${cls.module}`)
+    console.log(`  Layer:  ${cls.process} | layer ${cls.layer} (${cls.layerName}) | module: ${cls.module}${gravityTag}`)
     console.log(`  Graph:  fanOut=${weightedDeps.length}/${fanLimit} runtime local deps | fanIn=${incomingImporters.length} local importer(s)${gitTag}`)
     printDelta(delta)
 
@@ -1447,6 +1469,18 @@ export function printRuleReport(report: ArchReport, rule: RuleFilter, elapsedMs:
         console.log(`\nFrontend Grandmaster Audit (${report.reactGraph.componentsAnalyzed} components, ${report.reactGraph.hooksAnalyzed} hooks, ${fe.eagerEntryFiles.length} SPA entry):`)
         printFrontendFindings(fe.renderBugs, fe.memoLeaks, fe.effectHazards, fe.perfBugs, true)
     }
+    else if (rule === 'bootLeak') {
+        count = printBootLeakReport(report.bootLeak)
+    }
+    else if (rule === 'reactiveStorm') {
+        count = printReactiveStormReport(report.reactiveStorm)
+    }
+    else if (rule === 'contracts') {
+        count = printContractsReport(report.contracts)
+    }
+    else if (rule === 'gravity') {
+        count = printGravityReport(report.gravity)
+    }
     else if (rule === 'expanded') {
         count = report.expandedHotFunctions.length
         printExpandedHotFunctions(report.expandedHotFunctions, undefined, true)
@@ -1596,6 +1630,19 @@ export function printFullReport(report: ArchReport, elapsedMs: number, delta?: D
         report.frontend.perfBugs,
         true,
     )
+    if (report.bootLeak.vendorLeaks.length > 0 || report.bootLeak.lazyBarrelLeaks.length > 0) {
+        printBootLeakReport(report.bootLeak)
+    }
+    if (
+        report.reactiveStorm.unbatchedWrites.length > 0
+        || report.reactiveStorm.broadcastInList.length > 0
+        || report.reactiveStorm.selectorCollectionLeaks.length > 0
+    ) {
+        printReactiveStormReport(report.reactiveStorm)
+    }
+    if (report.contracts.deadEndpoints.length > 0) {
+        printContractsReport(report.contracts)
+    }
 
     if (report.splitExports.length > 0) {
         console.log(`\nMulti-API Disjoint Export Files (${report.splitExports.length}):`)
@@ -2112,4 +2159,121 @@ export function printMutationReport(mut: MutationReport, elapsedMs: number): boo
         console.log(`\nPASS (--mutation ${mut.target}): 100% of ${mut.mutantsRun} mutant(s) killed.`)
     }
     return hasFailures
+}
+
+// ============================================================================
+// Global Topology & Runtime Impact Formatters
+// (`--rule boot`, `--rule reactive`, `--rule contracts`, `--rule gravity`)
+// ============================================================================
+function printBootLeakReport(bl: BootLeakReport): number {
+    const total = bl.vendorLeaks.length + bl.lazyBarrelLeaks.length
+    console.log(`\nBoot-Graph Leak Audit (${bl.bootEntries.length} entry, ${bl.bootFileCount} static boot files):`)
+    if (bl.vendorLeaks.length > 0) {
+        console.log(`\n  Heavy Vendor Boot Leaks (${bl.vendorLeaks.length}):`)
+        for (const v of bl.vendorLeaks) {
+            const kb = v.estimatedBytes > 0 ? `${Math.round(v.estimatedBytes / 1024)}KB` : 'known-heavy'
+            console.log(`    [${kb.padStart(11)}] ${v.vendor}  <-  ${v.culpritFile}:${v.line}`)
+            console.log(`                  chain: ${v.chain.join(' -> ')}`)
+            console.log(`                  fix:   ${v.fix}`)
+        }
+    }
+    if (bl.lazyBarrelLeaks.length > 0) {
+        console.log(`\n  Lazy Barrel Static Re-Export Leaks (${bl.lazyBarrelLeaks.length}):`)
+        for (const l of bl.lazyBarrelLeaks) {
+            const vendors = l.pulledHeavyVendors.length > 0 ? ` pulls=[${l.pulledHeavyVendors.join(', ')}]` : ''
+            console.log(`    ${l.barrelFile}:${l.line} -> ${l.targetFile}  {${l.exportedNames.join(', ')}} (${l.subtreeFileCount} files${vendors})`)
+            console.log(`      fix: ${l.fix}`)
+        }
+    }
+    return total
+}
+
+function printReactiveStormReport(rs: ReactiveStormReport): number {
+    const total = rs.unbatchedWrites.length + rs.broadcastInList.length + rs.selectorCollectionLeaks.length
+    console.log(
+        `\nReactive Topology Audit (${rs.detectedReactiveStores.length} stores, ${rs.detectedBroadcastHooks.length} broadcast hooks):`,
+    )
+    if (rs.unbatchedWrites.length > 0) {
+        console.log(`\n  Unbatched Multi-Write Bursts (${rs.unbatchedWrites.length}):`)
+        for (const u of rs.unbatchedWrites) {
+            console.log(
+                `    [amp=${String(u.amplification).padStart(4)}] ${u.file}:${u.line}  ${u.container}.${u.method}()  (${u.writeCount}w x ${u.subscriberCount} subs: ${u.fields.slice(0, 6).join(', ')}${u.fields.length > 6 ? ', ...' : ''})`,
+            )
+            console.log(`      fix: ${u.fix}`)
+        }
+    }
+    if (rs.broadcastInList.length > 0) {
+        console.log(`\n  Broadcast Subscriptions in List Items (${rs.broadcastInList.length}):`)
+        for (const b of rs.broadcastInList) {
+            console.log(`    ${b.file}:${b.line}  ${b.component} calls ${b.hookName}()  [in list: ${b.renderedInListBy.slice(0, 2).join(', ')}]`)
+            console.log(`      fix: ${b.fix}`)
+        }
+    }
+    if (rs.selectorCollectionLeaks.length > 0) {
+        console.log(`\n  Shallow-Breaking / Unstable Collection Selectors (${rs.selectorCollectionLeaks.length}):`)
+        for (const s of rs.selectorCollectionLeaks) {
+            console.log(`    ${s.file}:${s.line}  ${s.component} (${s.hookName}): ${s.detail}`)
+            console.log(`      fix: ${s.fix}`)
+        }
+    }
+    if (rs.storeSliceHints.length > 0) {
+        console.log(`\n  Consumer-Driven Store Slicing Radar (${rs.storeSliceHints.length} large store(s)):`)
+        for (const h of rs.storeSliceHints) {
+            console.log(`    ${h.file}  ${h.storeName} (${h.totalFields} fields, ${h.subscriberCount} subs):`)
+            if (h.unusedOutsideFields.length > 0) {
+                console.log(`      unused-outside (${h.unusedOutsideFields.length}): ${h.unusedOutsideFields.slice(0, 10).join(', ')}${h.unusedOutsideFields.length > 10 ? ', ...' : ''}`)
+            }
+            for (const sl of h.singleConsumerSlices.slice(0, 6)) {
+                console.log(`      exclusive -> ${sl.consumerGroup} (${sl.fields.length}): ${sl.fields.slice(0, 8).join(', ')}${sl.fields.length > 8 ? ', ...' : ''}`)
+            }
+        }
+    }
+    return total
+}
+
+function printContractsReport(cr: ContractGraphReport): number {
+    console.log(`\nCross-Process Contract Reachability (${cr.totalEndpoints} endpoints across ${cr.byContract.length} contract(s)):`)
+    for (const c of cr.byContract) {
+        console.log(`  - ${c.name}: ${c.total} endpoints, ${c.dead} dead`)
+    }
+    if (cr.deadEndpoints.length > 0) {
+        console.log(`\n  Dead / Orphan Endpoints (${cr.deadEndpoints.length}):`)
+        for (const d of cr.deadEndpoints) {
+            console.log(
+                `    [${d.kind.padEnd(24)}] ${d.contractName}  ${d.endpoint} (${d.endpointKind} -> ${d.channelRef})  ${d.contractFile}:${d.line}`,
+            )
+            console.log(`      fix: ${d.fix}`)
+        }
+    }
+    return cr.deadEndpoints.length
+}
+
+function printGravityReport(gr: GravityReport): number {
+    console.log(`\nHot-Path Gravity & Drift Radar:`)
+    if (gr.hotspots.length > 0) {
+        console.log(`\n  Top Impact-Gravity Files (${gr.hotspots.length}):`)
+        for (const h of gr.hotspots.slice(0, 15)) {
+            console.log(
+                `    [${h.tier.padEnd(7)} ${String(h.score).padStart(3)}] ${h.file}  (${h.reasons.join(', ')})`,
+            )
+        }
+    }
+    if (gr.parallelDriftClusters.length > 0) {
+        console.log(`\n  Parallel Implementation Drift Clusters (${gr.parallelDriftClusters.length}):`)
+        for (const c of gr.parallelDriftClusters) {
+            console.log(
+                `    [${c.files.length} files | ${c.coChangeCommits} co-changes | ${c.totalFixCommits} fixes | ${c.sharedCloneGroups} clones] ${c.files.join(', ')}`,
+            )
+            console.log(`      fix: ${c.fix}`)
+        }
+    }
+    if (gr.shotgunSpreads.length > 0) {
+        console.log(`\n  Shotgun Discriminant Spreads (${gr.shotgunSpreads.length}):`)
+        for (const s of gr.shotgunSpreads) {
+            console.log(`    [${s.fileCount} files] union(${s.values.join(' | ')})`)
+            console.log(`      files: ${s.files.slice(0, 8).join(', ')}${s.files.length > 8 ? `, +${s.files.length - 8} more` : ''}`)
+            console.log(`      fix:   ${s.fix}`)
+        }
+    }
+    return gr.parallelDriftClusters.length + gr.shotgunSpreads.length
 }

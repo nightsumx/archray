@@ -3,11 +3,14 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { FileClassification, RemeltConfig, ResolvedRemeltConfig } from './config'
 import type { ApiHygieneReport } from './apiHygiene'
+import type { BootLeakReport } from './bootLeak'
+import type { ContractGraphReport } from './contractGraph'
 import type { DeadCodeReport } from './dead'
 import type { KillSignalEntry } from './distill'
 import type { DupeReport } from './dupes'
 import type { FrontendGrandmasterReport } from './frontendRules'
 import type { GitHistoryReport } from './gitHistory'
+import type { GravityReport } from './gravity'
 import type {
     BuildGraphOptions,
     ContainerCohesion,
@@ -22,6 +25,7 @@ import type {
 import type { LowSignalTestReport } from './lowSignalTests'
 import type { ReactGraphReport } from './reactGraph'
 import type { ReactHealthReport } from './reactHealth'
+import type { ReactiveStormReport } from './reactiveStorm'
 import type { ShallowDirEntry } from './shallowDirs'
 import type { TestPortabilityReport } from './testPortability'
 import type { UntestedHotspot } from './untested'
@@ -32,13 +36,17 @@ import {
     resolveConfig,
 } from './config'
 import { detectConstantParameters, detectTestOnlyExports, scanTestImportedSymbols } from './apiHygiene'
+import { analyzeBootLeaks } from './bootLeak'
 import { REACT_HOOK_WARN, REACT_PROP_WARN } from './complexity'
+import { analyzeContracts } from './contractGraph'
 import { EMPTY_DEAD_REPORT, runKnip } from './dead'
 import { detectKillSignals } from './distill'
 import { detectLogicClones } from './dupes'
 import { analyzeGitHistory, EMPTY_GIT_HISTORY } from './gitHistory'
 import { buildFunctionStateGraph, findSCCs, listProdFiles, scanTestImpact } from './graph'
+import { analyzeGravityAndDrift } from './gravity'
 import { analyzeLowSignalTests, EMPTY_LOW_SIGNAL_REPORT } from './lowSignalTests'
+import { analyzeReactiveStorm } from './reactiveStorm'
 import { detectShallowDirectories } from './shallowDirs'
 import { analyzeTestPortability, EMPTY_TEST_PORTABILITY_REPORT } from './testPortability'
 import { detectUntestedHotspots } from './untested'
@@ -155,6 +163,10 @@ export interface ArchSummary {
     reactMemoLeak?: number
     reactEffectHazard?: number
     frontendPerfBug?: number
+    bootLeak?: number
+    reactiveWriteBurst?: number
+    reactiveBroadcastStorm?: number
+    deadContract?: number
 }
 
 export const FILE_RULES = [
@@ -183,6 +195,10 @@ export interface ArchBaseline {
     reactMemoLeak?: Record<string, number>
     reactEffectHazard?: Record<string, number>
     frontendPerfBug?: Record<string, number>
+    bootLeak?: Record<string, number>
+    reactiveWriteBurst?: Record<string, number>
+    reactiveBroadcastStorm?: Record<string, number>
+    deadContract?: Record<string, number>
 }
 
 export interface ArchReport {
@@ -214,6 +230,10 @@ export interface ArchReport {
     reactHealth: ReactHealthReport
     reactGraph: ReactGraphReport
     frontend: FrontendGrandmasterReport
+    bootLeak: BootLeakReport
+    reactiveStorm: ReactiveStormReport
+    contracts: ContractGraphReport
+    gravity: GravityReport
     apiHygiene: ApiHygieneReport
     testPortability: TestPortabilityReport
     killSignals: KillSignalEntry[]
@@ -730,6 +750,83 @@ export function analyzeSources(
     }
     const sortedFePerf = Object.fromEntries(Object.keys(fePerfMap).sort().map(k => [k, fePerfMap[k]]))
 
+    // Global topology analyzers (boot-graph leaks, reactive storms, cross-process contracts, gravity/drift)
+    const bootLeak = analyzeBootLeaks({
+        repoRoot: graphOpts?.cacheRoot ?? '',
+        edges: fileEdges,
+        spaEntries: graph.frontend.eagerEntryFiles,
+        fileContents: sources,
+        config: config.boot,
+    })
+    const reactiveStorm = analyzeReactiveStorm({
+        files,
+        fileContents: sources,
+        edges: fileEdges,
+        classifyModule: f => classes.get(f)?.module ?? config.classifyFile(f).module,
+        config: config.reactive,
+    })
+    const contracts = analyzeContracts({
+        files,
+        fileContents: sources,
+        config: config.contracts,
+    })
+    const reactHookCountByFile = new Map<string, number>()
+    for (const fn of graph.functionComplexities) {
+        if (fn.react) {
+            const prev = reactHookCountByFile.get(fn.file) ?? 0
+            if (fn.react.hooks > prev) reactHookCountByFile.set(fn.file, fn.react.hooks)
+        }
+    }
+    const listHotFiles = new Set<string>(reactiveStorm.broadcastInList.map(b => b.file))
+    const gravity = analyzeGravityAndDrift({
+        repoRoot: graphOpts?.cacheRoot,
+        files,
+        fileContents: sources,
+        edges: fileEdges,
+        bootFiles: new Set(bootLeak.bootFiles),
+        listHotFiles,
+        reactHookCountByFile,
+        dupes,
+        skipGit: true,
+        config: config.gravity,
+    })
+
+    const bootLeakMap: Record<string, number> = {}
+    for (const vl of bootLeak.vendorLeaks) {
+        const key = `${vl.culpritFile}::vendor:${vl.vendor}`
+        bootLeakMap[key] = (bootLeakMap[key] ?? 0) + 1
+    }
+    for (const ll of bootLeak.lazyBarrelLeaks) {
+        const key = `${ll.barrelFile}::lazy:${ll.targetFile}`
+        bootLeakMap[key] = (bootLeakMap[key] ?? 0) + 1
+    }
+    const sortedBootLeak = Object.fromEntries(Object.keys(bootLeakMap).sort().map(k => [k, bootLeakMap[k]]))
+
+    const reactiveWriteMap: Record<string, number> = {}
+    for (const uw of reactiveStorm.unbatchedWrites) {
+        const key = `${uw.file}::${uw.container}.${uw.method}`
+        reactiveWriteMap[key] = uw.writeCount
+    }
+    const sortedReactiveWrite = Object.fromEntries(Object.keys(reactiveWriteMap).sort().map(k => [k, reactiveWriteMap[k]]))
+
+    const reactiveBroadcastMap: Record<string, number> = {}
+    for (const bl of reactiveStorm.broadcastInList) {
+        const key = `${bl.file}::broadcast:${bl.component}.${bl.hookName}`
+        reactiveBroadcastMap[key] = (reactiveBroadcastMap[key] ?? 0) + 1
+    }
+    for (const sl of reactiveStorm.selectorCollectionLeaks) {
+        const key = `${sl.file}::selector:${sl.component}.${sl.hookName}`
+        reactiveBroadcastMap[key] = (reactiveBroadcastMap[key] ?? 0) + 1
+    }
+    const sortedReactiveBroadcast = Object.fromEntries(Object.keys(reactiveBroadcastMap).sort().map(k => [k, reactiveBroadcastMap[k]]))
+
+    const deadContractMap: Record<string, number> = {}
+    for (const dc of contracts.deadEndpoints) {
+        const key = `${dc.contractName}::${dc.kind}:${dc.endpoint}`
+        deadContractMap[key] = 1
+    }
+    const sortedDeadContract = Object.fromEntries(Object.keys(deadContractMap).sort().map(k => [k, deadContractMap[k]]))
+
     const summary: ArchSummary = {
         boundaryViolation: violations.filter(v => v.rule === 'boundaryViolation').length,
         staticFileCycle: staticFileCycles.length,
@@ -760,6 +857,10 @@ export function analyzeSources(
         reactMemoLeak: graph.frontend.memoLeaks.length,
         reactEffectHazard: graph.frontend.effectHazards.length,
         frontendPerfBug: graph.frontend.perfBugs.length,
+        bootLeak: bootLeak.vendorLeaks.length + bootLeak.lazyBarrelLeaks.length,
+        reactiveWriteBurst: reactiveStorm.unbatchedWrites.length,
+        reactiveBroadcastStorm: reactiveStorm.broadcastInList.length + reactiveStorm.selectorCollectionLeaks.length,
+        deadContract: contracts.deadEndpoints.length,
     }
 
     return {
@@ -791,6 +892,10 @@ export function analyzeSources(
         reactHealth: graph.reactHealth,
         reactGraph: graph.reactGraph,
         frontend: graph.frontend,
+        bootLeak,
+        reactiveStorm,
+        contracts,
+        gravity,
         apiHygiene,
         testPortability: EMPTY_TEST_PORTABILITY_REPORT,
         killSignals: [],
@@ -813,6 +918,10 @@ export function analyzeSources(
             ...(Object.keys(sortedFeMemo).length > 0 ? { reactMemoLeak: sortedFeMemo } : {}),
             ...(Object.keys(sortedFeEffect).length > 0 ? { reactEffectHazard: sortedFeEffect } : {}),
             ...(Object.keys(sortedFePerf).length > 0 ? { frontendPerfBug: sortedFePerf } : {}),
+            ...(Object.keys(sortedBootLeak).length > 0 ? { bootLeak: sortedBootLeak } : {}),
+            ...(Object.keys(sortedReactiveWrite).length > 0 ? { reactiveWriteBurst: sortedReactiveWrite } : {}),
+            ...(Object.keys(sortedReactiveBroadcast).length > 0 ? { reactiveBroadcastStorm: sortedReactiveBroadcast } : {}),
+            ...(Object.keys(sortedDeadContract).length > 0 ? { deadContract: sortedDeadContract } : {}),
         },
         graph,
         testImpact,
@@ -850,6 +959,26 @@ export function analyzeRepo(root: string, opts: AnalyzeRepoOptions = {}): ArchRe
     }
     report.testImpact = scanTestImpact(root, report.graph.files, report.graph.fileEdges, testScanOpts)
     report.git = analyzeGitHistory(root, new Set(report.graph.files), report.graph.fileEdges, config.roots)
+    const hookCountByFile = new Map<string, number>()
+    for (const fn of report.graph.functionComplexities) {
+        if (fn.react) {
+            const prev = hookCountByFile.get(fn.file) ?? 0
+            if (fn.react.hooks > prev) hookCountByFile.set(fn.file, fn.react.hooks)
+        }
+    }
+    report.gravity = analyzeGravityAndDrift({
+        repoRoot: root,
+        files: report.graph.files,
+        fileContents: sources,
+        edges: report.graph.fileEdges,
+        bootFiles: new Set(report.bootLeak.bootFiles),
+        listHotFiles: new Set(report.reactiveStorm.broadcastInList.map(b => b.file)),
+        reactHookCountByFile: hookCountByFile,
+        gitHistory: report.git,
+        dupes: report.dupes,
+        skipGit: false,
+        config: config.gravity,
+    })
     report.untestedHotspots = detectUntestedHotspots(report.graph.functionComplexities, report.testImpact, report.git)
     report.lowSignalTests = analyzeLowSignalTests(root, { useCache: opts.useCache, ...testScanOpts })
     const testImported = scanTestImportedSymbols(root, report.graph.files, { useCache: opts.useCache, ...testScanOpts })
@@ -919,6 +1048,10 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
         'reactMemoLeak',
         'reactEffectHazard',
         'frontendPerfBug',
+        'bootLeak',
+        'reactiveWriteBurst',
+        'reactiveBroadcastStorm',
+        'deadContract',
     ]
     for (const key of summaryKeys) {
         const was = baseline.summary[key] ?? 0
@@ -952,6 +1085,10 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
     compareCountMap('reactMemoLeak', baseline.reactMemoLeak, current.reactMemoLeak, regressions, improvements)
     compareCountMap('reactEffectHazard', baseline.reactEffectHazard, current.reactEffectHazard, regressions, improvements)
     compareCountMap('frontendPerfBug', baseline.frontendPerfBug, current.frontendPerfBug, regressions, improvements)
+    compareCountMap('bootLeak', baseline.bootLeak, current.bootLeak, regressions, improvements)
+    compareCountMap('reactiveWriteBurst', baseline.reactiveWriteBurst, current.reactiveWriteBurst, regressions, improvements)
+    compareCountMap('reactiveBroadcastStorm', baseline.reactiveBroadcastStorm, current.reactiveBroadcastStorm, regressions, improvements)
+    compareCountMap('deadContract', baseline.deadContract, current.deadContract, regressions, improvements)
 
     return { regressions, improvements }
 }
@@ -1056,6 +1193,37 @@ export function computeRootCauseHubs(report: ArchReport): RootCauseHub[] {
         s.asSource += 3
         s.rules.add(`fe:${pb.kind}(${pb.symbol})`)
         s.targetHints.add(pb.fix)
+    }
+
+    for (const vl of report.bootLeak.vendorLeaks) {
+        const s = get(vl.culpritFile)
+        s.asSource += 4
+        s.rules.add(`boot:vendor(${vl.vendor})`)
+        s.targetHints.add(vl.fix)
+    }
+    for (const ll of report.bootLeak.lazyBarrelLeaks) {
+        const s = get(ll.barrelFile)
+        s.asSource += 4
+        s.rules.add(`boot:lazy-barrel(${ll.targetFile})`)
+        s.targetHints.add(ll.fix)
+    }
+    for (const uw of report.reactiveStorm.unbatchedWrites) {
+        const s = get(uw.file)
+        s.asSource += 3
+        s.rules.add(`reactive:unbatched(${uw.container}.${uw.method}:${uw.writeCount}w)`)
+        s.targetHints.add(uw.fix)
+    }
+    for (const bl of report.reactiveStorm.broadcastInList) {
+        const s = get(bl.file)
+        s.asSource += 3
+        s.rules.add(`reactive:broadcast-in-list(${bl.component})`)
+        s.targetHints.add(bl.fix)
+    }
+    for (const sl of report.reactiveStorm.selectorCollectionLeaks) {
+        const s = get(sl.file)
+        s.asSource += 3
+        s.rules.add(`reactive:selector-alloc(${sl.component})`)
+        s.targetHints.add(sl.fix)
     }
 
     const hubs: RootCauseHub[] = []

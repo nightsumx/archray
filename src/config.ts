@@ -11,6 +11,10 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import type { BootLeakConfig } from './bootLeak'
+import type { ContractGraphConfig } from './contractGraph'
+import type { GravityConfig } from './gravity'
+import type { ReactiveStormConfig } from './reactiveStorm'
 
 export interface FileClassification {
     process: string
@@ -99,6 +103,14 @@ export interface RemeltConfig {
     describeImportContract?: (file: string, cls: FileClassification) => { allowed: string[], forbidden: string[] }
     /** Threshold overrides. */
     limits?: RemeltLimits
+    /** Boot-graph heavy vendor & lazy-barrel leak config. */
+    boot?: BootLeakConfig
+    /** Reactive write amplification, broadcast-in-list & store slicing config. */
+    reactive?: ReactiveStormConfig
+    /** Cross-process contract reachability config (IPC/RPC/Bridge tables). */
+    contracts?: ContractGraphConfig
+    /** Hot-path gravity, parallel implementation drift & shotgun spread config. */
+    gravity?: GravityConfig
 }
 
 export interface ResolvedRemeltLimits {
@@ -134,6 +146,10 @@ export interface ResolvedRemeltConfig {
     architectureLegend: readonly string[]
     describeImportContract?: (file: string, cls: FileClassification) => { allowed: string[], forbidden: string[] }
     limits: ResolvedRemeltLimits
+    boot?: BootLeakConfig
+    reactive?: ReactiveStormConfig
+    contracts?: ContractGraphConfig
+    gravity?: GravityConfig
 }
 
 export const DEFAULT_SKIP_DIRS = [
@@ -333,6 +349,10 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
         architectureLegend: cfg.architectureLegend ?? [],
         describeImportContract: cfg.describeImportContract,
         limits,
+        ...(cfg.boot ? { boot: cfg.boot } : {}),
+        ...(cfg.reactive ? { reactive: cfg.reactive } : {}),
+        ...(cfg.contracts ? { contracts: cfg.contracts } : {}),
+        ...(cfg.gravity ? { gravity: cfg.gravity } : {}),
     }
 }
 

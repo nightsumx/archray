@@ -1,0 +1,413 @@
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+    analyzeBootLeaks,
+    estimateVendorBytes,
+    normalizeExternalPackage,
+} from '../src/bootLeak'
+import type { DepEdge } from '../src/graph'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix = 'remelt-boot-leak-'): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+    tempDirs.push(dir)
+    return dir
+}
+
+function writeFixtureFile(root: string, rel: string, content: string | Buffer): void {
+    const abs = path.join(root, rel)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.writeFileSync(abs, content)
+}
+
+afterEach(() => {
+    while (tempDirs.length > 0) {
+        const dir = tempDirs.pop()!
+        fs.rmSync(dir, { recursive: true, force: true })
+    }
+})
+
+describe('normalizeExternalPackage', () => {
+    it('normalizes bare, subpath, and scoped packages and skips builtins/relatives', () => {
+        expect(normalizeExternalPackage('shiki')).toBe('shiki')
+        expect(normalizeExternalPackage('shiki/bundle/web')).toBe('shiki')
+        expect(normalizeExternalPackage('@codemirror/view')).toBe('@codemirror/view')
+        expect(normalizeExternalPackage('@codemirror/view/dist/index.js')).toBe('@codemirror/view')
+        expect(normalizeExternalPackage('node:fs')).toBeNull()
+        expect(normalizeExternalPackage('fs/promises')).toBeNull()
+        expect(normalizeExternalPackage('path')).toBeNull()
+        expect(normalizeExternalPackage('crypto')).toBeNull()
+        expect(normalizeExternalPackage('./local')).toBeNull()
+        expect(normalizeExternalPackage('../parent')).toBeNull()
+        expect(normalizeExternalPackage('@/components/Button')).toBeNull()
+    })
+})
+
+describe('analyzeBootLeaks', () => {
+    it('detects static heavy vendor leak through transitive chain and reports shortest chain & culprit', () => {
+        const repoRoot = makeTempDir()
+        const edges: DepEdge[] = [
+            // Shorter chain: main -> lazy -> HeavyDialog -> shiki
+            { from: 'src/main.tsx', to: 'src/Thread/lazy.ts', spec: './Thread/lazy', kind: 'value', line: 3 },
+            { from: 'src/Thread/lazy.ts', to: 'src/Thread/HeavyDialog.tsx', spec: './HeavyDialog', kind: 'reexport', line: 7 },
+            { from: 'src/Thread/HeavyDialog.tsx', to: 'shiki/bundle/web', spec: 'shiki/bundle/web', kind: 'value', line: 12, external: true },
+            // Longer alternative chain to the same vendor should not replace shortest chain
+            { from: 'src/main.tsx', to: 'src/App.tsx', spec: './App', kind: 'value', line: 4 },
+            { from: 'src/App.tsx', to: 'src/Panel.tsx', spec: './Panel', kind: 'value', line: 8 },
+            { from: 'src/Panel.tsx', to: 'src/Highlighter.ts', spec: './Highlighter', kind: 'value', line: 2 },
+            { from: 'src/Highlighter.ts', to: 'shiki', spec: 'shiki', kind: 'value', line: 1, external: true },
+        ]
+        const fileContents = new Map<string, string>([
+            ['src/Thread/lazy.ts', `export { HeavyDialog } from './HeavyDialog'\n`],
+            ['src/Thread/HeavyDialog.tsx', `import { createHighlighter } from 'shiki/bundle/web'\nexport function HeavyDialog() { return null }\n`],
+        ])
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+            fileContents,
+        })
+
+        expect(report.bootEntries).toEqual(['src/main.tsx'])
+        expect(report.bootFileCount).toBe(6)
+        expect(report.vendorLeaks).toHaveLength(1)
+
+        const leak = report.vendorLeaks[0]!
+        expect(leak.kind).toBe('heavy-vendor-boot-leak')
+        expect(leak.entry).toBe('src/main.tsx')
+        expect(leak.vendor).toBe('shiki')
+        expect(leak.culpritFile).toBe('src/Thread/HeavyDialog.tsx')
+        expect(leak.line).toBe(12)
+        expect(leak.chain).toEqual([
+            'src/main.tsx',
+            'src/Thread/lazy.ts',
+            'src/Thread/HeavyDialog.tsx',
+        ])
+    })
+
+    it('breaks the boot chain on dynamic import() with zero leaks', () => {
+        const repoRoot = makeTempDir()
+        const edges: DepEdge[] = [
+            { from: 'src/main.tsx', to: 'src/Thread/lazy.ts', spec: './Thread/lazy', kind: 'value', line: 2 },
+            // Properly code-split via dynamic import
+            { from: 'src/Thread/lazy.ts', to: 'src/Thread/HeavyDialog.tsx', spec: './HeavyDialog', kind: 'dynamic', line: 5 },
+            { from: 'src/Thread/HeavyDialog.tsx', to: 'shiki', spec: 'shiki', kind: 'value', line: 1, external: true },
+            // Direct dynamic import of heavy vendor
+            { from: 'src/main.tsx', to: 'mermaid', spec: 'mermaid', kind: 'dynamic', line: 10, external: true },
+        ]
+        const fileContents = new Map<string, string>([
+            ['src/Thread/lazy.ts', `import { lazy } from 'react'\nexport const HeavyDialog = lazy(() => import('./HeavyDialog'))\n`],
+        ])
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+            fileContents,
+        })
+
+        expect(report.bootFiles).toEqual(['src/Thread/lazy.ts', 'src/main.tsx'])
+        expect(report.vendorLeaks).toEqual([])
+        expect(report.lazyBarrelLeaks).toEqual([])
+    })
+
+    it('ignores type-only imports and type-only re-exports', () => {
+        const repoRoot = makeTempDir()
+        const edges: DepEdge[] = [
+            { from: 'src/main.tsx', to: 'src/Thread/lazy.ts', spec: './Thread/lazy', kind: 'value', line: 1 },
+            { from: 'src/main.tsx', to: 'src/HeavyModule.ts', spec: './HeavyModule', kind: 'type', line: 2 },
+            { from: 'src/HeavyModule.ts', to: 'monaco-editor', spec: 'monaco-editor', kind: 'value', line: 1, external: true },
+            { from: 'src/main.tsx', to: 'shiki', spec: 'shiki', kind: 'type', line: 3, external: true },
+            { from: 'src/Thread/lazy.ts', to: 'src/Thread/HeavyDialog.tsx', spec: './HeavyDialog', kind: 'type', line: 4 },
+        ]
+        const fileContents = new Map<string, string>([
+            ['src/Thread/lazy.ts', `export type { HeavyDialogProps } from './HeavyDialog'\n`],
+        ])
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+            fileContents,
+        })
+
+        expect(report.bootFiles).toEqual(['src/Thread/lazy.ts', 'src/main.tsx'])
+        expect(report.vendorLeaks).toEqual([])
+        expect(report.lazyBarrelLeaks).toEqual([])
+    })
+
+    it('respects allowedBootVendors, safe framework defaults, Node builtins, and custom heavyVendors', () => {
+        const repoRoot = makeTempDir()
+        const edges: DepEdge[] = [
+            { from: 'src/main.tsx', to: 'react', spec: 'react', kind: 'value', line: 1, external: true },
+            { from: 'src/main.tsx', to: '@radix-ui/react-dialog', spec: '@radix-ui/react-dialog', kind: 'value', line: 2, external: true },
+            { from: 'src/main.tsx', to: 'node:path', spec: 'node:path', kind: 'value', line: 3, external: true },
+            { from: 'src/main.tsx', to: 'fs/promises', spec: 'fs/promises', kind: 'value', line: 4, external: true },
+            { from: 'src/main.tsx', to: 'shiki', spec: 'shiki', kind: 'value', line: 5, external: true },
+            { from: 'src/main.tsx', to: 'custom-heavy-sdk', spec: 'custom-heavy-sdk', kind: 'value', line: 6, external: true },
+        ]
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+            config: {
+                allowedBootVendors: ['shiki'],
+                heavyVendors: ['custom-heavy-sdk'],
+            },
+        })
+
+        expect(report.vendorLeaks).toHaveLength(1)
+        expect(report.vendorLeaks[0]!.vendor).toBe('custom-heavy-sdk')
+        expect(report.vendorLeaks[0]!.culpritFile).toBe('src/main.tsx')
+        expect(report.vendorLeaks[0]!.chain).toEqual(['src/main.tsx'])
+    })
+
+    it('flags lazy barrel static re-exports pulling heavy vendors or large dialogs without FP on small helpers', () => {
+        const repoRoot = makeTempDir()
+        const edges: DepEdge[] = [
+            { from: 'src/main.tsx', to: 'src/Feature/lazy.ts', spec: './Feature/lazy', kind: 'value', line: 1 },
+            // 1. Pulls heavy vendors via subtree -> MUST flag
+            { from: 'src/Feature/lazy.ts', to: 'src/Feature/SystemContextDialog.tsx', spec: './SystemContextDialog', kind: 'reexport', line: 3 },
+            { from: 'src/Feature/SystemContextDialog.tsx', to: 'src/Feature/CodePreview.tsx', spec: './CodePreview', kind: 'value', line: 2 },
+            { from: 'src/Feature/CodePreview.tsx', to: 'lite-monaco', spec: 'lite-monaco', kind: 'value', line: 1, external: true },
+            { from: 'src/Feature/CodePreview.tsx', to: 'shiki', spec: 'shiki', kind: 'value', line: 2, external: true },
+            // 2. Large dialog (>= 300 lines, no heavy vendor) -> MUST flag
+            { from: 'src/Feature/lazy.ts', to: 'src/Feature/LargeModal.tsx', spec: './LargeModal', kind: 'reexport', line: 4 },
+            // 3. Small legitimate eager helper/component -> MUST NOT flag
+            { from: 'src/Feature/lazy.ts', to: 'src/Feature/ShortcutHints.tsx', spec: './ShortcutHints', kind: 'reexport', line: 5 },
+            { from: 'src/Feature/lazy.ts', to: 'src/Feature/index.tsx', spec: './index', kind: 'reexport', line: 6 },
+            // 4. Small dialog (< 300 lines, no heavy vendor) -> MUST NOT flag
+            { from: 'src/Feature/lazy.ts', to: 'src/Feature/ConfirmDialog.tsx', spec: './ConfirmDialog', kind: 'reexport', line: 7 },
+            // 5. Type-only re-export of heavy dialog in mixed export syntax -> MUST NOT flag
+            { from: 'src/Feature/lazy.ts', to: 'src/Feature/TypeOnlyDialog.tsx', spec: './TypeOnlyDialog', kind: 'reexport', line: 8 },
+            { from: 'src/Feature/TypeOnlyDialog.tsx', to: 'mermaid', spec: 'mermaid', kind: 'value', line: 1, external: true },
+        ]
+
+        const lazySrc = [
+            `import { lazy } from 'react'`,
+            `export const SplitView = lazy(() => import('./SplitView'))`,
+            `export { SystemContextPanel, type SystemContextProps } from './SystemContextDialog'`,
+            `export { LargeModal } from './LargeModal'`,
+            `export { ShortcutHints } from './ShortcutHints'`,
+            `export { FeaturePane } from './index'`,
+            `export { ConfirmDialog } from './ConfirmDialog'`,
+            `export { type TypeOnlyProps } from './TypeOnlyDialog'`,
+        ].join('\n')
+
+        const largeModalSrc = Array.from({ length: 320 }, (_, i) => `const line${i} = ${i}`).join('\n')
+
+        const fileContents = new Map<string, string>([
+            ['src/Feature/lazy.ts', lazySrc],
+            ['src/Feature/SystemContextDialog.tsx', `export function SystemContextPanel() { return null }\n`],
+            ['src/Feature/LargeModal.tsx', largeModalSrc],
+            ['src/Feature/ShortcutHints.tsx', `export function ShortcutHints() { return null }\n`],
+            ['src/Feature/index.tsx', `export function FeaturePane() { return null }\n`],
+            ['src/Feature/ConfirmDialog.tsx', `export function ConfirmDialog() { return null }\n`],
+            ['src/Feature/TypeOnlyDialog.tsx', `export interface TypeOnlyProps { open: boolean }\n`],
+        ])
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+            fileContents,
+        })
+
+        expect(report.lazyBarrelLeaks).toHaveLength(2)
+
+        const sysLeak = report.lazyBarrelLeaks.find(l => l.targetFile === 'src/Feature/SystemContextDialog.tsx')
+        expect(sysLeak).toBeDefined()
+        expect(sysLeak!.kind).toBe('lazy-barrel-static-leak')
+        expect(sysLeak!.entry).toBe('src/main.tsx')
+        expect(sysLeak!.barrelFile).toBe('src/Feature/lazy.ts')
+        expect(sysLeak!.exportedNames).toEqual(['SystemContextPanel'])
+        expect(sysLeak!.line).toBe(3)
+        expect(sysLeak!.pulledHeavyVendors).toEqual(['lite-monaco', 'shiki'])
+        expect(sysLeak!.subtreeFileCount).toBe(2)
+
+        const modalLeak = report.lazyBarrelLeaks.find(l => l.targetFile === 'src/Feature/LargeModal.tsx')
+        expect(modalLeak).toBeDefined()
+        expect(modalLeak!.exportedNames).toEqual(['LargeModal'])
+        expect(modalLeak!.line).toBe(4)
+        expect(modalLeak!.pulledHeavyVendors).toEqual([])
+        expect(modalLeak!.subtreeFileCount).toBe(1)
+    })
+
+    it('estimates real node_modules package sizes including scoped, monorepo parent, and threshold detection', () => {
+        const workspaceRoot = makeTempDir()
+        const appRoot = path.join(workspaceRoot, 'packages', 'web')
+        fs.mkdirSync(appRoot, { recursive: true })
+
+        // 1. Large non-allowlisted package in app node_modules (>= 200 KB across dist chunks)
+        writeFixtureFile(
+            appRoot,
+            'node_modules/mega-chart/package.json',
+            JSON.stringify({ name: 'mega-chart', exports: { '.': { import: './dist/index.mjs' } } }),
+        )
+        writeFixtureFile(appRoot, 'node_modules/mega-chart/dist/index.mjs', 'export * from "./engine.mjs"\n')
+        writeFixtureFile(appRoot, 'node_modules/mega-chart/dist/engine.mjs', 'a'.repeat(240_000))
+        // Source maps and tests must be ignored
+        writeFixtureFile(appRoot, 'node_modules/mega-chart/dist/engine.mjs.map', 'm'.repeat(500_000))
+        writeFixtureFile(appRoot, 'node_modules/mega-chart/tests/fixture.js', 't'.repeat(500_000))
+
+        // 2. Small package (< 200 KB) even with huge tests & .d.ts -> must NOT be flagged
+        writeFixtureFile(
+            appRoot,
+            'node_modules/tiny-util/package.json',
+            JSON.stringify({ name: 'tiny-util', main: './dist/index.js' }),
+        )
+        writeFixtureFile(appRoot, 'node_modules/tiny-util/dist/index.js', 'export const x = 1\n'.repeat(100))
+        writeFixtureFile(appRoot, 'node_modules/tiny-util/dist/index.d.ts', 'd'.repeat(300_000))
+        writeFixtureFile(appRoot, 'node_modules/tiny-util/dist/index.js.map', 'm'.repeat(300_000))
+
+        // 3. Large scoped package hoisted in monorepo parent node_modules with .wasm payload
+        writeFixtureFile(
+            workspaceRoot,
+            'node_modules/@acme/wasm-engine/package.json',
+            JSON.stringify({ name: '@acme/wasm-engine', module: './esm/index.mjs' }),
+        )
+        writeFixtureFile(workspaceRoot, 'node_modules/@acme/wasm-engine/esm/index.mjs', 'export const init = () => {}\n')
+        writeFixtureFile(workspaceRoot, 'node_modules/@acme/wasm-engine/esm/core.wasm', Buffer.alloc(260_000, 1))
+
+        expect(estimateVendorBytes(appRoot, 'mega-chart')).toBeGreaterThanOrEqual(240_000)
+        expect(estimateVendorBytes(appRoot, 'mega-chart')).toBeLessThan(300_000)
+        expect(estimateVendorBytes(appRoot, 'tiny-util')).toBeLessThan(10_000)
+        expect(estimateVendorBytes(appRoot, '@acme/wasm-engine')).toBeGreaterThanOrEqual(260_000)
+        expect(estimateVendorBytes(appRoot, 'nonexistent-pkg')).toBe(0)
+
+        const edges: DepEdge[] = [
+            { from: 'src/main.tsx', to: 'src/Dashboard.tsx', spec: './Dashboard', kind: 'value', line: 1 },
+            { from: 'src/Dashboard.tsx', to: 'mega-chart', spec: 'mega-chart', kind: 'value', line: 4, external: true },
+            { from: 'src/Dashboard.tsx', to: 'tiny-util', spec: 'tiny-util', kind: 'value', line: 5, external: true },
+            { from: 'src/Dashboard.tsx', to: '@acme/wasm-engine/esm', spec: '@acme/wasm-engine/esm', kind: 'value', line: 6, external: true },
+        ]
+
+        const report = analyzeBootLeaks({
+            repoRoot: appRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+        })
+
+        expect(report.vendorLeaks.map(v => v.vendor)).toEqual(['@acme/wasm-engine', 'mega-chart'])
+        expect(report.vendorLeaks[0]!.estimatedBytes).toBeGreaterThanOrEqual(260_000)
+        expect(report.vendorLeaks[1]!.estimatedBytes).toBeGreaterThanOrEqual(240_000)
+    })
+
+    it('uses config.bootEntries over spaEntries when provided', () => {
+        const repoRoot = makeTempDir()
+        const edges: DepEdge[] = [
+            { from: 'src/alt.tsx', to: 'recharts', spec: 'recharts', kind: 'value', line: 2, external: true },
+            { from: 'src/main.tsx', to: 'd3', spec: 'd3', kind: 'value', line: 2, external: true },
+        ]
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+            config: { bootEntries: ['src/alt.tsx'] },
+        })
+
+        expect(report.bootEntries).toEqual(['src/alt.tsx'])
+        expect(report.vendorLeaks.map(v => v.vendor)).toEqual(['recharts'])
+    })
+
+    it('detects untracked external static imports directly from fileContents while skipping type-only, aliases, and CSS assets', () => {
+        const repoRoot = makeTempDir()
+        // Notice: ZERO `external: true` edges — simulates real remelt graph.ts where only banned packages emit external edges.
+        const edges: DepEdge[] = [
+            { from: 'src/main.tsx', to: 'src/Thread/lazy.ts', spec: './Thread/lazy', kind: 'value', line: 1 },
+            { from: 'src/Thread/lazy.ts', to: 'src/Thread/SystemContextDialog.tsx', spec: './SystemContextDialog', kind: 'reexport', line: 2 },
+            { from: 'src/Thread/SystemContextDialog.tsx', to: 'src/lib/shikiHighlighter.ts', spec: '@/lib/shikiHighlighter', kind: 'value', line: 2 },
+            { from: 'src/Thread/SystemContextDialog.tsx', to: 'packages/editor/src/index.ts', spec: '@filo/editor', kind: 'value', line: 3 },
+            { from: 'src/main.tsx', to: 'shared/ipc.ts', spec: '@shared/ipc', kind: 'type', line: 2 },
+        ]
+        const fileContents = new Map<string, string>([
+            ['src/main.tsx', [
+                `import { SystemContextPanel } from './Thread/lazy'`,
+                `import type { IpcChannel } from '@shared/ipc'`,
+                `import type { Monaco } from 'monaco-editor'`,
+                `import { type ChartProps } from 'recharts'`,
+                `import hljsDark from 'highlight.js/styles/github-dark.css?inline'`,
+                `import '@/styles/index.css'`,
+                `export { type Axis } from 'd3'`,
+                `export type * from 'echarts'`,
+                `export { SystemContextPanel, hljsDark }`,
+            ].join('\n')],
+            ['src/Thread/lazy.ts', [
+                `import { lazy } from 'react'`,
+                `export { SystemContextPanel } from './SystemContextDialog'`,
+            ].join('\n')],
+            ['src/Thread/SystemContextDialog.tsx', [
+                `import { liteMonaco, type LiteMonacoEditor } from 'lite-monaco'`,
+                `import { getHighlighter } from '@/lib/shikiHighlighter'`,
+                `import { DARK_THEME } from '@filo/editor'`,
+                `export function SystemContextPanel() { return [liteMonaco, getHighlighter, DARK_THEME] }`,
+            ].join('\n')],
+            ['src/lib/shikiHighlighter.ts', [
+                `import { createHighlighter } from 'shiki/bundle/web'`,
+                `export function getHighlighter() { return createHighlighter }`,
+            ].join('\n')],
+        ])
+
+        const report = analyzeBootLeaks({
+            repoRoot,
+            edges,
+            spaEntries: ['src/main.tsx'],
+            fileContents,
+        })
+
+        expect(report.vendorLeaks.map(v => v.vendor)).toEqual(['lite-monaco', 'shiki'])
+        const lm = report.vendorLeaks.find(v => v.vendor === 'lite-monaco')!
+        expect(lm.culpritFile).toBe('src/Thread/SystemContextDialog.tsx')
+        expect(lm.line).toBe(1)
+        expect(lm.chain).toEqual([
+            'src/main.tsx',
+            'src/Thread/lazy.ts',
+            'src/Thread/SystemContextDialog.tsx',
+        ])
+
+        const shiki = report.vendorLeaks.find(v => v.vendor === 'shiki')!
+        expect(shiki.culpritFile).toBe('src/lib/shikiHighlighter.ts')
+        expect(shiki.line).toBe(1)
+
+        expect(report.lazyBarrelLeaks).toHaveLength(1)
+        expect(report.lazyBarrelLeaks[0]!.targetFile).toBe('src/Thread/SystemContextDialog.tsx')
+        expect(report.lazyBarrelLeaks[0]!.pulledHeavyVendors).toEqual(['lite-monaco', 'shiki'])
+    })
+
+    it('does not double-count duplicate CJS/UMD builds alongside ESM in estimateVendorBytes', () => {
+        const repoRoot = makeTempDir()
+
+        // Dual ESM + CJS dev/prod builds (like @dnd-kit/core): only ESM should be counted.
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/dual-pkg/package.json',
+            JSON.stringify({ name: 'dual-pkg', main: 'dist/index.js', module: 'dist/core.esm.js' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/dual-pkg/dist/index.js', 'module.exports = {}\n')
+        writeFixtureFile(repoRoot, 'node_modules/dual-pkg/dist/core.esm.js', 'e'.repeat(100_000))
+        writeFixtureFile(repoRoot, 'node_modules/dual-pkg/dist/core.cjs.development.js', 'd'.repeat(110_000))
+        writeFixtureFile(repoRoot, 'node_modules/dual-pkg/dist/core.cjs.production.min.js', 'p'.repeat(45_000))
+        writeFixtureFile(repoRoot, 'node_modules/dual-pkg/dist/core.cjs', 'c'.repeat(100_000))
+
+        // CJS-only package: .cjs MUST still be counted.
+        writeFixtureFile(
+            repoRoot,
+            'node_modules/cjs-only-heavy/package.json',
+            JSON.stringify({ name: 'cjs-only-heavy', main: 'dist/index.cjs' }),
+        )
+        writeFixtureFile(repoRoot, 'node_modules/cjs-only-heavy/dist/index.cjs', 'x'.repeat(230_000))
+
+        const dualBytes = estimateVendorBytes(repoRoot, 'dual-pkg')
+        expect(dualBytes).toBeGreaterThanOrEqual(100_000)
+        expect(dualBytes).toBeLessThan(150_000)
+
+        const cjsBytes = estimateVendorBytes(repoRoot, 'cjs-only-heavy')
+        expect(cjsBytes).toBeGreaterThanOrEqual(230_000)
+    })
+})
