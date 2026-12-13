@@ -13,7 +13,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import type { ResolvedRemeltConfig } from './config'
+import type { ResolvedArchrayConfig } from './config'
 import type { ArchReport } from './rules'
 import type { TestPortabilityReport } from './testPortability'
 import { detectTestOnlyExports, scanTestImportedSymbolsFromSources } from './apiHygiene'
@@ -406,9 +406,13 @@ function evaluateVerdict(
 
 function runSeedTestSuite(root: string, files: readonly string[]): GenerationTestRun | undefined {
     if (files.length === 0) return undefined
-    const command = `bunx vitest run ${files.join(' ')}`
+    const localVitest = path.join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'vitest.cmd' : 'vitest')
+    const hasLocal = fs.existsSync(localVitest)
+    const bin = hasLocal ? localVitest : (process.platform === 'win32' ? 'npx.cmd' : 'npx')
+    const args = hasLocal ? ['run', ...files] : ['vitest', 'run', ...files]
+    const command = `${hasLocal ? 'vitest' : 'npx vitest'} run ${files.join(' ')}`
     const started = Date.now()
-    const res = spawnSync('bunx', ['vitest', 'run', ...files], {
+    const res = spawnSync(bin, args, {
         cwd: root,
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
@@ -540,7 +544,7 @@ export function compareGitRefGeneration(
         ? opts.scope.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
         : undefined
 
-    const config: ResolvedRemeltConfig = v2Report.config
+    const config: ResolvedArchrayConfig = v2Report.config
     const v1Sources = readProdSourcesFromGitRef(root, baseRef, config.roots, config.skipDirs)
     const graphOpts = opts.useCache === false ? undefined : { cacheRoot: root }
     const v1Report = analyzeSources(v1Sources, EMPTY_DEAD_REPORT, new Map(), graphOpts, config)

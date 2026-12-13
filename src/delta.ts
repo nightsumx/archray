@@ -42,7 +42,7 @@ const DEAD_METRICS = new Set<keyof ArchSummary>([
 
 export function snapshotPath(repoRoot: string): string {
     const hash = crypto.createHash('sha1').update(path.resolve(repoRoot)).digest('hex').slice(0, 10)
-    return path.join(os.tmpdir(), `remelt-last-${hash}.json`)
+    return path.join(os.tmpdir(), `archray-last-${hash}.json`)
 }
 
 export function readLastSnapshot(repoRoot: string): ArchSnapshot | null {

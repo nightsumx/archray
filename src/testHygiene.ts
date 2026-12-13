@@ -62,7 +62,7 @@ export const EMPTY_TEST_HYGIENE_REPORT: TestHygieneReport = {
     },
 }
 
-const REMELT_OK_MARKER = 'remelt-ok:'
+const ARCHRAY_OK_MARKER = 'archray-ok:'
 
 const FS_MODULES: ReadonlySet<string> = new Set([
     'fs',
@@ -264,7 +264,7 @@ function getEnclosingFunctionName(fn: ts.Node): string | null {
     return null
 }
 
-function hasRemeltOkComment(sf: ts.SourceFile, text: string, node: ts.Node): boolean {
+function hasArchrayOkComment(sf: ts.SourceFile, text: string, node: ts.Node): boolean {
     const line0 = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line
     const nodeStartLine = line0(node.getStart(sf))
     const nodeEndLine = line0(node.end)
@@ -294,7 +294,7 @@ function hasRemeltOkComment(sf: ts.SourceFile, text: string, node: ts.Node): boo
 
     return comments.some(
         c =>
-            text.slice(c.pos, c.end).includes(REMELT_OK_MARKER)
+            text.slice(c.pos, c.end).includes(ARCHRAY_OK_MARKER)
             && line0(c.end) >= nodeStartLine - 1
             && line0(c.pos) <= nodeEndLine,
     )
@@ -1148,7 +1148,7 @@ export function analyzeTestHygieneSource(
                 rmCallee
                 && isRecursiveWithoutMaxRetries(node.arguments[1]!)
                 && !isWrappedInRetry(node)
-                && !hasRemeltOkComment(sf, text, node)
+                && !hasArchrayOkComment(sf, text, node)
             ) {
                 findings.push({
                     kind: 'test-rm-no-retry',
@@ -1164,7 +1164,7 @@ export function analyzeTestHygieneSource(
         // Rule 2: test-git-no-identity
         if (shouldCheckGitCommits && cpBindings && ts.isCallExpression(node)) {
             const isCommit = isDirectGitCommitCall(node, cpBindings) || isHelperGitCommitCall(node, gitHelpers)
-            if (isCommit && !hasRemeltOkComment(sf, text, node)) {
+            if (isCommit && !hasArchrayOkComment(sf, text, node)) {
                 findings.push({
                     kind: 'test-git-no-identity',
                     severity: 'error',
@@ -1184,7 +1184,7 @@ export function analyzeTestHygieneSource(
                 const enclosingTestBody = testBodyStack.length > 0 ? testBodyStack[testBodyStack.length - 1]! : null
                 const safeByUtc = (stmt !== null && subtreeHasExplicitUtcUsage(stmt))
                     || (enclosingTestBody !== null && getTestBodyHasUtc(enclosingTestBody))
-                if (!safeByUtc && !hasRemeltOkComment(sf, text, node)) {
+                if (!safeByUtc && !hasArchrayOkComment(sf, text, node)) {
                     findings.push({
                         kind: 'test-utc-local-date',
                         severity: 'error',
@@ -1209,7 +1209,7 @@ export function analyzeTestHygieneSource(
                 const currentTestBody = testBodyStack[testBodyStack.length - 1]!
                 if (
                     !isInsidePollingLoopOrWaitHelper(node, currentTestBody)
-                    && !hasRemeltOkComment(sf, text, node)
+                    && !hasArchrayOkComment(sf, text, node)
                 ) {
                     findings.push({
                         kind: 'test-fixed-sleep',

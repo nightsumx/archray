@@ -2,7 +2,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import type { DeltaReceipt, RemeltPreset } from '../src'
+import type { DeltaReceipt, ArchrayPreset } from '../src'
 import {
     analyzeRepo,
     analyzeSources,
@@ -53,7 +53,7 @@ async function captureCli(argv: string[], root: string): Promise<{ code: number,
 describe('two-tier presets (balanced vs strict)', () => {
     it('defaults to balanced preset disabling the 4 high-volume hardening checks while keeping defect/security checks active', () => {
         const cfg = resolveConfig()
-        const preset: RemeltPreset = cfg.preset
+        const preset: ArchrayPreset = cfg.preset
         expect(preset).toBe('balanced')
         expect(cfg.lifecycle?.checkFloatingThen).toBe(false)
         expect(cfg.ioResilience?.checkModuleCache).toBe(false)
@@ -164,7 +164,7 @@ describe('two-tier presets (balanced vs strict)', () => {
     })
 
     it('disables test-rm-no-retry in balanced preset while keeping test-utc-local-date active, and enables both in strict', () => {
-        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'remelt-preset-test-'))
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-preset-test-'))
         try {
             fs.mkdirSync(path.join(tmp, 'src'), { recursive: true })
             fs.mkdirSync(path.join(tmp, 'test'), { recursive: true })
@@ -176,7 +176,7 @@ describe('two-tier presets (balanced vs strict)', () => {
                     `import { it, expect } from 'vitest'`,
                     `it('sample', () => {`,
                     `    const d = new Date('2026-01-15')`,
-                    `    fs.rmSync('/tmp/remelt-sample-dir', { recursive: true, force: true })`,
+                    `    fs.rmSync('/tmp/archray-sample-dir', { recursive: true, force: true })`,
                     `    expect(d.getFullYear()).toBe(2026)`,
                     `})`,
                 ].join('\n'),
@@ -207,7 +207,7 @@ describe('quiet, high-signal L0 reporting', () => {
 
         const plainLines = captureLogs(() => printPassReceipt(report, 12, null))
         expect(plainLines.length).toBe(2)
-        expect(plainLines[0]).toContain('remelt: 1 files,')
+        expect(plainLines[0]).toContain('archray: 1 files,')
         expect(plainLines[0]).toContain('12ms, fast/no-knip, preset: balanced')
         expect(plainLines[1]).toBe('PASS: zero architecture & defect violations.')
         const plainText = plainLines.join('\n')
@@ -321,7 +321,7 @@ describe('quiet, high-signal L0 reporting', () => {
         const idxFetch = quietOut.indexOf('[fetch-without-timeout] src/io.ts:')
         expect(idxStream).toBeGreaterThan(-1)
         expect(idxFetch).toBeGreaterThan(idxStream)
-        expect(quietOut).toContain('... (+1 more; run `remelt --rule ioResilience`)')
+        expect(quietOut).toContain('... (+1 more; run `archray --rule ioResilience`)')
 
         expect(quietOut).toContain('Lifecycle & Teardown Leaks (2):')
         const idxLock = quietOut.indexOf('[poisoned-bool-lock] src/lifecycle.ts:')
@@ -340,7 +340,7 @@ describe('quiet, high-signal L0 reporting', () => {
     })
 
     it('CLI supports --preset, --strict, --verbose, --radar and concise PASS receipts', async () => {
-        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'remelt-cli-preset-'))
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-cli-preset-'))
         try {
             fs.mkdirSync(path.join(tmp, 'src'), { recursive: true })
             fs.writeFileSync(

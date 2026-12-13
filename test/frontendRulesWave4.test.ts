@@ -170,7 +170,7 @@ export function Safe({ id }: { id: string }) {
         expect(report.renderBugs.filter(b => b.kind === 'unstable-store-selector')).toEqual([])
     })
 
-    it('respects // remelt-ok: suppressions (inline and preceding line)', () => {
+    it('respects // archray-ok: suppressions (inline and preceding line)', () => {
         const report = analyzeFiles({
             'src/store/issues.ts': `
 import { useStore } from 'zustand'
@@ -180,9 +180,9 @@ export const useIssues = <T>(select: (s: any) => T) => useStore(issuesStore, sel
             'src/features/Suppressed.tsx': `
 import { useIssues } from '@/store/issues'
 export function Suppressed({ root }: { root: string }) {
-    // remelt-ok: intentional snapshot copy
+    // archray-ok: intentional snapshot copy
     const a = useIssues(s => s.lists[root] ?? [])
-    const b = useIssues(s => ({ k: s.k })) // remelt-ok: benchmark fixture
+    const b = useIssues(s => ({ k: s.k })) // archray-ok: benchmark fixture
     return <div>{a.length}{b.k}</div>
 }
 `,
@@ -360,7 +360,7 @@ export function SafeEffects({ id }: { id: string }) {
         expect(report.effectHazards.filter(h => h.kind === 'uncleaned-async-effect')).toEqual([])
     })
 
-    it('respects // remelt-ok: suppression on uncleaned-async-effect', () => {
+    it('respects // archray-ok: suppression on uncleaned-async-effect', () => {
         const report = analyzeFiles({
             'src/features/SuppressedEffect.tsx': `
 import { useEffect, useState } from 'react'
@@ -369,12 +369,12 @@ declare function loadData(id: string): Promise<string>
 export function SuppressedEffect({ id }: { id: string }) {
     const [data, setData] = useState('')
 
-    // remelt-ok: id is monotonic and server responses are idempotent
+    // archray-ok: id is monotonic and server responses are idempotent
     useEffect(() => {
         void loadData(id).then(setData)
     }, [id])
 
-    useEffect(() => { // remelt-ok: intentional latest-wins cache warm
+    useEffect(() => { // archray-ok: intentional latest-wins cache warm
         void loadData(id).then(res => setData(res))
     }, [id])
 

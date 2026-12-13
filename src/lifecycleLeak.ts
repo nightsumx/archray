@@ -319,13 +319,13 @@ function isFalseLiteral(expr: ts.Expression): boolean {
     return unwrapExpr(expr).kind === ts.SyntaxKind.FalseKeyword
 }
 
-function hasRemeltOkCommentOnLine(sf: ts.SourceFile, line1Based: number, commentOnlyLine = false): boolean {
+function hasArchrayOkCommentOnLine(sf: ts.SourceFile, line1Based: number, commentOnlyLine = false): boolean {
     const starts = sf.getLineStarts()
     if (line1Based < 1 || line1Based > starts.length) return false
     const start = starts[line1Based - 1]!
     const end = line1Based < starts.length ? starts[line1Based]! : sf.text.length
     const lineText = sf.text.slice(start, end)
-    if (!lineText.includes('remelt-ok:')) return false
+    if (!lineText.includes('archray-ok:')) return false
 
     const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, lineText)
     let foundComment = false
@@ -334,7 +334,7 @@ function hasRemeltOkCommentOnLine(sf: ts.SourceFile, line1Based: number, comment
         const kind = scanner.scan()
         if (kind === ts.SyntaxKind.EndOfFileToken) break
         if (kind === ts.SyntaxKind.SingleLineCommentTrivia || kind === ts.SyntaxKind.MultiLineCommentTrivia) {
-            if (scanner.getTokenText().includes('remelt-ok:')) {
+            if (scanner.getTokenText().includes('archray-ok:')) {
                 foundComment = true
             }
         }
@@ -346,10 +346,10 @@ function hasRemeltOkCommentOnLine(sf: ts.SourceFile, line1Based: number, comment
     return commentOnlyLine ? !hasCodeToken : true
 }
 
-function isSuppressedByRemeltOk(sf: ts.SourceFile, ...lines: number[]): boolean {
+function isSuppressedByArchrayOk(sf: ts.SourceFile, ...lines: number[]): boolean {
     for (const ln of lines) {
-        if (hasRemeltOkCommentOnLine(sf, ln, false)) return true
-        if (hasRemeltOkCommentOnLine(sf, ln - 1, true)) return true
+        if (hasArchrayOkCommentOnLine(sf, ln, false)) return true
+        if (hasArchrayOkCommentOnLine(sf, ln - 1, true)) return true
     }
     return false
 }
@@ -2411,7 +2411,7 @@ function analyzeFunctionGatePoisoning(
                 false,
                 BOOL_LOCK_MATCHER,
             )
-            if (result.poisonedLine !== null && !isSuppressedByRemeltOk(sf, result.poisonedLine)) {
+            if (result.poisonedLine !== null && !isSuppressedByArchrayOk(sf, result.poisonedLine)) {
                 reportedGates.add(lockKey)
                 const ref = lockKey.startsWith('this.') ? lockKey : usage.target.resource
                 findings.push({
@@ -2696,7 +2696,7 @@ function analyzeFanoutIsolation(
 
         const loopLine = lineOf(sf, loopNode)
         const callLine = lineOf(sf, hit.callNode)
-        if (isSuppressedByRemeltOk(sf, loopLine, callLine)) return
+        if (isSuppressedByArchrayOk(sf, loopLine, callLine)) return
 
         findings.push({
             kind: 'unisolated-fanout',
@@ -2902,7 +2902,7 @@ function analyzeFloatingThen(
 
         const stmtLine = lineOf(sf, containerNode)
         const thenLine = lineOf(sf, hit.thenNameNode)
-        if (isSuppressedByRemeltOk(sf, stmtLine, thenLine)) return
+        if (isSuppressedByArchrayOk(sf, stmtLine, thenLine)) return
 
         const chainSuffix = hit.hasFinally ? '.then(...).finally(...)' : '.then(...)'
         findings.push({
@@ -3731,7 +3731,7 @@ function analyzeBodyForPoisonedPromiseMaps(
         }
 
         for (const cand of candidates) {
-            if (isSuppressedByRemeltOk(sf, setLine, cand.assignLine)) continue
+            if (isSuppressedByArchrayOk(sf, setLine, cand.assignLine)) continue
             if (isPromiseChainProtectedForMap(cand.promiseExpr, mapInfo, scope)) continue
             if (hasDetachedRejectionEviction(body, cand, mapInfo, scope)) continue
 

@@ -1641,7 +1641,7 @@ describe('death-iteration engine', () => {
 
 describe('standalone zero-config & tsconfig auto-discovery', () => {
     it('auto-detects roots, reads tsconfig.json paths, and runs zero-config on arbitrary TS repos', async () => {
-        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'remelt-zeroconf-'))
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-zeroconf-'))
         try {
             fs.mkdirSync(path.join(tmp, 'src/core'), { recursive: true })
             fs.mkdirSync(path.join(tmp, 'src/api'), { recursive: true })

@@ -29,7 +29,7 @@ const CONTINUOUS_EVENT_PROPS = new Set([
 const INTERACTIVE_HTML_TAGS = new Set(['button', 'a'])
 const NESTED_FORBIDDEN_IN_BUTTON = new Set(['button', 'a', 'input', 'select', 'textarea'])
 const NESTED_FORBIDDEN_IN_LINK = new Set(['button', 'a'])
-const SUPPRESSION_COMMENT_RE = /\bremelt-ok:/i
+const SUPPRESSION_COMMENT_RE = /\barchray-ok:/i
 const HOOK_NAME_RE = /^use[A-Z]/
 const NON_STORE_HOOKS = new Set([
     // React built-in hooks

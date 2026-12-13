@@ -1,4 +1,4 @@
-// Remelt — High-density static architecture profiler & death-iteration verifier for TypeScript repositories.
+// Archray — High-density static architecture profiler & death-iteration verifier for TypeScript repositories.
 export * from './apiHygiene'
 export * from './asyncRace'
 export * from './bootLeak'

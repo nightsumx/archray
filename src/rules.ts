@@ -1,7 +1,7 @@
 // Architecture rules, Function–State cohesion checks, ratchet comparator, and root-cause hub analyzer.
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import type { FileClassification, RemeltConfig, ResolvedRemeltConfig } from './config'
+import type { FileClassification, ArchrayConfig, ResolvedArchrayConfig } from './config'
 import type { ApiHygieneReport } from './apiHygiene'
 import type { AsyncRaceReport } from './asyncRace'
 import type { BootLeakReport } from './bootLeak'
@@ -77,7 +77,7 @@ export const EXPORT_SPLIT_LIMIT = DEFAULT_LIMITS.exportSplit
 
 const DEFAULT_RESOLVED_CONFIG = resolveConfig()
 
-export function fanOutLimitFor(rel: string, config: ResolvedRemeltConfig = DEFAULT_RESOLVED_CONFIG): number {
+export function fanOutLimitFor(rel: string, config: ResolvedArchrayConfig = DEFAULT_RESOLVED_CONFIG): number {
     return config.compositionRoots.has(rel)
         ? config.limits.compositionRootFanOut
         : config.limits.fanOut
@@ -272,7 +272,7 @@ export interface ArchReport {
     baseline: ArchBaseline
     graph: FunctionStateGraph
     testImpact: Map<string, TestImpact>
-    config: ResolvedRemeltConfig
+    config: ResolvedArchrayConfig
 }
 
 export interface RootCauseHub {
@@ -293,12 +293,12 @@ export interface CompareResult {
 
 export function classifyFile(
     relFile: string,
-    config: ResolvedRemeltConfig = DEFAULT_RESOLVED_CONFIG,
+    config: ResolvedArchrayConfig = DEFAULT_RESOLVED_CONFIG,
 ): FileClassification {
     return config.classifyFile(relFile)
 }
 
-function isExportSplitExempt(rel: string, config: ResolvedRemeltConfig): boolean {
+function isExportSplitExempt(rel: string, config: ResolvedArchrayConfig): boolean {
     return config.exportSplitExemptPrefixes.some(prefix => rel.startsWith(prefix))
 }
 
@@ -306,7 +306,7 @@ function checkBoundaryViolation(
     from: FileClassification,
     to: FileClassification,
     toFile: string,
-    config: ResolvedRemeltConfig,
+    config: ResolvedArchrayConfig,
 ): { detail: string, fix: string } | null {
     if (from.process === to.process) return null
     for (const rule of config.boundaries) {
@@ -328,7 +328,7 @@ export function analyzeSources(
     dead: DeadCodeReport = EMPTY_DEAD_REPORT,
     testImpact: Map<string, TestImpact> = new Map(),
     graphOpts?: BuildGraphOptions,
-    rawConfig?: RemeltConfig | ResolvedRemeltConfig,
+    rawConfig?: ArchrayConfig | ResolvedArchrayConfig,
 ): ArchReport {
     const config = ensureResolvedConfig(rawConfig)
     const mergedGraphOpts: BuildGraphOptions = {
@@ -1048,7 +1048,7 @@ export function analyzeSources(
 export interface AnalyzeRepoOptions {
     includeDead?: boolean
     useCache?: boolean
-    config?: RemeltConfig | ResolvedRemeltConfig
+    config?: ArchrayConfig | ResolvedArchrayConfig
 }
 
 export function analyzeRepo(root: string, opts: AnalyzeRepoOptions = {}): ArchReport {

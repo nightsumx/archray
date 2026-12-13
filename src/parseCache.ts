@@ -26,7 +26,7 @@ export function hashContent(text: string): string {
 
 export function parseCacheFilePath(root: string): string {
     const repoHash = createHash('sha1').update(path.resolve(root)).digest('hex').slice(0, 12)
-    return path.join(os.tmpdir(), `remelt-parse-v${PARSE_CACHE_VERSION}-${repoHash}.json`)
+    return path.join(os.tmpdir(), `archray-parse-v${PARSE_CACHE_VERSION}-${repoHash}.json`)
 }
 
 export function loadParseCache<T>(root: string): Map<string, ParseCacheEntry<T>> {

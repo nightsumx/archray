@@ -67,7 +67,7 @@ interface CachedGitData {
 
 function cachePathFor(repoRoot: string): string {
     const hash = crypto.createHash('sha1').update(path.resolve(repoRoot)).digest('hex').slice(0, 12)
-    return path.join(os.tmpdir(), `remelt-git-${hash}.json`)
+    return path.join(os.tmpdir(), `archray-git-${hash}.json`)
 }
 
 function readHeadSha(repoRoot: string): string | null {

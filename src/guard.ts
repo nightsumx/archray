@@ -5,7 +5,7 @@
 //   - Fan-out headroom, cognitive / multi-writer / LCOM4 pressure already in the file
 //   - Hidden hazards: overlapping clone siblings, hidden git co-change partners, untested complexity
 //   - Exact vitest command from static test-impact analysis
-import type { ResolvedRemeltConfig } from './config'
+import type { ResolvedArchrayConfig } from './config'
 import type { CloneGroup } from './dupes'
 import type { CoChangePair } from './gitHistory'
 import type { FunctionComplexity, TestImpact } from './graph'
@@ -51,7 +51,7 @@ export interface FileGuardReport {
 function describeImportContract(
     file: string,
     cls: FileClassification,
-    config: ResolvedRemeltConfig,
+    config: ResolvedArchrayConfig,
 ): { allowed: string[], forbidden: string[] } {
     if (config.describeImportContract) {
         return config.describeImportContract(file, cls)

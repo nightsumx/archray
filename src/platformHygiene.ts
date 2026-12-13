@@ -158,7 +158,7 @@ const DEFAULT_SAFE_WINDOW_GUARDS: readonly string[] = [
     'canReceive',
 ]
 
-const REMELT_OK_MARKER = 'remelt-ok:'
+const ARCHRAY_OK_MARKER = 'archray-ok:'
 
 const SPAWN_CALLEES: ReadonlySet<string> = new Set([
     'spawn',
@@ -3002,7 +3002,7 @@ function analyzeFile(
                     if (
                         matchedCall
                         && !(matchedCall.rule.allowInTry && isInsideTryCatchBlock(node))
-                        && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                        && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
                     ) {
                         out.push({
                             kind: 'forbidden-call',
@@ -3084,7 +3084,7 @@ function analyzeFile(
                         if (
                             !isSafeOpenExternalArg(firstArg, node, opts.safeExternalUrlHelpers)
                             && !hasOpenExternalValidationInScope(node, firstArg, opts.safeExternalUrlHelpers)
-                            && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                            && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
                         ) {
                             out.push({
                                 kind: 'unvalidated-open-external',
@@ -3104,7 +3104,7 @@ function analyzeFile(
                     if (
                         sendSymbol
                         && !isWebContentsSendGuarded(node, opts.safeWindowGuards, sf)
-                        && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                        && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
                     ) {
                         out.push({
                             kind: 'unguarded-webcontents-send',
@@ -3135,8 +3135,8 @@ function analyzeFile(
                             if (
                                 !isDirnameRejoinPattern(inlineJoin, rawArgChain, pathBindings)
                                 && !scopeValidatesBasenameTarget(scope, new Set(), rawArgChain, pathBindings)
-                                && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
-                                && !hasAdjacentCommentMarker(sf, text, inlineJoin, REMELT_OK_MARKER)
+                                && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
+                                && !hasAdjacentCommentMarker(sf, text, inlineJoin, ARCHRAY_OK_MARKER)
                             ) {
                                 out.push({
                                     kind: 'unsafe-basename-join',
@@ -3156,11 +3156,11 @@ function analyzeFile(
                                 const nonRejoinCalls = joinCalls.filter(jc => !isDirnameRejoinPattern(jc, rawArgChain, pathBindings))
                                 if (nonRejoinCalls.length > 0) {
                                     const allJoinsSuppressed = nonRejoinCalls.every(jc =>
-                                        hasAdjacentCommentMarker(sf, text, jc, REMELT_OK_MARKER),
+                                        hasAdjacentCommentMarker(sf, text, jc, ARCHRAY_OK_MARKER),
                                     )
                                     if (
                                         !allJoinsSuppressed
-                                        && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                                        && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
                                         && !scopeValidatesBasenameTarget(scope, tainted, rawArgChain, pathBindings)
                                     ) {
                                         out.push({
@@ -3186,7 +3186,7 @@ function analyzeFile(
                         && callee.name.text === 'set'
                         && isHttpHeadersReceiver(callee.expression, node)
                         && isDirectJsonStringifyExpr(node.arguments[1]!, node)
-                        && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                        && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
                     ) {
                         const headerKey = getStringLiteralValue(unwrapExpr(node.arguments[0]!))
                         const recvChain = extractAccessChain(callee.expression)
@@ -3214,7 +3214,7 @@ function analyzeFile(
                             if (
                                 homeArg.matched
                                 && !hasHomeStartsWithBoundaryGuard(node, callee.expression, homeArg.homeIdent, pathBindings)
-                                && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                                && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
                             ) {
                                 out.push({
                                     kind: 'unsafe-home-path',
@@ -3233,7 +3233,7 @@ function analyzeFile(
                             && node.arguments.length >= 2
                             && isTildeAnchorRegex(node.arguments[0]!)
                             && !isSafeReplaceReplacement(node.arguments[1]!, node)
-                            && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                            && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
                         ) {
                             out.push({
                                 kind: 'unsafe-home-path',
@@ -3297,7 +3297,7 @@ function analyzeFile(
                 const rhsLit = getStringLiteralValue(unwrapExpr(node.right))
                 if (rhsLit !== null && rhsLit.length > 0) {
                     const secretChain = extractSecretEnvChain(node.left)
-                    if (secretChain && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)) {
+                    if (secretChain && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)) {
                         const opText = node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ? '??' : '||'
                         out.push({
                             kind: 'hardcoded-secret-fallback',
@@ -3316,8 +3316,8 @@ function analyzeFile(
                 const spreadHit = findWindowsEnvPathSpreadProp(node)
                 if (
                     spreadHit
-                    && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
-                    && !hasAdjacentCommentMarker(sf, text, spreadHit.pathProp, REMELT_OK_MARKER)
+                    && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
+                    && !hasAdjacentCommentMarker(sf, text, spreadHit.pathProp, ARCHRAY_OK_MARKER)
                 ) {
                     out.push({
                         kind: 'windows-env-path-spread',
@@ -3345,7 +3345,7 @@ function analyzeFile(
                     && !isShadowed('process')
                     && !isWriteOrDeleteTarget(node)
                     && !isProcessEnvHomeWithFallback(node)
-                    && !hasAdjacentCommentMarker(sf, text, node, REMELT_OK_MARKER)
+                    && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
                 ) {
                     out.push({
                         kind: 'unsafe-home-path',

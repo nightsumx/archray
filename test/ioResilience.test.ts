@@ -506,21 +506,21 @@ describe('ioResilience — 5. unbounded-module-cache', () => {
 })
 
 describe('ioResilience — inline suppression, config & multi-file analyzeIoResilience', () => {
-    it('suppresses any finding with // remelt-ok: <reason> on same or previous line, without suppressing unrelated lines', () => {
+    it('suppresses any finding with // archray-ok: <reason> on same or previous line, without suppressing unrelated lines', () => {
         const code = [
             `import { spawn } from 'node:child_process'`,
             `import * as fs from 'node:fs'`,
-            `// remelt-ok: bounded by fixed enum`,
+            `// archray-ok: bounded by fixed enum`,
             `const okCache = new Map<string, string>()`,
             `const badCache = new Map<string, string>()`,
             `export async function run(url: string, p: string, child: any) {`,
-            `    await fetch(url) // remelt-ok: local unix socket`,
-            `    // remelt-ok: fire-and-forget launcher`,
+            `    await fetch(url) // archray-ok: local unix socket`,
+            `    // archray-ok: fire-and-forget launcher`,
             `    spawn('open', [url]).unref()`,
-            `    // remelt-ok: diagnostic snapshot`,
+            `    // archray-ok: diagnostic snapshot`,
             `    fs.writeFileSync(p, JSON.stringify({ ok: 1 }))`,
             `    let out = ''`,
-            `    // remelt-ok: short-lived tool`,
+            `    // archray-ok: short-lived tool`,
             `    child.stdout.on('data', (d: Buffer) => { out += d.toString() })`,
             `    okCache.set('a', out)`,
             `    badCache.set('a', out)`,
@@ -536,7 +536,7 @@ describe('ioResilience — inline suppression, config & multi-file analyzeIoResi
     })
 
     it('scans files on disk via analyzeIoResilience, computes counts/byKind, and honors ignorePrefixes/ignoreFiles/enabled', () => {
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'remelt-iores-'))
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-iores-'))
         try {
             fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true })
             fs.mkdirSync(path.join(tmpDir, 'remote/web'), { recursive: true })
@@ -742,16 +742,16 @@ describe('ioResilience — 6. non-unique-atomic-tmp', () => {
         expect(scan(code)).toEqual([])
     })
 
-    it('honors // remelt-ok: suppression on either tmp declaration or writeFile line', () => {
+    it('honors // archray-ok: suppression on either tmp declaration or writeFile line', () => {
         const code = [
             `import { rename, writeFile } from 'node:fs/promises'`,
             `export async function run(file: string, data: string) {`,
-            `    // remelt-ok: serialized by queue`,
+            `    // archray-ok: serialized by queue`,
             `    const tmp1 = \`\${file}.tmp\``,
             `    await writeFile(tmp1, data)`,
             `    await rename(tmp1, file)`,
             `    const tmp2 = \`\${file}.\${process.pid}.tmp\``,
-            `    // remelt-ok: single writer lock`,
+            `    // archray-ok: single writer lock`,
             `    await writeFile(tmp2, data)`,
             `    await rename(tmp2, file)`,
             `}`,
@@ -837,11 +837,11 @@ describe('ioResilience — 7. utf8-chunk-split', () => {
         expect(scan(code)).toEqual([])
     })
 
-    it('honors // remelt-ok: suppression', () => {
+    it('honors // archray-ok: suppression', () => {
         const code = [
             `export function run(child: any) {`,
             `    let err = ''`,
-            `    // remelt-ok: ASCII-only status stream`,
+            `    // archray-ok: ASCII-only status stream`,
             `    child.stderr.on('data', (c: Buffer) => { err = (err + c.toString()).slice(-100) })`,
             `}`,
         ].join('\n')
@@ -929,7 +929,7 @@ describe('ioResilience — 8. post-listen-dropped-error', () => {
         expect(scan(code)).toEqual([])
     })
 
-    it('honors // remelt-ok: suppression', () => {
+    it('honors // archray-ok: suppression', () => {
         const code = [
             `import * as net from 'node:net'`,
             `export async function startSuppressed(sock: string) {`,
@@ -937,7 +937,7 @@ describe('ioResilience — 8. post-listen-dropped-error', () => {
             `    await new Promise<void>((resolve, reject) => {`,
             `        server.once('error', reject)`,
             `        server.listen(sock, () => {`,
-            `            server.off('error', reject) // remelt-ok: caller attaches error handler`,
+            `            server.off('error', reject) // archray-ok: caller attaches error handler`,
             `            resolve()`,
             `        })`,
             `    })`,
@@ -1003,13 +1003,13 @@ describe('ioResilience — 9. unguarded-stream', () => {
         expect(scan(code)).toEqual([])
     })
 
-    it('honors // remelt-ok: suppression', () => {
+    it('honors // archray-ok: suppression', () => {
         const code = [
             `import * as fs from 'node:fs'`,
             `export async function run(file: string) {`,
-            `    // remelt-ok: error handled externally`,
+            `    // archray-ok: error handled externally`,
             `    const out = fs.createWriteStream(file)`,
-            `    // remelt-ok: bounded test stream`,
+            `    // archray-ok: bounded test stream`,
             `    await new Promise<void>(resolve => out.once('drain', resolve))`,
             `}`,
         ].join('\n')
@@ -1129,10 +1129,10 @@ describe('ioResilience — 10. boundary-unchecked-parse', () => {
         expect(scan(code)).toEqual([])
     })
 
-    it('honors // remelt-ok: suppression', () => {
+    it('honors // archray-ok: suppression', () => {
         const code = [
             `export function parse(s: string) {`,
-            `    // remelt-ok: pre-validated percent encoding`,
+            `    // archray-ok: pre-validated percent encoding`,
             `    return decodeURIComponent(s)`,
             `}`,
         ].join('\n')
@@ -1200,13 +1200,13 @@ describe('ioResilience — 11. unguarded-ws-send', () => {
         expect(scan(code)).toEqual([])
     })
 
-    it('honors // remelt-ok: suppression', () => {
+    it('honors // archray-ok: suppression', () => {
         const code = [
             `export class SuppressedRoom {`,
             `    ctx: any`,
             `    tell(msg: string) {`,
             `        for (const ws of this.ctx.getWebSockets())`,
-            `            ws.send(msg) // remelt-ok: single test peer`,
+            `            ws.send(msg) // archray-ok: single test peer`,
             `    }`,
             `}`,
         ].join('\n')

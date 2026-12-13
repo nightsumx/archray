@@ -10,7 +10,7 @@
 import type { ApiHygieneReport } from './apiHygiene'
 import type { AsyncRaceReport } from './asyncRace'
 import type { BootLeakReport } from './bootLeak'
-import type { ResolvedRemeltConfig } from './config'
+import type { ResolvedArchrayConfig } from './config'
 import type { ContractGraphReport } from './contractGraph'
 import type { DeadItem } from './dead'
 import type { DeltaReceipt } from './delta'
@@ -93,7 +93,7 @@ import {
     MODULE_STATE_WRITERS_LIMIT,
 } from './rules'
 
-export function printContract(config?: ResolvedRemeltConfig) {
+export function printContract(config?: ResolvedArchrayConfig) {
     const limits = config?.limits
     const fanOut = limits?.fanOut ?? FAN_OUT_LIMIT
     const rootFanOut = limits?.compositionRootFanOut ?? COMPOSITION_ROOT_FAN_OUT_LIMIT
@@ -272,7 +272,7 @@ export function printPassReceipt(report: ArchReport, elapsedMs: number, delta?: 
         || report.lowSignalTests.filesScanned
     const testTag = testFiles > 0 ? `, ${testFiles} test files` : ''
     console.log(
-        `remelt: ${report.fileCount} files, ${report.symbolCount} symbols${testTag} (${elapsedMs}ms${fastTag}, preset: ${report.config.preset})`,
+        `${report.config.commandName}: ${report.fileCount} files, ${report.symbolCount} symbols${testTag} (${elapsedMs}ms${fastTag}, preset: ${report.config.preset})`,
     )
     if (delta && delta.improved.length > 0) {
         const deltaLine = formatDeltaReceipt(delta)[0]
@@ -1643,7 +1643,7 @@ export function printSymbolReport(
     info: SymbolInspection,
     elapsedMs: number,
     delta?: DeltaReceipt | null,
-    config?: ResolvedRemeltConfig,
+    config?: ResolvedArchrayConfig,
 ) {
     const cls = classifyFile(info.file, config)
     const mutTag = info.mutable ? ':mut' : ''
@@ -1745,7 +1745,7 @@ export function printSymbolReport(
         console.log(`\nTest Reachability: none (0 direct/1-hop test imports)${crapTag}`)
     }
     printTestImpact(info.tests)
-    console.log(`\nZoom out: \`${config?.commandName ?? 'remelt'} ${info.file}\``)
+    console.log(`\nZoom out: \`${config?.commandName ?? 'archray'} ${info.file}\``)
 }
 
 // ============================================================================
@@ -2292,7 +2292,7 @@ export function printTestPortability(port: TestPortabilityReport) {
     }
 }
 
-export function printKillSignals(signals: readonly KillSignalEntry[]) {
+export function printKillSignals(signals: readonly KillSignalEntry[], commandName = 'archray') {
     if (signals.length === 0) return
     const rewrites = signals.filter(s => s.signal === 'rewrite-candidate')
     const locals = signals.filter(s => s.signal === 'local-replace')
@@ -2309,7 +2309,7 @@ export function printKillSignals(signals: readonly KillSignalEntry[]) {
                 `    [score=${String(k.entropyScore).padStart(5)}] ${k.module} (${k.fileCount}f)  readiness=${k.readiness}  tests[seed=${k.seedTestCount}, mixed=${k.mixedTestCount}, wb=${k.whiteBoxTestCount}, untestedHot=${k.untestedHotCount}]`,
             )
             console.log(`      facts: ${k.reasons.join(' ; ')}`)
-            console.log(`      distill: \`remelt --distill ${k.dirPath}\``)
+            console.log(`      distill: \`${commandName} --distill ${k.dirPath}\``)
         }
     }
     printGroup('Rewrite Candidates (multi-dimensional entropy + active churn)', rewrites)

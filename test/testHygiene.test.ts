@@ -55,7 +55,7 @@ describe('analyzeTestHygieneSource', () => {
             ])
         })
 
-        it('exempts maxRetries, spread/variable opts, retry loops, retry helpers, non-recursive, non-fs rm, and remelt-ok', () => {
+        it('exempts maxRetries, spread/variable opts, retry loops, retry helpers, non-recursive, non-fs rm, and archray-ok', () => {
             const src = [
                 `import * as fs from 'node:fs'`,
                 `import { rmSync } from 'node:fs'`,
@@ -68,9 +68,9 @@ describe('analyzeTestHygieneSource', () => {
                 `rmSync(dir, RM_OPTS)`,
                 `rmSync(dir, { ...RM_OPTS, recursive: true })`,
                 `git.rm(file, { recursive: true })`,
-                `// remelt-ok: linux-only test`,
+                `// archray-ok: linux-only test`,
                 `rmSync(dir, { recursive: true, force: true })`,
-                `fs.rmSync(dir, { recursive: true }) // remelt-ok: intentional`,
+                `fs.rmSync(dir, { recursive: true }) // archray-ok: intentional`,
                 `for (let i = 0; i < 5; i++) {`,
                 `    try {`,
                 `        rmSync(dir, { recursive: true, force: true })`,
@@ -177,7 +177,7 @@ describe('analyzeTestHygieneSource', () => {
             expect(analyzeTestHygieneSource('test/mixed.test.ts', withUnrelatedCp)).toEqual([])
         })
 
-        it('is safe when user.name + user.email, GIT_AUTHOR_NAME/GIT_COMMITTER_NAME, shared git helper, or remelt-ok is present', () => {
+        it('is safe when user.name + user.email, GIT_AUTHOR_NAME/GIT_COMMITTER_NAME, shared git helper, or archray-ok is present', () => {
             const withConfig = [
                 `import { execFileSync } from 'node:child_process'`,
                 `const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd })`,
@@ -214,13 +214,13 @@ describe('analyzeTestHygieneSource', () => {
             ].join('\n')
             expect(analyzeTestHygieneSource('test/git-shared.test.ts', withSharedHelper)).toEqual([])
 
-            const withRemeltOk = [
+            const withArchrayOk = [
                 `import { execFileSync } from 'node:child_process'`,
                 `it('commits', () => {`,
-                `    execFileSync('git', ['commit', '-m', 'init']) // remelt-ok: uses fixture GIT_CONFIG_GLOBAL`,
+                `    execFileSync('git', ['commit', '-m', 'init']) // archray-ok: uses fixture GIT_CONFIG_GLOBAL`,
                 `})`,
             ].join('\n')
-            expect(analyzeTestHygieneSource('test/git-ok.test.ts', withRemeltOk)).toEqual([])
+            expect(analyzeTestHygieneSource('test/git-ok.test.ts', withArchrayOk)).toEqual([])
         })
 
         it('still flags when user.name/user.email only appear in comments or when importing production ./git module', () => {
@@ -260,7 +260,7 @@ describe('analyzeTestHygieneSource', () => {
             expect(findings.map(f => f.line)).toEqual([2, 3, 4])
         })
 
-        it('exempts explicit time/zone, local Date(y, m, d), UTC methods/options in same stmt/test, and remelt-ok', () => {
+        it('exempts explicit time/zone, local Date(y, m, d), UTC methods/options in same stmt/test, and archray-ok', () => {
             const src = [
                 `it('handles explicit timestamps and UTC', () => {`,
                 `    const a = new Date('2026-03-15T00:00:00Z')`,
@@ -280,8 +280,8 @@ describe('analyzeTestHygieneSource', () => {
                 `    const d = new Date('2026-03-15')`,
                 `    expect(d.toLocaleDateString('en-US', { timeZone: 'UTC' })).toBe('3/15/2026')`,
                 `})`,
-                `it('uses remelt-ok', () => {`,
-                `    const d = new Date('2026-03-15') // remelt-ok: testing UTC parsing`,
+                `it('uses archray-ok', () => {`,
+                `    const d = new Date('2026-03-15') // archray-ok: testing UTC parsing`,
                 `    expect(d.getTime()).toBeGreaterThan(0)`,
                 `})`,
             ].join('\n')
@@ -335,7 +335,7 @@ describe('analyzeTestHygieneSource', () => {
             expect(findings[0]!.severity).toBe('error')
         })
 
-        it('exempts N=0, dynamic N, polling loops, wait helpers, top-level helpers, skipped tests, and remelt-ok', () => {
+        it('exempts N=0, dynamic N, polling loops, wait helpers, top-level helpers, skipped tests, and archray-ok', () => {
             const src = [
                 `const sleep = (ms: number) => new Promise(r => setTimeout(r, 50))`,
                 `beforeEach(async () => {`,
@@ -362,9 +362,9 @@ describe('analyzeTestHygieneSource', () => {
                 `    const eventuallyOk = async () => new Promise(r => setTimeout(r, 30))`,
                 `    const delayTick = async () => new Promise(r => setTimeout(r, 30))`,
                 `    const waitUntilOpen = async () => new Promise(r => setTimeout(r, 30))`,
-                `    // remelt-ok: testing debounce window`,
+                `    // archray-ok: testing debounce window`,
                 `    await new Promise(r => setTimeout(r, 100))`,
-                `    await new Promise(r => setTimeout(r, 200)) // remelt-ok: testing real timer`,
+                `    await new Promise(r => setTimeout(r, 200)) // archray-ok: testing real timer`,
                 `    await Promise.all([sleep(1), waitForReady(), pollStatus(), untilDone(), eventuallyOk(), delayTick(), waitUntilOpen()])`,
                 `})`,
             ].join('\n')
@@ -432,7 +432,7 @@ describe('analyzeTestHygiene (repo integration)', () => {
     })
 
     function makeTempRepo(files: Record<string, string>): string {
-        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remelt-test-hygiene-'))
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-test-hygiene-'))
         tmpDirs.push(root)
         for (const [rel, content] of Object.entries(files)) {
             const full = path.join(root, rel)

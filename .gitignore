@@ -1,5 +1,5 @@
 node_modules/
 dist/
-.remelt-baseline.json
+.archray-baseline.json
 *.tsbuildinfo
 .DS_Store

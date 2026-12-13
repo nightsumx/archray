@@ -98,7 +98,7 @@ describe('parseFixCommitsLog & collectFixCommits', () => {
     })
 
     it('gracefully returns an empty map when repoRoot is not a git repository', () => {
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'remelt-gravity-nogit-'))
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-gravity-nogit-'))
         try {
             const counts = collectFixCommits(tmpDir)
             expect(counts.size).toBe(0)
@@ -225,7 +225,7 @@ describe('parallel implementation drift clusters', () => {
         const excludedFiles = [
             'src/adapters/index.ts',
             'src/adapters/alpha.test.ts',
-            'remelt.config.ts',
+            'archray.config.ts',
         ]
 
         const files = [...adapters, ...unrelatedPair, ...excludedFiles]

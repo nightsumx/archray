@@ -11,7 +11,7 @@ import type { DepEdge } from '../src/graph'
 
 const tempDirs: string[] = []
 
-function makeTempDir(prefix = 'remelt-boot-leak-'): string {
+function makeTempDir(prefix = 'archray-boot-leak-'): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
     tempDirs.push(dir)
     return dir
@@ -318,7 +318,7 @@ describe('analyzeBootLeaks', () => {
 
     it('detects untracked external static imports directly from fileContents while skipping type-only, aliases, and CSS assets', () => {
         const repoRoot = makeTempDir()
-        // Notice: ZERO `external: true` edges — simulates real remelt graph.ts where only banned packages emit external edges.
+        // Notice: ZERO `external: true` edges — simulates real archray graph.ts where only banned packages emit external edges.
         const edges: DepEdge[] = [
             { from: 'src/main.tsx', to: 'src/Thread/lazy.ts', spec: './Thread/lazy', kind: 'value', line: 1 },
             { from: 'src/Thread/lazy.ts', to: 'src/Thread/SystemContextDialog.tsx', spec: './SystemContextDialog', kind: 'reexport', line: 2 },

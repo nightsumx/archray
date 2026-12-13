@@ -1,20 +1,42 @@
 {
-    "name": "remelt",
+    "name": "archray",
     "version": "0.1.0",
-    "description": "High-density static architecture profiler & death-iteration verifier for TypeScript repositories.",
+    "description": "High-density static architecture profiler, React Fiber analyzer, and runtime defect gate for TypeScript repositories.",
     "type": "module",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
     "bin": {
-        "remelt": "./src/cli.ts"
+        "archray": "dist/bin.js"
     },
     "exports": {
-        ".": "./src/index.ts",
-        "./cli": "./src/cli.ts",
-        "./config": "./src/config.ts"
+        ".": {
+            "types": "./dist/index.d.ts",
+            "import": "./dist/index.js"
+        },
+        "./cli": {
+            "types": "./dist/cli.d.ts",
+            "import": "./dist/cli.js"
+        },
+        "./config": {
+            "types": "./dist/config.d.ts",
+            "import": "./dist/config.js"
+        }
+    },
+    "files": [
+        "dist",
+        "README.md",
+        "README.zh-CN.md",
+        "LICENSE"
+    ],
+    "engines": {
+        "node": ">=20.0.0"
     },
     "scripts": {
-        "dev": "bun src/cli.ts",
+        "dev": "bun src/bin.ts",
+        "build": "rm -rf dist && bun build src/bin.ts src/cli.ts src/index.ts src/config.ts --target=node --format=esm --packages=external --splitting --outdir=dist && tsc -p tsconfig.build.json && chmod +x dist/bin.js",
         "test": "vitest run",
-        "typecheck": "tsc --noEmit"
+        "typecheck": "tsc --noEmit",
+        "prepublishOnly": "bun run build && bun run typecheck && bun run test"
     },
     "dependencies": {
         "typescript": "^5.8.0 || ^6.0.0"
@@ -26,11 +48,22 @@
     "keywords": [
         "architecture",
         "static-analysis",
+        "react",
+        "typescript",
         "dependency-graph",
         "dead-code",
         "mutation-testing",
-        "typescript",
-        "refactoring"
+        "refactoring",
+        "linter"
     ],
+    "author": "nightsumx",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/nightsumx/archray.git"
+    },
+    "homepage": "https://github.com/nightsumx/archray#readme",
+    "bugs": {
+        "url": "https://github.com/nightsumx/archray/issues"
+    },
     "license": "MIT"
 }

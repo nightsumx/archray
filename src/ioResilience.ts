@@ -25,7 +25,7 @@
 //  11. unguarded-ws-send           `*.send(...)` inside a `*.getWebSockets()` loop without a
 //                                  per-iteration `try/catch` inside the loop body.
 //
-// Any finding can be suppressed with an inline comment `// remelt-ok: <reason>`
+// Any finding can be suppressed with an inline comment `// archray-ok: <reason>`
 // on the same line or the immediately preceding line.
 
 import * as fs from 'node:fs'
@@ -117,7 +117,7 @@ const SOURCE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs',
 const DECLARATION_EXTENSIONS = ['.d.ts', '.d.mts', '.d.cts'] as const
 const TEST_DIR_SEGMENTS: ReadonlySet<string> = new Set(['test', 'tests', '__tests__', '__mocks__', 'e2e'])
 
-const SUPPRESSION_COMMENT_RE = /\bremelt-ok:/i
+const SUPPRESSION_COMMENT_RE = /\barchray-ok:/i
 
 const FETCH_HTTP_MODULES: ReadonlySet<string> = new Set(['undici', 'node-fetch'])
 const CHILD_PROCESS_MODULES: ReadonlySet<string> = new Set(['child_process', 'node:child_process'])
@@ -669,7 +669,7 @@ function hasExportModifier(node: ts.Node): boolean {
     return Boolean(mods?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
 }
 
-// ─── Inline Suppression (`// remelt-ok: <reason>`) ───────────────────────────
+// ─── Inline Suppression (`// archray-ok: <reason>`) ───────────────────────────
 
 function collectSuppressedLines(sf: ts.SourceFile, text: string): Set<number> {
     const suppressed = new Set<number>()
@@ -706,7 +706,7 @@ function isSuppressedAtNode(sf: ts.SourceFile, node: ts.Node, suppressedLines: R
     if (suppressedLines.has(nodeLine) || suppressedLines.has(nodeLine - 1)) {
         return true
     }
-    // Also honor `// remelt-ok:` immediately above a multi-line simple statement
+    // Also honor `// archray-ok:` immediately above a multi-line simple statement
     let cur: ts.Node | undefined = node.parent
     while (cur) {
         if (

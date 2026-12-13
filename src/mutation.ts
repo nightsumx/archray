@@ -349,7 +349,7 @@ function writeTempMutationHarness(
     root: string,
     mutantsByFile: ReadonlyMap<string, { original: string, mutants: readonly MutantSite[] }>,
 ): { dir: string, configPath: string } {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'remelt-mut-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archray-mut-'))
     const specPath = path.join(dir, 'spec.json')
     const configPath = path.join(dir, 'vitest.config.mts')
 

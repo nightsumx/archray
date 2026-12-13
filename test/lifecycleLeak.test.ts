@@ -790,18 +790,18 @@ export class SafeBus {
         expect(report.unisolatedFanouts).toBe(0)
     })
 
-    it('respects // remelt-ok: suppression on loop or call line and checkFanoutIsolation: false toggle', () => {
+    it('respects // archray-ok: suppression on loop or call line and checkFanoutIsolation: false toggle', () => {
         const suppressed = scan(`
 export class AnnotatedBus {
     private listeners = new Set<(ev: string) => void>()
     private onChange = new Set<(ev: string) => void>()
 
     emit(ev: string) {
-        for (const fn of this.listeners) { // remelt-ok: intentional fail-fast
+        for (const fn of this.listeners) { // archray-ok: intentional fail-fast
             fn(ev)
         }
         for (const fn of this.onChange) {
-            fn(ev) // remelt-ok: single internal subscriber
+            fn(ev) // archray-ok: single internal subscriber
         }
     }
 }
@@ -1090,15 +1090,15 @@ export class SafeCaller {
         expect(report.floatingThens).toBe(0)
     })
 
-    it('respects // remelt-ok: suppression on statement or .then line and checkFloatingThen: false toggle', () => {
+    it('respects // archray-ok: suppression on statement or .then line and checkFloatingThen: false toggle', () => {
         const suppressed = scan(`
 export function boot() {
-    void fetch('/a').then(r => r.text()) // remelt-ok: best-effort warmup
-    // remelt-ok: intentional fire-and-forget
+    void fetch('/a').then(r => r.text()) // archray-ok: best-effort warmup
+    // archray-ok: intentional fire-and-forget
     fetch('/b')
         .then(r => r.text())
     void fetch('/c')
-        .then(r => r.text()) // remelt-ok: handled downstream
+        .then(r => r.text()) // archray-ok: handled downstream
 }
 `)
         expect(suppressed.findings).toEqual([])
@@ -1281,14 +1281,14 @@ export async function safePatterns(key: string) {
         expect(report.poisonedPromiseMaps).toBe(0)
     })
 
-    it('respects // remelt-ok: suppression and checkPoisonedPromiseMap: false toggle, and populates all 6 byKind counts', () => {
+    it('respects // archray-ok: suppression and checkPoisonedPromiseMap: false toggle, and populates all 6 byKind counts', () => {
         const suppressed = scan(`
 const cache = new Map<string, Promise<Response>>()
 export function load(k: string) {
-    cache.set(k, fetch(k)) // remelt-ok: intentional sticky failure
+    cache.set(k, fetch(k)) // archray-ok: intentional sticky failure
 }
 export function loadPrev(k: string) {
-    // remelt-ok: sticky cache
+    // archray-ok: sticky cache
     cache.set(k, fetch(k))
 }
 `)

@@ -5,7 +5,7 @@
 //   - Path aliases auto-read from tsconfig.json / tsconfig.app.json / tsconfig.node.json `compilerOptions.paths`
 //   - Modules auto-grouped by directory/package with layer 0 (zero false-positive layer rules)
 //
-// Drop a `remelt.config.ts` in the repo root to define multi-process boundaries, unidirectional layers,
+// Drop a `archray.config.ts` in the repo root to define multi-process boundaries, unidirectional layers,
 // feature capsules, forbidden external imports, composition roots, and custom baseline paths.
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -55,7 +55,7 @@ export interface ExternalImportBan {
     fix?: string
 }
 
-export interface RemeltLimits {
+export interface ArchrayLimits {
     fanOut?: number
     compositionRootFanOut?: number
     cognitive?: number
@@ -68,9 +68,9 @@ export interface RemeltLimits {
     reactStateWriters?: number
 }
 
-export type RemeltPreset = 'balanced' | 'strict'
+export type ArchrayPreset = 'balanced' | 'strict'
 
-export interface RemeltConfig {
+export interface ArchrayConfig {
     /**
      * Rule strictness preset. Default: `'balanced'`.
      * - `'balanced'`: disables 4 high-volume hardening checks by default (`checkFloatingThen`,
@@ -78,7 +78,7 @@ export interface RemeltConfig {
      *   crash, security, and architecture checks enabled and preserving explicit user overrides.
      * - `'strict'`: enables all checks by default unless explicitly disabled.
      */
-    preset?: RemeltPreset
+    preset?: ArchrayPreset
     /** Production source roots relative to repo root. Omit to auto-detect. */
     roots?: readonly string[]
     /** Additional test scan roots (relative to repo root). Default: `['test', 'tests', '__tests__']`. */
@@ -91,9 +91,9 @@ export interface RemeltConfig {
      * Exact form:  `{ '@pkg/ui': 'packages/ui/src/index.ts' }`
      */
     aliases?: Readonly<Record<string, string>>
-    /** Baseline file path relative to repo root. Default: `'.remelt-baseline.json'`. */
+    /** Baseline file path relative to repo root. Default: `'.archray-baseline.json'`. */
     baselineFile?: string
-    /** CLI command name used in help & next-step hints. Default: `'remelt'`. */
+    /** CLI command name used in help & next-step hints. Default: `'archray'`. */
     commandName?: string
     /** Public entrypoint files excluded from test-only-export findings. */
     entrypoints?: readonly string[]
@@ -118,7 +118,7 @@ export interface RemeltConfig {
     /** Optional custom import contract descriptor for `--guard <file>`. */
     describeImportContract?: (file: string, cls: FileClassification) => { allowed: string[], forbidden: string[] }
     /** Threshold overrides. */
-    limits?: RemeltLimits
+    limits?: ArchrayLimits
     /** Boot-graph heavy vendor & lazy-barrel leak config. */
     boot?: BootLeakConfig
     /** Reactive write amplification, broadcast-in-list & store slicing config. */
@@ -141,7 +141,7 @@ export interface RemeltConfig {
     testHygiene?: TestHygieneConfig
 }
 
-export interface ResolvedRemeltLimits {
+export interface ResolvedArchrayLimits {
     fanOut: number
     compositionRootFanOut: number
     cognitive: number
@@ -154,8 +154,8 @@ export interface ResolvedRemeltLimits {
     reactStateWriters: number
 }
 
-export interface ResolvedRemeltConfig {
-    preset: RemeltPreset
+export interface ResolvedArchrayConfig {
+    preset: ArchrayPreset
     roots: readonly string[]
     testRoots: readonly string[]
     skipDirs: ReadonlySet<string>
@@ -174,7 +174,7 @@ export interface ResolvedRemeltConfig {
     resolveModuleDir?: (mod: string, files: readonly string[]) => string | null
     architectureLegend: readonly string[]
     describeImportContract?: (file: string, cls: FileClassification) => { allowed: string[], forbidden: string[] }
-    limits: ResolvedRemeltLimits
+    limits: ResolvedArchrayLimits
     boot?: BootLeakConfig
     reactive?: ReactiveStormConfig
     contracts?: ContractGraphConfig
@@ -203,7 +203,7 @@ export const DEFAULT_SKIP_DIRS = [
 
 export const DEFAULT_TEST_ROOTS = ['test', 'tests', '__tests__'] as const
 
-export const DEFAULT_LIMITS: ResolvedRemeltLimits = {
+export const DEFAULT_LIMITS: ResolvedArchrayLimits = {
     fanOut: 20,
     compositionRootFanOut: 30,
     cognitive: 45,
@@ -216,7 +216,7 @@ export const DEFAULT_LIMITS: ResolvedRemeltLimits = {
     reactStateWriters: 5,
 }
 
-export function defineConfig(config: RemeltConfig): RemeltConfig {
+export function defineConfig(config: ArchrayConfig): ArchrayConfig {
     return config
 }
 
@@ -287,7 +287,7 @@ export function detectSourceRoots(repoRoot: string): string[] {
     return found.length > 0 ? found : ['.']
 }
 
-/** Read `compilerOptions.paths` from tsconfig files in `repoRoot` into remelt alias entries. */
+/** Read `compilerOptions.paths` from tsconfig files in `repoRoot` into archray alias entries. */
 export function readTsconfigAliases(repoRoot: string): Record<string, string> {
     const aliases: Record<string, string> = {}
     const candidates = ['tsconfig.json', 'tsconfig.app.json', 'tsconfig.node.json']
@@ -336,12 +336,12 @@ interface RawPresetInputs {
     testHygiene?: TestHygieneConfig
 }
 
-const RAW_PRESET_INPUTS = new WeakMap<ResolvedRemeltConfig, RawPresetInputs>()
+const RAW_PRESET_INPUTS = new WeakMap<ResolvedArchrayConfig, RawPresetInputs>()
 
 function resolvePresetSubconfigs(
-    preset: RemeltPreset,
+    preset: ArchrayPreset,
     raw: RawPresetInputs,
-): Pick<ResolvedRemeltConfig, 'lifecycle' | 'ioResilience' | 'testHygiene'> {
+): Pick<ResolvedArchrayConfig, 'lifecycle' | 'ioResilience' | 'testHygiene'> {
     if (preset === 'strict') {
         return {
             ...(raw.lifecycle ? { lifecycle: raw.lifecycle } : {}),
@@ -367,14 +367,14 @@ function resolvePresetSubconfigs(
 }
 
 /** Re-resolve preset-controlled analyzer defaults cleanly without leaking the previous preset's defaults. */
-export function applyPreset(config: ResolvedRemeltConfig, preset: RemeltPreset): ResolvedRemeltConfig {
+export function applyPreset(config: ResolvedArchrayConfig, preset: ArchrayPreset): ResolvedArchrayConfig {
     const raw: RawPresetInputs = RAW_PRESET_INPUTS.get(config) ?? {
         lifecycle: config.lifecycle,
         ioResilience: config.ioResilience,
         testHygiene: config.testHygiene,
     }
     const { lifecycle: _l, ioResilience: _io, testHygiene: _th, ...rest } = config
-    const next: ResolvedRemeltConfig = {
+    const next: ResolvedArchrayConfig = {
         ...rest,
         preset,
         ...resolvePresetSubconfigs(preset, raw),
@@ -383,9 +383,9 @@ export function applyPreset(config: ResolvedRemeltConfig, preset: RemeltPreset):
     return next
 }
 
-export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): ResolvedRemeltConfig {
+export function resolveConfig(repoRoot?: string, userConfig?: ArchrayConfig): ResolvedArchrayConfig {
     const cfg = userConfig ?? {}
-    const preset: RemeltPreset = cfg.preset ?? 'balanced'
+    const preset: ArchrayPreset = cfg.preset ?? 'balanced'
     const rawPresetInputs: RawPresetInputs = {
         lifecycle: cfg.lifecycle,
         ioResilience: cfg.ioResilience,
@@ -410,7 +410,7 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
         for (const pkg of ban.packages) trackedExternalPackages.add(pkg)
     }
 
-    const limits: ResolvedRemeltLimits = {
+    const limits: ResolvedArchrayLimits = {
         fanOut: cfg.limits?.fanOut ?? DEFAULT_LIMITS.fanOut,
         compositionRootFanOut: cfg.limits?.compositionRootFanOut ?? DEFAULT_LIMITS.compositionRootFanOut,
         cognitive: cfg.limits?.cognitive ?? DEFAULT_LIMITS.cognitive,
@@ -423,14 +423,14 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
         reactStateWriters: cfg.limits?.reactStateWriters ?? DEFAULT_LIMITS.reactStateWriters,
     }
 
-    const resolved: ResolvedRemeltConfig = {
+    const resolved: ResolvedArchrayConfig = {
         preset,
         roots,
         testRoots: cfg.testRoots ? [...cfg.testRoots] : [...DEFAULT_TEST_ROOTS],
         skipDirs,
         aliases,
-        baselineFile: cfg.baselineFile ?? '.remelt-baseline.json',
-        commandName: cfg.commandName ?? 'remelt',
+        baselineFile: cfg.baselineFile ?? '.archray-baseline.json',
+        commandName: cfg.commandName ?? 'archray',
         entrypoints: new Set(cfg.entrypoints ?? []),
         compositionRoots: new Set(cfg.compositionRoots ?? []),
         exportSplitExemptPrefixes: cfg.exportSplitExemptPrefixes ?? [],
@@ -458,19 +458,55 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
 }
 
 const CONFIG_FILENAMES = [
-    'remelt.config.ts',
-    'remelt.config.mts',
-    'remelt.config.mjs',
-    'remelt.config.js',
-    'remelt.config.json',
+    'archray.config.ts',
+    'archray.config.mts',
+    'archray.config.mjs',
+    'archray.config.js',
+    'archray.config.json',
 ] as const
 
-/** Load `remelt.config.*` from `repoRoot` if present, otherwise return resolved zero-config defaults. */
+/** Load `archray.config.*` from `repoRoot` if present, otherwise return resolved zero-config defaults. */
+async function importConfigModule(file: string): Promise<{ default?: ArchrayConfig, config?: ArchrayConfig }> {
+    try {
+        return await import(pathToFileURL(file).href) as { default?: ArchrayConfig, config?: ArchrayConfig }
+    }
+    catch (err: unknown) {
+        const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : ''
+        if (!file.endsWith('.ts') || (code !== 'ERR_UNKNOWN_FILE_EXTENSION' && code !== 'ERR_MODULE_NOT_FOUND')) {
+            throw err
+        }
+        // Fallback for Node.js versions without native TypeScript execution: transpile next to the config file
+        // so relative imports and `'archray'` resolve identically, then clean up immediately.
+        const source = fs.readFileSync(file, 'utf8')
+        const transpiled = ts.transpileModule(source, {
+            fileName: file,
+            compilerOptions: {
+                module: ts.ModuleKind.ESNext,
+                target: ts.ScriptTarget.ES2022,
+                moduleResolution: ts.ModuleResolutionKind.Bundler,
+            },
+        })
+        const tmpFile = path.join(path.dirname(file), `.archray-config-${process.pid}-${Date.now()}.mjs`)
+        fs.writeFileSync(tmpFile, transpiled.outputText, 'utf8')
+        try {
+            return await import(pathToFileURL(tmpFile).href) as { default?: ArchrayConfig, config?: ArchrayConfig }
+        }
+        finally {
+            try {
+                fs.unlinkSync(tmpFile)
+            }
+            catch {
+                // ignore cleanup failure
+            }
+        }
+    }
+}
+
 export async function loadConfig(
     repoRoot: string,
     explicitConfigPath?: string,
-    presetOverride?: RemeltPreset,
-): Promise<ResolvedRemeltConfig> {
+    presetOverride?: ArchrayPreset,
+): Promise<ResolvedArchrayConfig> {
     const candidates = explicitConfigPath
         ? [path.resolve(repoRoot, explicitConfigPath)]
         : CONFIG_FILENAMES.map(name => path.join(repoRoot, name))
@@ -478,19 +514,19 @@ export async function loadConfig(
     for (const file of candidates) {
         if (!fs.existsSync(file)) continue
         if (file.endsWith('.json')) {
-            const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as RemeltConfig
+            const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as ArchrayConfig
             return resolveConfig(repoRoot, presetOverride ? { ...raw, preset: presetOverride } : raw)
         }
-        const mod = await import(pathToFileURL(file).href) as { default?: RemeltConfig, config?: RemeltConfig }
+        const mod = await importConfigModule(file)
         const loaded = mod.default ?? mod.config
         if (!loaded || typeof loaded !== 'object') {
-            throw new Error(`Invalid remelt config in ${file}: expected default export object.`)
+            throw new Error(`Invalid archray config in ${file}: expected default export object.`)
         }
         return resolveConfig(repoRoot, presetOverride ? { ...loaded, preset: presetOverride } : loaded)
     }
 
     if (explicitConfigPath) {
-        throw new Error(`Remelt config file not found: ${explicitConfigPath}`)
+        throw new Error(`Archray config file not found: ${explicitConfigPath}`)
     }
     return resolveConfig(repoRoot, presetOverride ? { preset: presetOverride } : undefined)
 }
@@ -500,7 +536,7 @@ export function matchesExternalPackage(spec: string, pkg: string): boolean {
     return spec === pkg || spec.startsWith(`${pkg}/`)
 }
 
-export function isResolvedConfig(cfg: RemeltConfig | ResolvedRemeltConfig): cfg is ResolvedRemeltConfig {
+export function isResolvedConfig(cfg: ArchrayConfig | ResolvedArchrayConfig): cfg is ResolvedArchrayConfig {
     return (
         'skipDirs' in cfg
         && cfg.skipDirs instanceof Set
@@ -512,9 +548,9 @@ export function isResolvedConfig(cfg: RemeltConfig | ResolvedRemeltConfig): cfg 
 }
 
 export function ensureResolvedConfig(
-    cfg?: RemeltConfig | ResolvedRemeltConfig,
+    cfg?: ArchrayConfig | ResolvedArchrayConfig,
     repoRoot?: string,
-): ResolvedRemeltConfig {
+): ResolvedArchrayConfig {
     if (!cfg) return resolveConfig(repoRoot)
     return isResolvedConfig(cfg) ? cfg : resolveConfig(repoRoot, cfg)
 }

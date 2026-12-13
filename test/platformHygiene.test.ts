@@ -534,7 +534,7 @@ describe('analyzePlatformHygiene', () => {
             expect(report.findings[0]!.fix).toBe('Use safeFileUrlToPath from electron/platform/paths.ts')
         })
 
-        it('respects enforceInPrefixes, allowInPrefixes, allowFiles, test-file defaults, and remelt-ok comments', () => {
+        it('respects enforceInPrefixes, allowInPrefixes, allowFiles, test-file defaults, and archray-ok comments', () => {
             const files = new Map<string, string>([
                 // Outside enforceInPrefixes for fileURLToPath
                 ['src/utils.ts', `export const p = fileURLToPath('file:///a')\n`],
@@ -544,11 +544,11 @@ describe('analyzePlatformHygiene', () => {
                 ['electron/safeFileUrl.ts', `export const p = fileURLToPath('file:///a')\n`],
                 // Test file skipped by default
                 ['electron/loader.test.ts', `export const p = fileURLToPath('file:///a')\napp.focus()\n`],
-                // Suppressed by remelt-ok comment
+                // Suppressed by archray-ok comment
                 ['electron/ok.ts', [
-                    `// remelt-ok: intentional focus on user click`,
+                    `// archray-ok: intentional focus on user click`,
                     `app.focus()`,
-                    `fileURLToPath('file:///a') // remelt-ok: static URI`,
+                    `fileURLToPath('file:///a') // archray-ok: static URI`,
                 ].join('\n')],
             ])
 
@@ -653,7 +653,7 @@ describe('analyzePlatformHygiene', () => {
             expect(report.findings).toEqual([])
         })
 
-        it('allows static http/https/mailto literals, safe helpers, protocol/startsWith/regex checks, and remelt-ok comments', () => {
+        it('allows static http/https/mailto literals, safe helpers, protocol/startsWith/regex checks, and archray-ok comments', () => {
             const files = new Map<string, string>([
                 ['electron/safeOpen.ts', [
                     `import { shell } from 'electron'`,
@@ -688,7 +688,7 @@ describe('analyzePlatformHygiene', () => {
                     `    if (/^https?:/i.test(url)) shell.openExternal(url)`,
                     `}`,
                     `export function commentOverride(url: string) {`,
-                    `    // remelt-ok: pre-validated by trusted caller`,
+                    `    // archray-ok: pre-validated by trusted caller`,
                     `    shell.openExternal(url)`,
                     `}`,
                 ].join('\n')],
@@ -751,7 +751,7 @@ describe('analyzePlatformHygiene', () => {
             ])
         })
 
-        it('allows isDestroyed, canReceive, filtered forEach, try/catch, and remelt-ok comments', () => {
+        it('allows isDestroyed, canReceive, filtered forEach, try/catch, and archray-ok comments', () => {
             const files = new Map<string, string>([
                 ['electron/notifySafe.ts', [
                     `export function guardDestroyed(win: any, data: unknown) {`,
@@ -775,7 +775,7 @@ describe('analyzePlatformHygiene', () => {
                     `    } catch {}`,
                     `}`,
                     `export function guardComment(win: any, data: unknown) {`,
-                    `    // remelt-ok: guaranteed live during synchronous lifecycle hook`,
+                    `    // archray-ok: guaranteed live during synchronous lifecycle hook`,
                     `    win.webContents.send('ev', data)`,
                     `}`,
                 ].join('\n')],
@@ -931,7 +931,7 @@ describe('analyzePlatformHygiene', () => {
             ])
         })
 
-        it('allows validated basenames, safe path idioms, remelt-ok comments, and config toggle', () => {
+        it('allows validated basenames, safe path idioms, archray-ok comments, and config toggle', () => {
             const files = new Map<string, string>([
                 ['electron/safe.ts', [
                     `import path, { basename, dirname } from 'node:path'`,
@@ -1004,7 +1004,7 @@ describe('analyzePlatformHygiene', () => {
                     `    return path.join(root, project, session)`,
                     `}`,
                     `export function suppressed(base: string, id: string) {`,
-                    `    // remelt-ok: pre-validated by caller`,
+                    `    // archray-ok: pre-validated by caller`,
                     `    const name = path.basename(id)`,
                     `    return path.join(base, name)`,
                     `}`,
@@ -1053,14 +1053,14 @@ describe('analyzePlatformHygiene', () => {
             expect(report.findings.map(f => f.line)).toEqual([3, 5, 7, 8])
         })
 
-        it('does not flag ASCII-encoded JSON, non-header Maps, remelt-ok comments, or disabled config', () => {
+        it('does not flag ASCII-encoded JSON, non-header Maps, archray-ok comments, or disabled config', () => {
             const files = new Map<string, string>([
                 ['team/src/safe.ts', [
                     `export function handle(req: Request, user: unknown) {`,
                     `    const headers = new Headers(req.headers)`,
                     `    headers.set('x-filo-user', encodeURIComponent(JSON.stringify(user)))`,
                     `    headers.set('x-filo-b64', Buffer.from(JSON.stringify(user)).toString('base64'))`,
-                    `    // remelt-ok: payload is guaranteed ASCII numeric ids`,
+                    `    // archray-ok: payload is guaranteed ASCII numeric ids`,
                     `    headers.set('x-ids', JSON.stringify([1, 2, 3]))`,
                     `    const threadMap = new Map<string, string>()`,
                     `    threadMap.set('a', JSON.stringify(user))`,
@@ -1109,7 +1109,7 @@ describe('analyzePlatformHygiene', () => {
             expect(report.findings.map(f => f.line)).toEqual([2, 3, 4, 5, 6, 7, 8])
         })
 
-        it('does not flag empty string fallbacks, non-secret env vars, dynamic fallbacks, remelt-ok, or disabled config', () => {
+        it('does not flag empty string fallbacks, non-secret env vars, dynamic fallbacks, archray-ok, or disabled config', () => {
             const files = new Map<string, string>([
                 ['team/src/safe.ts', [
                     `export function safe(env: Record<string, string | undefined>, loadKey: () => string) {`,
@@ -1119,7 +1119,7 @@ describe('analyzePlatformHygiene', () => {
                     `    const d = process.env.LOG_LEVEL || 'info'`,
                     `    const e = env.BLOB_SECRET ?? loadKey()`,
                     `    const f = maskSecret(env.BLOB_SECRET) ?? '***'`,
-                    `    // remelt-ok: local dev emulator only`,
+                    `    // archray-ok: local dev emulator only`,
                     `    const g = env.JWT_KEY ?? 'local-dev-only'`,
                     `    return [a, b, c, d, e, f, g]`,
                     `}`,
@@ -1163,18 +1163,18 @@ describe('analyzePlatformHygiene', () => {
             expect(report.findings.map(f => f.line)).toEqual([2, 3, 4, 5])
         })
 
-        it('skips non-PATH spreads, computed keys, platformPrefixes, tests, remelt-ok, and disabled toggles', () => {
+        it('skips non-PATH spreads, computed keys, platformPrefixes, tests, archray-ok, and disabled toggles', () => {
             const files = new Map<string, string>([
                 ['electron/safe.ts', [
                     `export function ok(p: string, customEnv: Record<string, string>, pathKey: string) {`,
                     `    const a = { ...process.env, NODE_ENV: 'test' }`,
                     `    const b = { ...customEnv, PATH: p }`,
                     `    const c = { ...process.env, [pathKey]: p }`,
-                    `    // remelt-ok: posix-only branch`,
+                    `    // archray-ok: posix-only branch`,
                     `    const d = { ...process.env, PATH: p }`,
                     `    const e = {`,
                     `        ...process.env,`,
-                    `        PATH: p, // remelt-ok: normalized downstream`,
+                    `        PATH: p, // archray-ok: normalized downstream`,
                     `    }`,
                     `    return [a, b, c, d, e]`,
                     `}`,
@@ -1228,7 +1228,7 @@ describe('analyzePlatformHygiene', () => {
             expect(report.findings.map(f => f.line)).toEqual([4, 5, 6, 7, 8, 10, 12, 13, 14])
         })
 
-        it('allows Windows fallbacks, boundary-guarded startsWith, literal/callback replace, platformPrefixes, tests, remelt-ok, and toggles', () => {
+        it('allows Windows fallbacks, boundary-guarded startsWith, literal/callback replace, platformPrefixes, tests, archray-ok, and toggles', () => {
             const files = new Map<string, string>([
                 ['electron/homeSafe.ts', [
                     `import os, { homedir } from 'node:os'`,
@@ -1261,11 +1261,11 @@ describe('analyzePlatformHygiene', () => {
                     `    return [a, b, c]`,
                     `}`,
                     `export function suppressed(p: string, home: string) {`,
-                    `    // remelt-ok: intentional`,
+                    `    // archray-ok: intentional`,
                     `    const a = process.env.HOME`,
-                    `    // remelt-ok: intentional`,
+                    `    // archray-ok: intentional`,
                     `    const b = p.startsWith(homedir())`,
-                    `    // remelt-ok: intentional`,
+                    `    // archray-ok: intentional`,
                     `    const c = p.replace(/^~/, home)`,
                     `    return [a, b, c]`,
                     `}`,

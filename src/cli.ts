@@ -1,12 +1,11 @@
-#!/usr/bin/env bun
-// Remelt CLI entry point.
+// Archray CLI entry point.
 //
 // Works zero-config on any TypeScript repository (reads tsconfig.json paths & detects source roots),
-// or auto-loads `remelt.config.ts` / `.mjs` / `.js` / `.json` from the target directory.
+// or auto-loads `archray.config.ts` / `.mjs` / `.js` / `.json` from the target directory.
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { RemeltConfig, RemeltPreset, ResolvedRemeltConfig } from './config'
+import type { ArchrayConfig, ArchrayPreset, ResolvedArchrayConfig } from './config'
 import type { ArchBaseline } from './rules'
 import { applyPreset, isResolvedConfig, loadConfig, resolveConfig } from './config'
 import { computeDelta, readLastSnapshot, shouldUpdateSnapshot, writeLastSnapshot } from './delta'
@@ -68,7 +67,7 @@ interface ParsedCli {
     all: boolean
     verbose: boolean
     radar: boolean
-    preset?: RemeltPreset
+    preset?: ArchrayPreset
     json: boolean
     ratchet: boolean
     autoRatchet: boolean
@@ -76,6 +75,7 @@ interface ParsedCli {
     fast: boolean
     noCache: boolean
     help: boolean
+    version: boolean
 }
 
 function parseCli(argv: string[], cmdName: string): { parsed?: ParsedCli, error?: string } {
@@ -91,6 +91,7 @@ function parseCli(argv: string[], cmdName: string): { parsed?: ParsedCli, error?
         fast: false,
         noCache: false,
         help: false,
+        version: false,
     }
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i]
@@ -113,6 +114,7 @@ function parseCli(argv: string[], cmdName: string): { parsed?: ParsedCli, error?
         else if (a === '--no-cache') out.noCache = true
         else if (a === '--run-tests') out.runTests = true
         else if (a === '-h' || a === '--help') out.help = true
+        else if (a === '-V' || a === '--version') out.version = true
         else if (a === '--cwd') out.cwd = argv[++i] ?? ''
         else if (a.startsWith('--cwd=')) out.cwd = a.slice('--cwd='.length)
         else if (a === '--config' || a === '-c') out.configPath = argv[++i] ?? ''
@@ -205,7 +207,7 @@ function printHelp(cmd: string, baselineRel: string) {
 
 Other options:
   --cwd <dir>                   Target repository root (default: process.cwd())
-  --config, -c <path>           Path to remelt.config.ts/.js/.json
+  --config, -c <path>           Path to archray.config.ts/.js/.json
   --preset <balanced|strict>    Rule preset override (default: balanced; strict enables all hardening checks)
   --strict                      Shorthand for --preset strict
   --verbose, -v                 Show full summary table & architecture contract
@@ -215,26 +217,42 @@ Other options:
   --auto-ratchet                Lower baseline monotonically on improvement (fail on regression)
   --update                      Write current measurements to ${baselineRel}
   --fast                        Skip Knip dead-code pass (graph-only, composable)
-  --no-cache                    Bypass single-file AST parse cache in os.tmpdir()`)
+  --no-cache                    Bypass single-file AST parse cache in os.tmpdir()
+  --version, -V                 Print archray version`)
+}
+
+function readPackageVersion(): string {
+    try {
+        const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json')
+        const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string }
+        return raw.version ?? '0.0.0'
+    }
+    catch {
+        return '0.0.0'
+    }
 }
 
 export interface RunCliOptions {
     root?: string
-    config?: RemeltConfig | ResolvedRemeltConfig
+    config?: ArchrayConfig | ResolvedArchrayConfig
 }
 
 export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<number> {
     const preCmd = opts.config && 'commandName' in opts.config && opts.config.commandName
         ? opts.config.commandName
-        : 'remelt'
+        : 'archray'
     const { parsed: cli, error } = parseCli(argv, preCmd)
     if (error || !cli) {
         console.error(error ?? 'Failed to parse CLI arguments.')
         return 2
     }
+    if (cli.version) {
+        console.log(readPackageVersion())
+        return 0
+    }
 
     const repoRoot = path.resolve(cli.cwd ? cli.cwd : (opts.root ?? process.cwd()))
-    let config: ResolvedRemeltConfig
+    let config: ResolvedArchrayConfig
     if (opts.config) {
         if (isResolvedConfig(opts.config)) {
             config = cli.preset ? applyPreset(opts.config, cli.preset) : opts.config
@@ -607,8 +625,4 @@ export async function runCli(argv: string[], opts: RunCliOptions = {}): Promise<
     if (cli.radar) printAdvisoryRadar(report)
     console.log('PASS: zero architecture & defect violations.')
     return 0
-}
-
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    void runCli(process.argv.slice(2)).then(code => process.exit(code))
 }
