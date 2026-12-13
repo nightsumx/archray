@@ -22,6 +22,20 @@ import type {
     SymbolNode,
     TestImpact,
 } from './graph'
+import type {
+    FrontendEffectHazard,
+    FrontendMemoLeak,
+    FrontendPerfBug,
+    FrontendRenderBug,
+} from './frontendRules'
+import type {
+    ReactComponentAnatomy,
+    ReactComponentSplit,
+    ReactDerivedStateEffect,
+    ReactEffectCycle,
+    ReactStateMultiWriter,
+    ReactWideSubscription,
+} from './reactGraph'
 import type { ArchReport, ModuleCycleInfo, RootCauseHub, SymbolCycleInfo, Violation } from './rules'
 import type { ShallowDirEntry } from './shallowDirs'
 import type { TestReachability, UntestedHotspot } from './untested'
@@ -43,6 +57,14 @@ export interface NodeMetrics {
     fanOut: number
     cog: number
     dead: number
+    reactSplit: number
+    reactMw: number
+    reactEff: number
+    reactSub: number
+    feRender: number
+    feMemo: number
+    feEff: number
+    fePerf: number
     score: number
 }
 
@@ -171,6 +193,16 @@ export interface ScopedView {
     deadExports: DeadItem[]
     deadTypes: DeadItem[]
     duplicateExports: DuplicateExportItem[]
+    reactSplits: ReactComponentSplit[]
+    reactEffectCycles: ReactEffectCycle[]
+    reactDerivedEffects: ReactDerivedStateEffect[]
+    reactStateMultiWriters: ReactStateMultiWriter[]
+    reactWideSubscriptions: ReactWideSubscription[]
+    reactAnatomies: ReactComponentAnatomy[]
+    frontendRenderBugs: FrontendRenderBug[]
+    frontendMemoLeaks: FrontendMemoLeak[]
+    frontendEffectHazards: FrontendEffectHazard[]
+    frontendPerfBugs: FrontendPerfBug[]
     hubs: RootCauseHub[]
     hasIssues: boolean
 }
@@ -188,6 +220,8 @@ export const RULE_FILTERS = [
     'fanOut',
     'cognitive',
     'react',
+    'reactGraph',
+    'frontend',
     'expanded',
     'dupes',
     'cochange',
@@ -228,6 +262,33 @@ const RULE_ALIASES: Record<string, RuleFilter> = {
     modulecycles: 'moduleCycle',
     fanout: 'fanOut',
     fanoutexcess: 'fanOut',
+    reactgraph: 'reactGraph',
+    'react-graph': 'reactGraph',
+    reactlcom: 'reactGraph',
+    'react-lcom': 'reactGraph',
+    reactsplit: 'reactGraph',
+    'react-split': 'reactGraph',
+    effectcycle: 'reactGraph',
+    'effect-cycle': 'reactGraph',
+    widesub: 'reactGraph',
+    'wide-sub': 'reactGraph',
+    frontend: 'frontend',
+    fe: 'frontend',
+    renderbug: 'frontend',
+    'render-bug': 'frontend',
+    memo: 'frontend',
+    memoleak: 'frontend',
+    'memo-leak': 'frontend',
+    asynceffect: 'frontend',
+    'async-effect': 'frontend',
+    effecthazard: 'frontend',
+    'effect-hazard': 'frontend',
+    layout: 'frontend',
+    layoutthrash: 'frontend',
+    'layout-thrash': 'frontend',
+    bundle: 'frontend',
+    codesplit: 'frontend',
+    'code-split': 'frontend',
     cog: 'cognitive',
     cognitive: 'cognitive',
     cognitiveexcess: 'cognitive',
@@ -370,6 +431,14 @@ function emptyMetrics(): NodeMetrics {
         fanOut: 0,
         cog: 0,
         dead: 0,
+        reactSplit: 0,
+        reactMw: 0,
+        reactEff: 0,
+        reactSub: 0,
+        feRender: 0,
+        feMemo: 0,
+        feEff: 0,
+        fePerf: 0,
         score: 0,
     }
 }
@@ -388,6 +457,14 @@ function addMetrics(dst: NodeMetrics, src: NodeMetrics) {
     dst.fanOut += src.fanOut
     dst.cog += src.cog
     dst.dead += src.dead
+    dst.reactSplit += src.reactSplit
+    dst.reactMw += src.reactMw
+    dst.reactEff += src.reactEff
+    dst.reactSub += src.reactSub
+    dst.feRender += src.feRender
+    dst.feMemo += src.feMemo
+    dst.feEff += src.feEff
+    dst.fePerf += src.fePerf
     dst.score += src.score
 }
 
@@ -396,7 +473,15 @@ function scoreMetrics(m: NodeMetrics): number {
         m.boundary * 20
         + m.cycle * 12
         + m.lcom * 10
+        + m.reactSplit * 10
+        + m.reactEff * 10
+        + m.feRender * 12
+        + m.fePerf * 10
+        + m.feEff * 8
+        + m.feMemo * 6
         + m.mw * 8
+        + m.reactMw * 8
+        + m.reactSub * 5
         + (m.layer + m.layerIn) * 5
         + (m.xfeat + m.xfeatIn) * 4
         + m.reexp * 4
@@ -449,6 +534,15 @@ export function computeFileMetricsMap(report: ArchReport): Map<string, NodeMetri
     for (const se of report.splitExports) get(se.file).esplit++
     for (const fo of report.fanOut) get(fo.file).fanOut++
     for (const fn of report.hotFunctions) get(fn.file).cog++
+    for (const rc of report.reactGraph.componentSplits) get(rc.file).reactSplit++
+    for (const rm of report.reactGraph.stateMultiWriters) get(rm.file).reactMw++
+    for (const ec of report.reactGraph.effectCycles) get(ec.file).reactEff++
+    for (const de of report.reactGraph.derivedStateEffects) get(de.file).reactEff++
+    for (const rw of report.reactGraph.wideSubscriptions) get(rw.file).reactSub++
+    for (const rb of report.frontend.renderBugs) get(rb.file).feRender++
+    for (const ml of report.frontend.memoLeaks) get(ml.file).feMemo++
+    for (const eh of report.frontend.effectHazards) get(eh.file).feEff++
+    for (const pb of report.frontend.perfBugs) get(pb.file).fePerf++
 
     for (const [f, count] of Object.entries(report.dead.perFile)) {
         if (count > 0 && f !== 'package.json') get(f).dead += count
@@ -1168,6 +1262,16 @@ export function scopeReport(report: ArchReport, scope: ResolvedScope): ScopedVie
     const deadExports = report.dead.unusedExports.filter(e => inScope(e.file))
     const deadTypes = report.dead.unusedTypes.filter(e => inScope(e.file))
     const duplicateExports = report.dead.duplicateExports.filter(e => inScope(e.file))
+    const reactSplits = report.reactGraph.componentSplits.filter(r => inScope(r.file))
+    const reactEffectCycles = report.reactGraph.effectCycles.filter(r => inScope(r.file))
+    const reactDerivedEffects = report.reactGraph.derivedStateEffects.filter(r => inScope(r.file))
+    const reactStateMultiWriters = report.reactGraph.stateMultiWriters.filter(r => inScope(r.file))
+    const reactWideSubscriptions = report.reactGraph.wideSubscriptions.filter(r => inScope(r.file))
+    const reactAnatomies = report.reactGraph.anatomies.filter(r => inScope(r.file))
+    const frontendRenderBugs = report.frontend.renderBugs.filter(r => inScope(r.file))
+    const frontendMemoLeaks = report.frontend.memoLeaks.filter(r => inScope(r.file))
+    const frontendEffectHazards = report.frontend.effectHazards.filter(r => inScope(r.file))
+    const frontendPerfBugs = report.frontend.perfBugs.filter(r => inScope(r.file))
     const hubs = computeRootCauseHubs(report).filter(h => inScope(h.file))
 
     const hasIssues = (
@@ -1185,6 +1289,15 @@ export function scopeReport(report: ArchReport, scope: ResolvedScope): ScopedVie
         || deadExports.length > 0
         || deadTypes.length > 0
         || duplicateExports.length > 0
+        || reactSplits.length > 0
+        || reactEffectCycles.length > 0
+        || reactDerivedEffects.length > 0
+        || reactStateMultiWriters.length > 0
+        || reactWideSubscriptions.length > 0
+        || frontendRenderBugs.length > 0
+        || frontendMemoLeaks.length > 0
+        || frontendEffectHazards.length > 0
+        || frontendPerfBugs.length > 0
     )
 
     return {
@@ -1212,6 +1325,16 @@ export function scopeReport(report: ArchReport, scope: ResolvedScope): ScopedVie
         deadExports,
         deadTypes,
         duplicateExports,
+        reactSplits,
+        reactEffectCycles,
+        reactDerivedEffects,
+        reactStateMultiWriters,
+        reactWideSubscriptions,
+        reactAnatomies,
+        frontendRenderBugs,
+        frontendMemoLeaks,
+        frontendEffectHazards,
+        frontendPerfBugs,
         hubs,
         hasIssues,
     }

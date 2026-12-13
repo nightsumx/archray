@@ -6,6 +6,7 @@ import type { ApiHygieneReport } from './apiHygiene'
 import type { DeadCodeReport } from './dead'
 import type { KillSignalEntry } from './distill'
 import type { DupeReport } from './dupes'
+import type { FrontendGrandmasterReport } from './frontendRules'
 import type { GitHistoryReport } from './gitHistory'
 import type {
     BuildGraphOptions,
@@ -19,6 +20,7 @@ import type {
     TestImpact,
 } from './graph'
 import type { LowSignalTestReport } from './lowSignalTests'
+import type { ReactGraphReport } from './reactGraph'
 import type { ReactHealthReport } from './reactHealth'
 import type { ShallowDirEntry } from './shallowDirs'
 import type { TestPortabilityReport } from './testPortability'
@@ -144,6 +146,15 @@ export interface ArchSummary {
     deadExports: number
     deadTypes: number
     duplicateExports: number
+    reactComponentSplit?: number
+    reactEffectCycle?: number
+    reactDerivedEffect?: number
+    reactStateMultiWriter?: number
+    reactWideSubscription?: number
+    reactRenderBug?: number
+    reactMemoLeak?: number
+    reactEffectHazard?: number
+    frontendPerfBug?: number
 }
 
 export const FILE_RULES = [
@@ -163,6 +174,15 @@ export interface ArchBaseline {
     containerSplit: Record<string, number>
     exportSplit: Record<string, number>
     dead: Record<string, number>
+    reactSplit?: Record<string, number>
+    reactStateMultiWriter?: Record<string, number>
+    reactWideSubscription?: Record<string, number>
+    reactEffectCycle?: Record<string, number>
+    reactDerivedEffect?: Record<string, number>
+    reactRenderBug?: Record<string, number>
+    reactMemoLeak?: Record<string, number>
+    reactEffectHazard?: Record<string, number>
+    frontendPerfBug?: Record<string, number>
 }
 
 export interface ArchReport {
@@ -192,6 +212,8 @@ export interface ArchReport {
     untestedHotspots: UntestedHotspot[]
     lowSignalTests: LowSignalTestReport
     reactHealth: ReactHealthReport
+    reactGraph: ReactGraphReport
+    frontend: FrontendGrandmasterReport
     apiHygiene: ApiHygieneReport
     testPortability: TestPortabilityReport
     killSignals: KillSignalEntry[]
@@ -262,6 +284,8 @@ export function analyzeSources(
         ...graphOpts,
         aliases: graphOpts?.aliases ?? config.aliases,
         trackedExternalPackages: graphOpts?.trackedExternalPackages ?? config.trackedExternalPackages,
+        reactComponentLcom4Limit: graphOpts?.reactComponentLcom4Limit ?? config.limits.reactComponentLcom4,
+        reactStateWritersLimit: graphOpts?.reactStateWritersLimit ?? config.limits.reactStateWriters,
     }
     const graph = buildFunctionStateGraph(sources, mergedGraphOpts)
     const { files, fileEdges, symbols, symAdj } = graph
@@ -645,6 +669,67 @@ export function analyzeSources(
     }
     const sortedExportSplit = Object.fromEntries(Object.keys(exportSplitMap).sort().map(k => [k, exportSplitMap[k]]))
 
+    const reactSplitMap: Record<string, number> = {}
+    for (const rc of graph.reactGraph.componentSplits) {
+        reactSplitMap[`${rc.file}::${rc.component}`] = rc.lcom4
+    }
+    const sortedReactSplit = Object.fromEntries(Object.keys(reactSplitMap).sort().map(k => [k, reactSplitMap[k]]))
+
+    const reactMwMap: Record<string, number> = {}
+    for (const rm of graph.reactGraph.stateMultiWriters) {
+        reactMwMap[`${rm.file}::${rm.component}.${rm.state}`] = rm.writerCount
+    }
+    const sortedReactMw = Object.fromEntries(Object.keys(reactMwMap).sort().map(k => [k, reactMwMap[k]]))
+
+    const reactWideMap: Record<string, number> = {}
+    for (const rw of graph.reactGraph.wideSubscriptions) {
+        const key = `${rw.file}::${rw.component}.${rw.hookName}`
+        reactWideMap[key] = (reactWideMap[key] ?? 0) + 1
+    }
+    const sortedReactWide = Object.fromEntries(Object.keys(reactWideMap).sort().map(k => [k, reactWideMap[k]]))
+
+    const reactEffCycleMap: Record<string, number> = {}
+    for (const ec of graph.reactGraph.effectCycles) {
+        const key = `${ec.file}::${ec.component}`
+        reactEffCycleMap[key] = (reactEffCycleMap[key] ?? 0) + 1
+    }
+    const sortedReactEffCycle = Object.fromEntries(Object.keys(reactEffCycleMap).sort().map(k => [k, reactEffCycleMap[k]]))
+
+    const reactDerivedMap: Record<string, number> = {}
+    for (const de of graph.reactGraph.derivedStateEffects) {
+        const key = `${de.file}::${de.component}`
+        reactDerivedMap[key] = (reactDerivedMap[key] ?? 0) + 1
+    }
+    const sortedReactDerived = Object.fromEntries(Object.keys(reactDerivedMap).sort().map(k => [k, reactDerivedMap[k]]))
+
+    const feRenderMap: Record<string, number> = {}
+    for (const rb of graph.frontend.renderBugs) {
+        const key = `${rb.file}::${rb.kind}:${rb.component}:${rb.symbol}`
+        feRenderMap[key] = (feRenderMap[key] ?? 0) + 1
+    }
+    const sortedFeRender = Object.fromEntries(Object.keys(feRenderMap).sort().map(k => [k, feRenderMap[k]]))
+
+    const feMemoMap: Record<string, number> = {}
+    for (const ml of graph.frontend.memoLeaks) {
+        const key = `${ml.file}::${ml.kind}:${ml.component}:${ml.symbol}`
+        feMemoMap[key] = (feMemoMap[key] ?? 0) + 1
+    }
+    const sortedFeMemo = Object.fromEntries(Object.keys(feMemoMap).sort().map(k => [k, feMemoMap[k]]))
+
+    const feEffectMap: Record<string, number> = {}
+    for (const eh of graph.frontend.effectHazards) {
+        const key = `${eh.file}::${eh.kind}:${eh.component}`
+        feEffectMap[key] = (feEffectMap[key] ?? 0) + 1
+    }
+    const sortedFeEffect = Object.fromEntries(Object.keys(feEffectMap).sort().map(k => [k, feEffectMap[k]]))
+
+    const fePerfMap: Record<string, number> = {}
+    for (const pb of graph.frontend.perfBugs) {
+        const key = `${pb.file}::${pb.kind}:${pb.symbol}`
+        fePerfMap[key] = (fePerfMap[key] ?? 0) + 1
+    }
+    const sortedFePerf = Object.fromEntries(Object.keys(fePerfMap).sort().map(k => [k, fePerfMap[k]]))
+
     const summary: ArchSummary = {
         boundaryViolation: violations.filter(v => v.rule === 'boundaryViolation').length,
         staticFileCycle: staticFileCycles.length,
@@ -666,6 +751,15 @@ export function analyzeSources(
         deadExports: dead.unusedExports.length,
         deadTypes: dead.unusedTypes.length,
         duplicateExports: dead.duplicateExports.length,
+        reactComponentSplit: graph.reactGraph.componentSplits.length,
+        reactEffectCycle: graph.reactGraph.effectCycles.length,
+        reactDerivedEffect: graph.reactGraph.derivedStateEffects.length,
+        reactStateMultiWriter: graph.reactGraph.stateMultiWriters.length,
+        reactWideSubscription: graph.reactGraph.wideSubscriptions.length,
+        reactRenderBug: graph.frontend.renderBugs.length,
+        reactMemoLeak: graph.frontend.memoLeaks.length,
+        reactEffectHazard: graph.frontend.effectHazards.length,
+        frontendPerfBug: graph.frontend.perfBugs.length,
     }
 
     return {
@@ -695,6 +789,8 @@ export function analyzeSources(
         untestedHotspots,
         lowSignalTests: EMPTY_LOW_SIGNAL_REPORT,
         reactHealth: graph.reactHealth,
+        reactGraph: graph.reactGraph,
+        frontend: graph.frontend,
         apiHygiene,
         testPortability: EMPTY_TEST_PORTABILITY_REPORT,
         killSignals: [],
@@ -708,6 +804,15 @@ export function analyzeSources(
             containerSplit: sortedContainerSplit,
             exportSplit: sortedExportSplit,
             dead: dead.perFile,
+            ...(Object.keys(sortedReactSplit).length > 0 ? { reactSplit: sortedReactSplit } : {}),
+            ...(Object.keys(sortedReactMw).length > 0 ? { reactStateMultiWriter: sortedReactMw } : {}),
+            ...(Object.keys(sortedReactWide).length > 0 ? { reactWideSubscription: sortedReactWide } : {}),
+            ...(Object.keys(sortedReactEffCycle).length > 0 ? { reactEffectCycle: sortedReactEffCycle } : {}),
+            ...(Object.keys(sortedReactDerived).length > 0 ? { reactDerivedEffect: sortedReactDerived } : {}),
+            ...(Object.keys(sortedFeRender).length > 0 ? { reactRenderBug: sortedFeRender } : {}),
+            ...(Object.keys(sortedFeMemo).length > 0 ? { reactMemoLeak: sortedFeMemo } : {}),
+            ...(Object.keys(sortedFeEffect).length > 0 ? { reactEffectHazard: sortedFeEffect } : {}),
+            ...(Object.keys(sortedFePerf).length > 0 ? { frontendPerfBug: sortedFePerf } : {}),
         },
         graph,
         testImpact,
@@ -805,6 +910,15 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
         'deadExports',
         'deadTypes',
         'duplicateExports',
+        'reactComponentSplit',
+        'reactEffectCycle',
+        'reactDerivedEffect',
+        'reactStateMultiWriter',
+        'reactWideSubscription',
+        'reactRenderBug',
+        'reactMemoLeak',
+        'reactEffectHazard',
+        'frontendPerfBug',
     ]
     for (const key of summaryKeys) {
         const was = baseline.summary[key] ?? 0
@@ -829,6 +943,15 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
     compareCountMap('containerSplit(LCOM4)', baseline.containerSplit, current.containerSplit, regressions, improvements)
     compareCountMap('exportSplit', baseline.exportSplit, current.exportSplit, regressions, improvements)
     compareCountMap('deadCode', baseline.dead, current.dead, regressions, improvements)
+    compareCountMap('reactSplit(LCOM4)', baseline.reactSplit, current.reactSplit, regressions, improvements)
+    compareCountMap('reactStateMultiWriter', baseline.reactStateMultiWriter, current.reactStateMultiWriter, regressions, improvements)
+    compareCountMap('reactWideSubscription', baseline.reactWideSubscription, current.reactWideSubscription, regressions, improvements)
+    compareCountMap('reactEffectCycle', baseline.reactEffectCycle, current.reactEffectCycle, regressions, improvements)
+    compareCountMap('reactDerivedEffect', baseline.reactDerivedEffect, current.reactDerivedEffect, regressions, improvements)
+    compareCountMap('reactRenderBug', baseline.reactRenderBug, current.reactRenderBug, regressions, improvements)
+    compareCountMap('reactMemoLeak', baseline.reactMemoLeak, current.reactMemoLeak, regressions, improvements)
+    compareCountMap('reactEffectHazard', baseline.reactEffectHazard, current.reactEffectHazard, regressions, improvements)
+    compareCountMap('frontendPerfBug', baseline.frontendPerfBug, current.frontendPerfBug, regressions, improvements)
 
     return { regressions, improvements }
 }
@@ -886,6 +1009,55 @@ export function computeRootCauseHubs(report: ArchReport): RootCauseHub[] {
         s.rules.add(`LCOM4=${sc.lcom4}(${sc.name})`)
     }
 
+    for (const rc of report.reactGraph.componentSplits) {
+        const s = get(rc.file)
+        s.asSource += rc.lcom4 * 2
+        s.rules.add(`reactLCOM4=${rc.lcom4}(${rc.component})`)
+        s.targetHints.add(rc.fix)
+    }
+
+    for (const rm of report.reactGraph.stateMultiWriters) {
+        const s = get(rm.file)
+        s.asSource += rm.writerCount
+        s.rules.add(`reactMultiWriter(${rm.component}.${rm.state}:${rm.writerCount}w)`)
+        s.targetHints.add(rm.fix)
+    }
+
+    for (const ec of report.reactGraph.effectCycles) {
+        const s = get(ec.file)
+        s.asSource += ec.effects.length * 2
+        s.rules.add(`reactEffectCycle(${ec.component})`)
+        s.targetHints.add(ec.fix)
+    }
+
+    for (const rb of report.frontend.renderBugs) {
+        const s = get(rb.file)
+        s.asSource += 3
+        s.rules.add(`fe:${rb.kind}(${rb.component})`)
+        s.targetHints.add(rb.fix)
+    }
+
+    for (const ml of report.frontend.memoLeaks) {
+        const s = get(ml.file)
+        s.asSource += 2
+        s.rules.add(`fe:${ml.kind}(${ml.symbol})`)
+        s.targetHints.add(ml.fix)
+    }
+
+    for (const eh of report.frontend.effectHazards) {
+        const s = get(eh.file)
+        s.asSource += 2
+        s.rules.add(`fe:${eh.kind}(${eh.component})`)
+        s.targetHints.add(eh.fix)
+    }
+
+    for (const pb of report.frontend.perfBugs) {
+        const s = get(pb.file)
+        s.asSource += 3
+        s.rules.add(`fe:${pb.kind}(${pb.symbol})`)
+        s.targetHints.add(pb.fix)
+    }
+
     const hubs: RootCauseHub[] = []
     for (const [file, acc] of map) {
         const impactCount = acc.asSource + acc.asTarget
@@ -920,5 +1092,5 @@ export function computeRootCauseHubs(report: ArchReport): RootCauseHub[] {
 }
 
 export function isStrictZero(s: ArchSummary): boolean {
-    return Object.values(s).every(v => v === 0)
+    return Object.values(s).every(v => (v ?? 0) === 0)
 }

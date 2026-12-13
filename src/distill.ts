@@ -94,6 +94,19 @@ export interface DistilledTestRef {
     reasons: string[]
 }
 
+export interface ReactComponentGene {
+    file: string
+    name: string
+    kind: 'component' | 'hook'
+    line: number
+    props: string[]
+    subscriptions: { hookName: string, fields: string[], hasSelector: boolean }[]
+    stateCount: number
+    effectCount: number
+    lcom4: number
+    renderedChildren: string[]
+}
+
 export interface ModuleGenePackage {
     scopePath: string
     scopeKind: 'dir' | 'file'
@@ -117,6 +130,7 @@ export interface ModuleGenePackage {
     whiteBoxTests: DistilledTestRef[]
     untestedHotspots: UntestedHotspot[]
     seedTestCommand: string | null
+    reactGenes: ReactComponentGene[]
     v1Rot: {
         violationsOut: number
         violationsIn: number
@@ -130,6 +144,7 @@ export interface ModuleGenePackage {
         clones: number
         shallowDirs: number
         reactArch: number
+        reactGraph: number
         constantParams: number
     }
 }
@@ -1025,8 +1040,37 @@ export function distillModule(
             + report.reactHealth.thinWrappers.filter(w => scopeFiles.has(w.file)).length
             + report.reactHealth.unusedProps.filter(u => scopeFiles.has(u.file)).length
             + report.reactHealth.unrenderedComponents.filter(u => scopeFiles.has(u.file)).length,
+        reactGraph: report.reactGraph.componentSplits.filter(r => scopeFiles.has(r.file)).length
+            + report.reactGraph.effectCycles.filter(r => scopeFiles.has(r.file)).length
+            + report.reactGraph.derivedStateEffects.filter(r => scopeFiles.has(r.file)).length
+            + report.reactGraph.stateMultiWriters.filter(r => scopeFiles.has(r.file)).length
+            + report.reactGraph.wideSubscriptions.filter(r => scopeFiles.has(r.file)).length
+            + report.frontend.renderBugs.filter(r => scopeFiles.has(r.file)).length
+            + report.frontend.memoLeaks.filter(r => scopeFiles.has(r.file)).length
+            + report.frontend.effectHazards.filter(r => scopeFiles.has(r.file)).length
+            + report.frontend.perfBugs.filter(r => scopeFiles.has(r.file)).length,
         constantParams: report.apiHygiene.constantParams.filter(c => scopeFiles.has(c.file)).length,
     }
+
+    const reactGenes: ReactComponentGene[] = report.reactGraph.anatomies
+        .filter(a => scopeFiles.has(a.file))
+        .map(a => ({
+            file: a.file,
+            name: a.name,
+            kind: a.kind,
+            line: a.line,
+            props: a.props,
+            subscriptions: a.subscriptions.map(s => ({
+                hookName: s.hookName,
+                fields: s.selectedFields,
+                hasSelector: s.hasSelector,
+            })),
+            stateCount: a.states.filter(s => !s.isDomRef).length,
+            effectCount: a.behaviors.filter(b => b.kind === 'effect' || b.kind === 'layoutEffect').length,
+            lcom4: a.lcom4,
+            renderedChildren: a.renderedChildren,
+        }))
+        .sort((a, b) => b.lcom4 - a.lcom4 || b.stateCount - a.stateCount || a.file.localeCompare(b.file))
 
     const killSignal = report.killSignals.find(k => k.dirPath === scope.path || k.module === scope.path)
 
@@ -1053,6 +1097,7 @@ export function distillModule(
         whiteBoxTests,
         untestedHotspots,
         seedTestCommand,
+        reactGenes,
         v1Rot,
     }
 }

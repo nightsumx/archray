@@ -34,6 +34,11 @@ export interface FileGuardReport {
         hotFunctions: { name: string, line: number, cognitive: number, expandedCognitive?: number }[]
         multiWriters: { name: string, writers: number, limit: number }[]
         splitContainers: { name: string, lcom4: number }[]
+        reactSplits: { component: string, lcom4: number, clusters: number }[]
+        reactStateMultiWriters: { component: string, state: string, writers: number }[]
+        reactEffectIssues: number
+        reactWideSubscriptions: { component: string, hookName: string, line: number }[]
+        frontendIssues: { kind: string, symbol: string, line: number }[]
     }
     cloneSiblings: { lines: number, selfRange: string, peers: string[] }[]
     coChangePartners: { partner: string, degree: number, sharedRevisions: number }[]
@@ -118,6 +123,24 @@ export function buildFileGuard(report: ArchReport, file: string): FileGuardRepor
         .filter(c => c.file === file && c.lcom4 > CONTAINER_LCOM4_LIMIT)
         .map(c => ({ name: c.name, lcom4: c.lcom4 }))
 
+    const reactSplits = report.reactGraph.componentSplits
+        .filter(r => r.file === file)
+        .map(r => ({ component: r.component, lcom4: r.lcom4, clusters: r.clusters.length }))
+    const reactStateMultiWriters = report.reactGraph.stateMultiWriters
+        .filter(r => r.file === file)
+        .map(r => ({ component: r.component, state: r.state, writers: r.writerCount }))
+    const reactEffectIssues = report.reactGraph.effectCycles.filter(r => r.file === file).length
+        + report.reactGraph.derivedStateEffects.filter(r => r.file === file).length
+    const reactWideSubscriptions = report.reactGraph.wideSubscriptions
+        .filter(r => r.file === file)
+        .map(r => ({ component: r.component, hookName: r.hookName, line: r.line }))
+    const frontendIssues = [
+        ...report.frontend.renderBugs.filter(r => r.file === file).map(r => ({ kind: r.kind, symbol: r.symbol, line: r.line })),
+        ...report.frontend.memoLeaks.filter(r => r.file === file).map(r => ({ kind: r.kind, symbol: r.symbol, line: r.line })),
+        ...report.frontend.effectHazards.filter(r => r.file === file).map(r => ({ kind: r.kind, symbol: r.symbol, line: r.line })),
+        ...report.frontend.perfBugs.filter(r => r.file === file).map(r => ({ kind: r.kind, symbol: r.symbol, line: r.line })),
+    ]
+
     const cloneSiblings: FileGuardReport['cloneSiblings'] = []
     for (const g of report.dupes.groups as readonly CloneGroup[]) {
         const selfInsts = g.instances.filter(i => i.file === file)
@@ -171,6 +194,11 @@ export function buildFileGuard(report: ArchReport, file: string): FileGuardRepor
             hotFunctions,
             multiWriters,
             splitContainers,
+            reactSplits,
+            reactStateMultiWriters,
+            reactEffectIssues,
+            reactWideSubscriptions,
+            frontendIssues,
         },
         cloneSiblings: cloneSiblings.slice(0, 6),
         coChangePartners: coChangePartners.slice(0, 6),

@@ -1686,3 +1686,563 @@ describe('standalone zero-config & tsconfig auto-discovery', () => {
         }
     })
 })
+
+describe('first-class React Function–State graph', () => {
+    it('distinguishes cohesive multi-hook components (LCOM4=1) from multi-domain god components (LCOM4>=3)', () => {
+        const cohesiveScroller = `
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+export function CohesiveList({ items }: { items: string[] }) {
+    const scrollRef = useRef<HTMLDivElement>(null)
+    const anchorRef = useRef(0)
+    const wasLoadedRef = useRef(false)
+    const [showJump, setShowJump] = useState(false)
+    const [pinned, setPinned] = useState(true)
+    const [flash, setFlash] = useState(0)
+    const controller = useMemo(() => ({
+        jump: () => { setShowJump(false); setPinned(true) },
+        el: () => scrollRef.current,
+    }), [])
+    useLayoutEffect(() => {
+        anchorRef.current = items.length
+        wasLoadedRef.current = true
+        controller.jump()
+    }, [items.length, controller])
+    useEffect(() => {
+        if (!pinned) setFlash(f => f + 1)
+    }, [pinned])
+    return <div ref={scrollRef}>{showJump && flash}</div>
+}
+`
+        const splitSidebar = `
+import { useEffect, useRef, useState } from 'react'
+export function FatSidebar({ active, viewActive }: { active: string, viewActive: boolean }) {
+    const listRef = useRef<HTMLDivElement>(null)
+    // Cluster 1: tree expansion
+    const [expanded, setExpanded] = useState<string[]>([])
+    const prevActiveRef = useRef(active)
+    useEffect(() => {
+        if (active !== prevActiveRef.current) {
+            prevActiveRef.current = active
+            setExpanded(s => [...s, active])
+        }
+    }, [active])
+    // Cluster 2: drag reorder
+    const [drag, setDrag] = useState<string | null>(null)
+    const cleanupDragRef = useRef<(() => void) | null>(null)
+    const onPointerDownRow = (id: string) => {
+        cleanupDragRef.current?.()
+        setDrag(id)
+        const rect = listRef.current?.getBoundingClientRect()
+        if (rect) cleanupDragRef.current = () => setDrag(null)
+    }
+    // Cluster 3: marquee multi-select
+    const [selected, setSelected] = useState<string[]>([])
+    const [marquee, setMarquee] = useState<number | null>(null)
+    const cleanupMarqueeRef = useRef<(() => void) | null>(null)
+    const onMarqueeStart = (y: number) => {
+        cleanupMarqueeRef.current?.()
+        setMarquee(y)
+        setSelected(['a'])
+        const el = listRef.current
+        if (el) cleanupMarqueeRef.current = () => setMarquee(null)
+    }
+    // Shared cleanup-only coordination must NOT glue drag + marquee together
+    useEffect(() => () => {
+        cleanupDragRef.current?.()
+        cleanupMarqueeRef.current?.()
+    }, [])
+    useEffect(() => {
+        if (!viewActive) {
+            cleanupDragRef.current?.()
+            cleanupMarqueeRef.current?.()
+        }
+    }, [viewActive])
+    return <div ref={listRef} onClick={() => onPointerDownRow('a')} onMouseDown={() => onMarqueeStart(1)}>{expanded.length}{drag}{selected.length}{marquee}</div>
+}
+`
+        const report = analyzeSources(new Map([
+            ['src/features/Thread/CohesiveList.tsx', cohesiveScroller],
+            ['src/features/Sidebar/FatSidebar.tsx', splitSidebar],
+        ]))
+
+        const cohesiveAnatomy = report.reactGraph.anatomies.find(a => a.name === 'CohesiveList')
+        expect(cohesiveAnatomy?.lcom4).toBe(1)
+
+        expect(report.reactGraph.componentSplits).toHaveLength(1)
+        const split = report.reactGraph.componentSplits[0]
+        expect(split.component).toBe('FatSidebar')
+        expect(split.lcom4).toBe(3)
+        expect(report.summary.reactComponentSplit).toBe(1)
+    })
+
+    it('detects effect feedback cycles and local-state derived effects while abstaining on prop-sync and I/O effects', () => {
+        const src = `
+import { useEffect, useState } from 'react'
+export function PingPong({ externalName }: { externalName: string }) {
+    const [a, setA] = useState(0)
+    const [b, setB] = useState(0)
+    const [doubled, setDoubled] = useState(0)
+    const [draft, setDraft] = useState(externalName)
+    const [loaded, setLoaded] = useState('')
+    // Cycle: E1 writes b on [a], E2 writes a on [b]
+    useEffect(() => { if (a > 0) setB(a + 1) }, [a])
+    useEffect(() => { if (b > 0) setA(b - 1) }, [b])
+    // Derived-State-in-Effect: pure local state a -> doubled
+    useEffect(() => { setDoubled(a * 2) }, [a])
+    // Legitimate prop -> draft sync: should NOT be flagged as derivedStateEffect
+    useEffect(() => { setDraft(externalName) }, [externalName])
+    // External I/O effect: should NOT be flagged as derivedStateEffect
+    useEffect(() => {
+        fetch('/api/' + a).then(r => r.text()).then(setLoaded)
+    }, [a])
+    return <div>{a}{b}{doubled}{draft}{loaded}</div>
+}
+`
+        const report = analyzeSources(new Map([['src/features/Demo/PingPong.tsx', src]]))
+        expect(report.reactGraph.effectCycles).toHaveLength(1)
+        expect(report.reactGraph.effectCycles[0].states).toEqual(['a', 'b'])
+        expect(report.summary.reactEffectCycle).toBe(1)
+
+        // Derived-state effects catch local->local effects without flagging prop-sync or fetch
+        expect(report.reactGraph.derivedStateEffects.some(d => d.writtenStates.includes('doubled'))).toBe(true)
+        expect(report.reactGraph.derivedStateEffects.some(d => d.writtenStates.includes('draft'))).toBe(false)
+        expect(report.reactGraph.derivedStateEffects.some(d => d.writtenStates.includes('loaded'))).toBe(false)
+    })
+
+    it('detects component multi-writer state and selector-less wide store subscriptions and ratchets them', () => {
+        const storeHook = `
+export function useMyStore<T>(sel?: (s: { a: number, b: number }) => T): any {
+    const state = { a: 1, b: 2 }
+    return sel ? sel(state) : state
+}
+`
+        const good1 = `import { useMyStore } from '../../store/my'\nexport function A() { const a = useMyStore(s => s.a); return <div>{a}</div> }`
+        const good2 = `import { useMyStore } from '../../store/my'\nexport function B() { const b = useMyStore(s => s.b); return <div>{b}</div> }`
+        const good3 = `import { useMyStore } from '../../store/my'\nconst pickA = (s: { a: number }) => s.a\nexport function C() { const a = useMyStore(s => s.a); const a2 = useMyStore(pickA); return <div>{a}{a2}</div> }`
+        const bad = `
+import { useState } from 'react'
+import { useMyStore } from '../../store/my'
+export function BadComp() {
+    const whole = useMyStore()
+    const [val, setVal] = useState(0)
+    const h1 = () => setVal(1)
+    const h2 = () => setVal(2)
+    const h3 = () => setVal(3)
+    const h4 = () => setVal(4)
+    return (
+        <div>
+            <button onClick={h1} />
+            <button onClick={h2} />
+            <button onClick={h3} />
+            <button onClick={h4} />
+            <button onClick={() => setVal(5)} />
+            <button onClick={() => setVal(6)} />
+            {whole.a}{val}
+        </div>
+    )
+}
+`
+        const report = analyzeSources(new Map([
+            ['src/store/my.ts', storeHook],
+            ['src/features/X/A.tsx', good1],
+            ['src/features/X/B.tsx', good2],
+            ['src/features/X/C.tsx', good3],
+            ['src/features/X/Bad.tsx', bad],
+        ]))
+
+        expect(report.reactGraph.wideSubscriptions).toHaveLength(1)
+        expect(report.reactGraph.wideSubscriptions[0]).toMatchObject({ component: 'BadComp', hookName: 'useMyStore' })
+        expect(report.reactGraph.stateMultiWriters).toHaveLength(1)
+        expect(report.reactGraph.stateMultiWriters[0]).toMatchObject({ component: 'BadComp', state: 'val', writerCount: 6 })
+        expect(report.summary.reactWideSubscription).toBe(1)
+        expect(report.summary.reactStateMultiWriter).toBe(1)
+
+        // Ratchet catches regression when a new wide subscription appears
+        const cleanReport = analyzeSources(new Map([
+            ['src/store/my.ts', storeHook],
+            ['src/features/X/A.tsx', good1],
+            ['src/features/X/B.tsx', good2],
+            ['src/features/X/C.tsx', good3],
+        ]))
+        const cmp = compareBaselines(cleanReport.baseline, report.baseline)
+        expect(cmp.regressions.some(r => r.includes('reactWideSubscription'))).toBe(true)
+        expect(cmp.regressions.some(r => r.includes('reactStateMultiWriter'))).toBe(true)
+        expect(normalizeRuleArg('react-graph')).toBe('reactGraph')
+    })
+
+    it('ignores multi-line template string interiors when counting clone logical lines', () => {
+        const tmplBlock = Array.from({ length: 25 }, (_, i) => `line ${i} of embedded fixture text`).join('\n')
+        const src = `
+export const fixtures = [
+    {
+        id: 'one',
+        a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8,
+        body: \`${tmplBlock}\`,
+    },
+    {
+        id: 'two',
+        a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8,
+        body: \`${tmplBlock}\`,
+    },
+]
+`
+        const report = analyzeSources(new Map([['src/lib/fixtures.ts', src]]))
+        expect(report.dupes.groups).toHaveLength(0)
+    })
+})
+
+describe('Frontend Grandmaster diagnostics (React Fiber, Store Semantics, Browser Pipeline & Bundles)', () => {
+    it('catches render/reconciliation bugs while respecting React idioms and static-element abstains', () => {
+        const children = `
+import { useState } from 'react'
+export function StatefulRow({ label }: { label: string }) {
+    const [open, setOpen] = useState(false)
+    return <div onClick={() => setOpen(!open)}>{label}</div>
+}
+export function StaticBadge({ label }: { label: string }) {
+    return <span>{label}</span>
+}
+`
+        const parent = `
+import { useState } from 'react'
+import { StatefulRow, StaticBadge } from './Children'
+
+export function BadParent({ items, open }: { items: { id: string, label: string }[], open: boolean }) {
+    const [count, setCount] = useState(0)
+    const [list, setList] = useState<string[]>([])
+    const [adj, setAdj] = useState(0)
+
+    // Guarded render-time state adjustment (official React pattern -> MUST abstain)
+    if (!open && adj !== 0) setAdj(0)
+
+    // Unguarded render-time setState (guaranteed infinite loop -> MUST flag)
+    setCount(1)
+
+    // Nested component defined inside render -> MUST flag
+    function InlineHeader() {
+        return <header>{count}</header>
+    }
+
+    const addBad = () => {
+        list.push('x')
+    }
+    const safeShadow = (list: string[]) => {
+        list.push('y')
+    }
+
+    return (
+        <div>
+            <InlineHeader />
+            <button onClick={addBad}>{safeShadow.length}</button>
+            {items.map((item, idx) => (
+                <div key={item.id}>
+                    <StatefulRow key={idx} label={item.label} />
+                    <StaticBadge key={idx} label={item.label} />
+                    <span key={idx}>{item.label}</span>
+                    <StaticBadge key={Math.random()} label={item.label} />
+                </div>
+            ))}
+        </div>
+    )
+}
+`
+        const report = analyzeSources(new Map([
+            ['src/features/A/Children.tsx', children],
+            ['src/features/A/Parent.tsx', parent],
+        ]))
+
+        const kinds = report.frontend.renderBugs.map(b => `${b.kind}:${b.symbol}`)
+        expect(kinds).toContain('nested-component-def:InlineHeader')
+        expect(kinds).toContain('unguarded-render-setstate:setCount')
+        expect(kinds).not.toContain('unguarded-render-setstate:setAdj')
+        expect(kinds).toContain('direct-state-mutation:list')
+        expect(kinds).toContain('stateful-index-key:StatefulRow[key=idx]')
+        expect(kinds).toContain('stateful-index-key:StaticBadge[key=Math.random()]')
+        // StaticBadge with index key must NOT fire
+        expect(kinds).not.toContain('stateful-index-key:StaticBadge[key=idx]')
+        expect(report.frontend.renderBugs).toHaveLength(5)
+    })
+
+    it('understands cross-file React.memo boundaries, Context.Provider stability, and shallow-aware store hooks', () => {
+        const stores = `
+import { useSyncExternalStore } from 'react'
+import { useStore } from 'zustand'
+import { shallow, useShallow } from 'zustand/shallow'
+
+function useSelected<T>(sub: any, read: () => T): T {
+    return useSyncExternalStore(sub, () => shallow(read(), read()) ? read() : read())
+}
+export function useApp<T>(sel: (s: any) => T): T {
+    return useSelected(() => () => {}, () => sel({}))
+}
+export const useObserve = <T>(sel: (s: any) => T) => useStore({} as any, useShallow(sel))
+export const useStrictStore = <T>(sel: (s: any) => T) => useStore({} as any, sel)
+`
+        const memoChild = `
+import { memo, useState } from 'react'
+export const MemoRow = memo(function MemoRow({ id, label, onToggle }: { id: string, label: string, onToggle: () => void }) {
+    const [x] = useState(0)
+    return <button onClick={onToggle}>{id}{label}{x}</button>
+})
+export const CustomMemoRow = memo(function CustomMemoRow({ onToggle }: { onToggle: () => void }) {
+    return <button onClick={onToggle}>custom</button>
+}, () => true)
+`
+        const consumer = `
+import { createContext, useMemo, useState } from 'react'
+import { useApp, useObserve, useStrictStore } from '@/store/stores'
+import { MemoRow, CustomMemoRow } from './MemoChild'
+
+const ThemeCtx = createContext<any>(null)
+
+export function Consumer({ items }: { items: { id: string, label: string }[] }) {
+    const [tick, setTick] = useState(0)
+    // Safe: useApp and useObserve wrap shallow internally
+    const appSlice = useApp(a => ({ a: a.x, b: a.y }))
+    const obsSlice = useObserve(o => ({ k: o.k }))
+    // Bug 1: nested fresh array inside shallow selector still breaks shallow!
+    const nestedBad = useApp(a => ({ list: a.items.filter(Boolean) }))
+    // Bug 2: non-shallow store returning fresh object
+    const strictBad = useStrictStore(s => ({ v: s.v }))
+    // Bug 3: identity selector s => s (caught as wideSubscription!)
+    const whole = useStrictStore(s => s)
+    // Safe: explicit useMemo context value vs inline literal
+    const memoVal = useMemo(() => ({ tick }), [tick])
+
+    return (
+        <ThemeCtx.Provider value={{ tick, setTick }}>
+            <ThemeCtx.Provider value={memoVal}>
+                {items.map(item => (
+                    <MemoRow key={item.id} id={item.id} label={item.label} onToggle={() => setTick(t => t + 1)} />
+                ))}
+                <CustomMemoRow onToggle={() => setTick(0)} />
+                {appSlice.a}{obsSlice.k}{nestedBad.list.length}{strictBad.v}{whole.x}
+            </ThemeCtx.Provider>
+        </ThemeCtx.Provider>
+    )
+}
+`
+        const report = analyzeSources(new Map([
+            ['src/store/stores.ts', stores],
+            ['src/features/M/MemoChild.tsx', memoChild],
+            ['src/features/M/Consumer.tsx', consumer],
+        ]))
+
+        expect(report.reactGraph.storeShallowMap?.useApp).toBe(true)
+        expect(report.reactGraph.storeShallowMap?.useObserve).toBe(true)
+        expect(report.reactGraph.storeShallowMap?.useStrictStore).toBe(false)
+
+        const memoKinds = report.frontend.memoLeaks.map(m => `${m.kind}:${m.symbol}`)
+        expect(memoKinds).toContain('broken-memo-boundary:MemoRow')
+        expect(memoKinds).not.toContain('broken-memo-boundary:CustomMemoRow')
+        expect(memoKinds).toContain('unstable-context-value:ThemeCtx.Provider')
+        expect(memoKinds).toContain('unstable-selector:useStrictStore')
+        expect(memoKinds).toContain('unstable-selector:useApp.list')
+        expect(report.frontend.memoLeaks).toHaveLength(4)
+
+        // Identity selector s => s is caught as a wide subscription
+        expect(report.reactGraph.wideSubscriptions.some(w => w.hookName === 'useStrictStore' && w.component === 'Consumer')).toBe(true)
+    })
+
+    it('detects async effect races, cleanup leaks, and enforces Fiber LCOM4 across inlined domain custom hooks', () => {
+        const hooks = `
+import { useEffect, useState } from 'react'
+export function useDomainAlpha() {
+    const [a1, setA1] = useState(0)
+    const [a2, setA2] = useState('')
+    useEffect(() => { setA2(String(a1)) }, [a1])
+    return { a1, a2, setA1 }
+}
+export function useDomainBeta() {
+    const [b1, setB1] = useState(0)
+    const [b2, setB2] = useState(false)
+    useEffect(() => { setB2(b1 > 0) }, [b1])
+    return { b1, b2, setB1 }
+}
+export function useDomainGamma() {
+    const [g1, setG1] = useState(0)
+    const [g2, setG2] = useState(0)
+    return { g1, g2, setG1, setG2 }
+}
+`
+        const page = `
+import { useEffect, useState } from 'react'
+import { useDomainAlpha, useDomainBeta, useDomainGamma } from './hooks'
+
+export function LeakyPage({ id }: { id: string }) {
+    const alpha = useDomainAlpha()
+    const beta = useDomainBeta()
+    const gamma = useDomainGamma()
+    const [data, setData] = useState<string>('')
+    const [safeData, setSafeData] = useState<string>('')
+
+    // Race bug: deps [id], async .then -> setData, no cleanup/cancel guard
+    useEffect(() => {
+        void fetch(id).then(r => r.text()).then(setData)
+    }, [id])
+
+    // Safe: cancelled flag + cleanup return
+    useEffect(() => {
+        let cancelled = false
+        void fetch(id).then(r => r.text()).then(t => { if (!cancelled) setSafeData(t) })
+        return () => { cancelled = true }
+    }, [id])
+
+    // Leak: addEventListener without cleanup
+    useEffect(() => {
+        window.addEventListener('resize', () => console.log('r'))
+    }, [])
+
+    // Leak: mismatched inline removeEventListener
+    useEffect(() => {
+        window.addEventListener('keydown', () => console.log('k'))
+        return () => window.removeEventListener('keydown', () => console.log('k'))
+    }, [])
+
+    return <div>{alpha.a1}{beta.b1}{gamma.g1}{data}{safeData}</div>
+}
+`
+        const report = analyzeSources(new Map([
+            ['src/features/E/hooks.ts', hooks],
+            ['src/features/E/Page.tsx', page],
+        ]))
+
+        // Custom hook Fiber inlining catches 3 independent domain hooks in LeakyPage
+        expect(report.reactGraph.componentSplits).toHaveLength(1)
+        expect(report.reactGraph.componentSplits[0].component).toBe('LeakyPage')
+        expect(report.reactGraph.componentSplits[0].lcom4).toBeGreaterThanOrEqual(3)
+
+        const effKinds = report.frontend.effectHazards.map(e => e.kind)
+        expect(effKinds.filter(k => k === 'async-effect-no-cancel')).toHaveLength(1)
+        expect(effKinds.filter(k => k === 'effect-missing-cleanup')).toHaveLength(2)
+    })
+
+    it('detects browser layout thrashing, high-freq state bombs, blob URL leaks, nested interactive HTML, and broken code-splits', () => {
+        const entry = `
+import { createRoot } from 'react-dom/client'
+import { App } from './App'
+createRoot(document.getElementById('root')!).render(<App />)
+`
+        const app = `
+import { useState } from 'react'
+import { leakedHelper } from './features/Heavy/Chunk'
+export const loadHeavy = () => import('./features/Heavy/Chunk')
+export const loadClean = () => import('./features/Clean/Chunk')
+
+export function App() {
+    const [pos, setPos] = useState({ x: 0 })
+    const [idx, setIdx] = useState(0)
+    const [rafPos, setRafPos] = useState({ x: 0 })
+
+    const thrash = (els: HTMLElement[]) => {
+        for (const el of els) {
+            el.style.visibility = ''
+            const r = el.getBoundingClientRect()
+            if (r.left < 0) el.style.visibility = 'hidden'
+        }
+    }
+    const leakBlob = (b: Blob) => URL.createObjectURL(b)
+
+    return (
+        <div
+            onMouseMove={e => setPos({ x: e.clientX })}
+            onPointerMove={e => requestAnimationFrame(() => setRafPos({ x: e.clientX }))}
+        >
+            <div onMouseMove={() => setIdx(1)} />
+            <button onClick={() => thrash([])}>
+                <button type="button">Nested</button>
+            </button>
+            {leakedHelper()}{pos.x}{idx}{rafPos.x}{leakBlob.length}
+        </div>
+    )
+}
+`
+        const heavy = `export function leakedHelper() { return 1 }`
+        const cleanChunk = `import { helper } from './Sub'\nexport const view = () => helper()`
+        const cleanSub = `export const helper = () => 2`
+
+        const report = analyzeSources(new Map([
+            ['src/main.tsx', entry],
+            ['src/App.tsx', app],
+            ['src/features/Heavy/Chunk.ts', heavy],
+            ['src/features/Clean/Chunk.ts', cleanChunk],
+            ['src/features/Clean/Sub.ts', cleanSub],
+        ]))
+
+        const perfKinds = report.frontend.perfBugs.map(p => p.kind)
+        expect(perfKinds).toContain('layout-thrashing')
+        expect(perfKinds).toContain('high-freq-state-bomb')
+        expect(perfKinds).toContain('blob-url-leak')
+        expect(perfKinds).toContain('nested-interactive-html')
+        expect(perfKinds).toContain('broken-code-split')
+        // Exactly 1 high-freq bomb (onMouseMove setPos), NOT setIdx(1) and NOT rAF setRafPos
+        expect(perfKinds.filter(k => k === 'high-freq-state-bomb')).toHaveLength(1)
+        // Exactly 1 broken-code-split (Heavy/Chunk.ts), NOT Clean/Chunk.ts
+        expect(report.frontend.perfBugs.filter(p => p.kind === 'broken-code-split').map(p => p.file)).toEqual(['src/features/Heavy/Chunk.ts'])
+
+        expect(normalizeRuleArg('frontend')).toBe('frontend')
+        expect(normalizeRuleArg('memo-leak')).toBe('frontend')
+        expect(normalizeRuleArg('layout-thrash')).toBe('frontend')
+        expect(normalizeRuleArg('code-split')).toBe('frontend')
+
+        // Ratchet catches regressions in all 4 Frontend Grandmaster families
+        const clean = analyzeSources(new Map([['src/main.tsx', 'export const ok = 1']]))
+        const cmp = compareBaselines(clean.baseline, report.baseline)
+        expect(cmp.regressions.some(r => r.includes('frontendPerfBug'))).toBe(true)
+    })
+
+    it('resolves JSX component targets via lexical scope and import graph without cross-matching prop slots or duplicate names', () => {
+        const reviewStep = `
+import { memo, useState } from 'react'
+const Item = memo(function Item({ onToggle }: { onToggle: () => void }) {
+    const [open, setOpen] = useState(false)
+    return <li onClick={() => { setOpen(!open); onToggle() }} />
+})
+export function ReviewStep({ ids }: { ids: string[] }) {
+    const [picked, setPicked] = useState<string[]>([])
+    return <ul>{ids.map(id => <Item key={id} onToggle={() => setPicked([...picked, id])} />)}</ul>
+}
+`
+        const menuActions = `
+import { memo } from 'react'
+export const MenuActions = memo(({ ids, parts: { Item } }: { ids: string[], parts: { Item: any } }) => {
+    return <>{ids.map(id => <Item key={id} onSelect={() => console.log(id)} />)}</>
+})
+`
+        const treeA = `
+import { memo, useState } from 'react'
+export const FileTree = memo(({ a, b, onSelect }: { a: number, b: number, onSelect: () => void }) => {
+    const [open, setOpen] = useState(false)
+    return <div onClick={() => { setOpen(!open); onSelect() }}>{a}{b}</div>
+})
+`
+        const treeB = `
+import { memo, useState } from 'react'
+export const FileTree = memo(({ x }: { x: number }) => {
+    const [s, setS] = useState(0)
+    return <div onClick={() => setS(s + 1)}>{x}</div>
+})
+`
+        const workspace = `
+import { useState } from 'react'
+import { FileTree } from './TreeA'
+export function Workspace() {
+    const [sel, setSel] = useState(0)
+    return <FileTree a={sel} b={2} onSelect={() => setSel(sel + 1)} />
+}
+`
+        const report = analyzeSources(new Map([
+            ['src/ReviewStep.tsx', reviewStep],
+            ['src/MenuActions.tsx', menuActions],
+            ['src/TreeA.tsx', treeA],
+            ['src/TreeB.tsx', treeB],
+            ['src/Workspace.tsx', workspace],
+        ]))
+        const leaks = report.frontend.memoLeaks.filter(m => m.kind === 'broken-memo-boundary')
+        // ReviewStep's local private Item IS flagged; MenuActions' prop-injected Item is NOT
+        expect(leaks.some(l => l.file === 'src/ReviewStep.tsx' && l.symbol === 'Item')).toBe(true)
+        expect(leaks.some(l => l.file === 'src/MenuActions.tsx')).toBe(false)
+        // Workspace imports TreeA's FileTree explicitly, so duplicate FileTree in TreeB does not blind it
+        expect(leaks.some(l => l.file === 'src/Workspace.tsx' && l.symbol === 'FileTree')).toBe(true)
+    })
+})

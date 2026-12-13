@@ -28,6 +28,21 @@ import type {
 import type { FileGuardReport } from './guard'
 import type { LowSignalTestReport } from './lowSignalTests'
 import type { MutationReport } from './mutation'
+import type {
+    FrontendEffectHazard,
+    FrontendMemoLeak,
+    FrontendPerfBug,
+    FrontendRenderBug,
+} from './frontendRules'
+import type {
+    ReactComponentAnatomy,
+    ReactComponentSplit,
+    ReactDerivedStateEffect,
+    ReactEffectCycle,
+    ReactGraphReport,
+    ReactStateMultiWriter,
+    ReactWideSubscription,
+} from './reactGraph'
 import type { ReactHealthReport } from './reactHealth'
 import type { ArchReport, FileRule, ModuleCycleInfo, RootCauseHub, SymbolCycleInfo, Violation } from './rules'
 import type { ShallowDirEntry } from './shallowDirs'
@@ -113,6 +128,34 @@ export function printSummaryTable(report: ArchReport, elapsedMs: number) {
     for (const [k1, v1, k2, v2, isDead] of pairs) {
         console.log(`  ${fmt(k1, v1)}    ${fmt(k2, v2, isDead && !report.deadIncluded)}`)
     }
+    const rg = report.reactGraph
+    const hasReactData = rg.componentsAnalyzed > 0
+        || (s.reactComponentSplit ?? 0) > 0
+        || (s.reactEffectCycle ?? 0) > 0
+        || (s.reactDerivedEffect ?? 0) > 0
+        || (s.reactStateMultiWriter ?? 0) > 0
+        || (s.reactWideSubscription ?? 0) > 0
+        || (s.reactRenderBug ?? 0) > 0
+        || (s.reactMemoLeak ?? 0) > 0
+        || (s.reactEffectHazard ?? 0) > 0
+        || (s.frontendPerfBug ?? 0) > 0
+    if (hasReactData) {
+        const entryTag = report.frontend.eagerEntryFiles.length > 0
+            ? `, ${report.frontend.eagerEntryFiles.length} entry`
+            : ''
+        console.log(`  Frontend & React Graph (${rg.componentsAnalyzed} components, ${rg.hooksAnalyzed} hooks${entryTag}):`)
+        const reactPairs: [string, number, string, number][] = [
+            ['reactComponentSplit', s.reactComponentSplit ?? 0, 'reactStateMultiWriter', s.reactStateMultiWriter ?? 0],
+            ['reactEffectCycle', s.reactEffectCycle ?? 0, 'reactWideSubscription', s.reactWideSubscription ?? 0],
+            ['reactDerivedEffect', s.reactDerivedEffect ?? 0, 'reactRenderBug', s.reactRenderBug ?? 0],
+            ['reactMemoLeak', s.reactMemoLeak ?? 0, 'reactEffectHazard', s.reactEffectHazard ?? 0],
+            ['frontendPerfBug', s.frontendPerfBug ?? 0, '', -1],
+        ]
+        for (const [k1, v1, k2, v2] of reactPairs) {
+            const right = k2 ? `    ${fmt(k2, v2)}` : ''
+            console.log(`  ${fmt(k1, v1)}${right}`)
+        }
+    }
 }
 
 function formatMetricsBadges(m: NodeMetrics): string {
@@ -126,11 +169,175 @@ function formatMetricsBadges(m: NodeMetrics): string {
     if (m.reexp) tags.push(`reexp:${m.reexp}`)
     if (m.mw) tags.push(`mw:${m.mw}`)
     if (m.lcom) tags.push(`lcom:${m.lcom}`)
+    if (m.reactSplit) tags.push(`react-lcom:${m.reactSplit}`)
+    if (m.reactMw) tags.push(`react-mw:${m.reactMw}`)
+    if (m.reactEff) tags.push(`react-eff:${m.reactEff}`)
+    if (m.reactSub) tags.push(`react-sub:${m.reactSub}`)
+    if (m.feRender) tags.push(`fe-render:${m.feRender}`)
+    if (m.feMemo) tags.push(`fe-memo:${m.feMemo}`)
+    if (m.feEff) tags.push(`fe-eff:${m.feEff}`)
+    if (m.fePerf) tags.push(`fe-perf:${m.fePerf}`)
     if (m.esplit) tags.push(`esplit:${m.esplit}`)
     if (m.fanOut) tags.push(`fanOut:${m.fanOut}`)
     if (m.cog) tags.push(`cog:${m.cog}`)
     if (m.dead) tags.push(`dead:${m.dead}`)
     return tags.join(', ')
+}
+
+function printReactGraphFindings(
+    splits: readonly ReactComponentSplit[],
+    effectCycles: readonly ReactEffectCycle[],
+    derivedEffects: readonly ReactDerivedStateEffect[],
+    stateMultiWriters: readonly ReactStateMultiWriter[],
+    wideSubscriptions: readonly ReactWideSubscription[],
+    showFile: boolean,
+    maxPerKind?: number,
+) {
+    if (splits.length > 0) {
+        const cap = maxPerKind ?? splits.length
+        console.log(`\nLow-Cohesion React Components (React LCOM4 > 2, ${splits.length}):`)
+        for (const s of splits.slice(0, cap)) {
+            const loc = showFile ? `${s.file}:${s.line}` : `:${s.line}`
+            console.log(`  LCOM4=${s.lcom4} (${s.totalStates} states)  ${loc}  ${s.component}`)
+            for (const [i, c] of s.clusters.entries()) {
+                const behs = c.behaviors.slice(0, 4).join(', ') + (c.behaviors.length > 4 ? `, +${c.behaviors.length - 4}` : '')
+                console.log(`    C${i + 1}: state[${c.states.join(', ')}]${behs ? `  beh[${behs}]` : ''}`)
+            }
+        }
+        if (splits.length > cap) console.log(`  ... (+${splits.length - cap} more; run \`--rule reactGraph\`)`)
+    }
+    if (effectCycles.length > 0) {
+        const cap = maxPerKind ?? effectCycles.length
+        console.log(`\nReact Effect Feedback Cycles (${effectCycles.length}):`)
+        for (const ec of effectCycles.slice(0, cap)) {
+            const loc = showFile ? `${ec.file}:${ec.line}` : `:${ec.line}`
+            console.log(`  ${loc}  ${ec.component}: ${ec.effects.map(e => e.name).join(' <-> ')} over [${ec.states.join(', ')}]`)
+        }
+        if (effectCycles.length > cap) console.log(`  ... (+${effectCycles.length - cap} more)`)
+    }
+    if (derivedEffects.length > 0) {
+        const cap = maxPerKind ?? derivedEffects.length
+        console.log(`\nReact Derived-State-in-Effect (${derivedEffects.length}):`)
+        for (const de of derivedEffects.slice(0, cap)) {
+            const loc = showFile ? `${de.file}:${de.line}` : `:${de.line}`
+            console.log(`  ${loc}  ${de.component} ${de.effectName}  deps=[${de.deps.join(', ')}] -> writes=[${de.writtenStates.join(', ')}]`)
+        }
+        if (derivedEffects.length > cap) console.log(`  ... (+${derivedEffects.length - cap} more)`)
+    }
+    if (stateMultiWriters.length > 0) {
+        const cap = maxPerKind ?? stateMultiWriters.length
+        console.log(`\nReact Component Multi-Writer State (${stateMultiWriters.length}):`)
+        for (const mw of stateMultiWriters.slice(0, cap)) {
+            const loc = showFile ? `${mw.file}:${mw.line}` : `:${mw.line}`
+            const sample = mw.writers.slice(0, 6).join(', ') + (mw.writers.length > 6 ? `, +${mw.writers.length - 6}` : '')
+            console.log(`  ${String(mw.writerCount).padStart(2)}w  ${loc}  ${mw.component}.${mw.state}  (${sample})`)
+        }
+        if (stateMultiWriters.length > cap) console.log(`  ... (+${stateMultiWriters.length - cap} more)`)
+    }
+    if (wideSubscriptions.length > 0) {
+        const cap = maxPerKind ?? wideSubscriptions.length
+        console.log(`\nReact Wide Store Subscriptions (missing selector, ${wideSubscriptions.length}):`)
+        for (const ws of wideSubscriptions.slice(0, cap)) {
+            const loc = showFile ? `${ws.file}:${ws.line}` : `:${ws.line}`
+            console.log(`  ${loc}  ${ws.component}  ${ws.hookName}()  (${ws.selectorCallSites} selector call sites elsewhere)`)
+        }
+        if (wideSubscriptions.length > cap) console.log(`  ... (+${wideSubscriptions.length - cap} more)`)
+    }
+}
+
+function printFrontendFindings(
+    renderBugs: readonly FrontendRenderBug[],
+    memoLeaks: readonly FrontendMemoLeak[],
+    effectHazards: readonly FrontendEffectHazard[],
+    perfBugs: readonly FrontendPerfBug[],
+    showFile: boolean,
+    maxPerKind?: number,
+) {
+    if (renderBugs.length > 0) {
+        const cap = maxPerKind ?? renderBugs.length
+        console.log(`\nReact Render & Reconciliation Bugs (${renderBugs.length}):`)
+        for (const r of renderBugs.slice(0, cap)) {
+            const loc = showFile ? `${r.file}:${r.line}` : `:${r.line}`
+            console.log(`  [${r.kind}]  ${loc}  ${r.component}  — ${r.detail}`)
+        }
+        if (renderBugs.length > cap) console.log(`  ... (+${renderBugs.length - cap} more; run \`--rule frontend\`)`)
+    }
+    if (memoLeaks.length > 0) {
+        const cap = maxPerKind ?? memoLeaks.length
+        console.log(`\nReact Memoization & Stability Leaks (${memoLeaks.length}):`)
+        for (const m of memoLeaks.slice(0, cap)) {
+            const loc = showFile ? `${m.file}:${m.line}` : `:${m.line}`
+            console.log(`  [${m.kind}]  ${loc}  ${m.component}  — ${m.detail}`)
+        }
+        if (memoLeaks.length > cap) console.log(`  ... (+${memoLeaks.length - cap} more; run \`--rule frontend\`)`)
+    }
+    if (effectHazards.length > 0) {
+        const cap = maxPerKind ?? effectHazards.length
+        console.log(`\nReact Effect Concurrency & Cleanup Hazards (${effectHazards.length}):`)
+        for (const e of effectHazards.slice(0, cap)) {
+            const loc = showFile ? `${e.file}:${e.line}` : `:${e.line}`
+            console.log(`  [${e.kind}]  ${loc}  ${e.component}  — ${e.detail}`)
+        }
+        if (effectHazards.length > cap) console.log(`  ... (+${effectHazards.length - cap} more; run \`--rule frontend\`)`)
+    }
+    if (perfBugs.length > 0) {
+        const cap = maxPerKind ?? perfBugs.length
+        console.log(`\nBrowser Pipeline, A11y & Bundle Split Hazards (${perfBugs.length}):`)
+        for (const p of perfBugs.slice(0, cap)) {
+            const loc = showFile ? `${p.file}:${p.line}` : `:${p.line}`
+            console.log(`  [${p.kind}]  ${loc}  — ${p.detail}`)
+        }
+        if (perfBugs.length > cap) console.log(`  ... (+${perfBugs.length - cap} more; run \`--rule frontend\`)`)
+    }
+}
+
+function printReactComponentAnatomies(
+    anatomies: readonly ReactComponentAnatomy[],
+    storeShallowMap: Readonly<Record<string, boolean>> = {},
+) {
+    const interesting = anatomies.filter(a => a.kind === 'component' && (a.states.length > 0 || a.subscriptions.length > 0))
+    if (interesting.length === 0) return
+    console.log(`\nReact Fiber X-Ray (${interesting.length} stateful/subscribed component(s)):`)
+    for (const a of interesting.slice(0, 6)) {
+        const activeStates = a.states.filter(s => !s.isDomRef).length
+        const domRefs = a.states.filter(s => s.isDomRef).length
+        const effects = a.behaviors.filter(b => b.kind === 'effect' || b.kind === 'layoutEffect').length
+        const domTag = domRefs > 0 ? `, ${domRefs} domRef` : ''
+        const memoTag = a.memoKind && a.memoKind !== 'none' ? ` | memo:${a.memoKind}` : ''
+        const blastTag = (a.renderBlastRadius ?? 0) > 0 ? ` | blast:${a.renderBlastRadius} fibers` : ''
+        console.log(`  :${a.line} ${a.name}  [LCOM4=${a.lcom4} | ${activeStates} state/ref${domTag} | ${effects} effect(s) | ${a.subscriptions.length} sub(s)${memoTag}${blastTag}]`)
+        if (a.inlinedHooks && a.inlinedHooks.length > 0) {
+            console.log(`    inlinedHooks: ${a.inlinedHooks.join(', ')} (share parent Fiber)`)
+        }
+        const subClusters = a.clusters.filter(c => c.substantive)
+        for (const [i, c] of subClusters.slice(0, 5).entries()) {
+            const behs = c.behaviors.slice(0, 4).join(', ') + (c.behaviors.length > 4 ? `, +${c.behaviors.length - 4}` : '')
+            console.log(`    C${i + 1}: state[${c.states.join(', ')}]${behs ? `  beh[${behs}]` : ''}`)
+        }
+        if (a.subscriptions.length > 0) {
+            const subs = a.subscriptions.slice(0, 6).map((s) => {
+                const eqTag = Object.prototype.hasOwnProperty.call(storeShallowMap, s.hookName)
+                    ? (storeShallowMap[s.hookName] || s.usesExternalShallow ? '[shallow]' : '[strict]')
+                    : ''
+                const args = s.isIdentitySelector
+                    ? '(s=>s!)'
+                    : s.selectedFields.length > 0
+                        ? `(${s.selectedFields.slice(0, 4).join(',')}${s.selectedFields.length > 4 ? ',…' : ''})`
+                        : s.hasSelector ? '(sel)' : '()'
+                return `${s.hookName}${eqTag}${args}`
+            }).join(', ')
+            console.log(`    subs: ${subs}${a.subscriptions.length > 6 ? `, +${a.subscriptions.length - 6}` : ''}`)
+        }
+        if (a.effectWaterfalls && a.effectWaterfalls.length > 0) {
+            const wf = a.effectWaterfalls.slice(0, 3).map(w => `${w.from}->${w.to}(via ${w.via})`).join(', ')
+            console.log(`    waterfalls: ${wf}${a.effectWaterfalls.length > 3 ? `, +${a.effectWaterfalls.length - 3}` : ''}`)
+        }
+        if (a.renderedChildren.length > 0) {
+            const kids = a.renderedChildren.slice(0, 8).join(', ')
+            console.log(`    renders: ${kids}${a.renderedChildren.length > 8 ? `, +${a.renderedChildren.length - 8}` : ''}`)
+        }
+    }
+    if (interesting.length > 6) console.log(`  ... (+${interesting.length - 6} more components in file)`)
 }
 
 function printDelta(delta?: DeltaReceipt | null) {
@@ -697,6 +904,24 @@ export function printOverviewReport(report: ArchReport, elapsedMs: number, delta
         for (const c of report.splitContainers) printContainerDetail(c)
     }
 
+    printReactGraphFindings(
+        report.reactGraph.componentSplits,
+        report.reactGraph.effectCycles,
+        report.reactGraph.derivedStateEffects,
+        report.reactGraph.stateMultiWriters,
+        report.reactGraph.wideSubscriptions,
+        true,
+        4,
+    )
+    printFrontendFindings(
+        report.frontend.renderBugs,
+        report.frontend.memoLeaks,
+        report.frontend.effectHazards,
+        report.frontend.perfBugs,
+        true,
+        4,
+    )
+
     if (report.dead.unusedFiles.length > 0 || report.dead.unusedDeps.length > 0) {
         console.log(`\nImmediate Dead Files (${report.dead.unusedFiles.length}) & Deps (${report.dead.unusedDeps.length}):`)
         for (const f of report.dead.unusedFiles.slice(0, 6)) console.log(`  - unused file: ${f}`)
@@ -788,6 +1013,24 @@ export function printDirReport(report: ArchReport, scope: ResolvedScope, elapsed
         for (const e of view.splitExports) printExportSplitDetail(e, !hasSubdirs)
     }
 
+    printReactGraphFindings(
+        view.reactSplits,
+        view.reactEffectCycles,
+        view.reactDerivedEffects,
+        view.reactStateMultiWriters,
+        view.reactWideSubscriptions,
+        true,
+        isCoarseDir ? 5 : undefined,
+    )
+    printFrontendFindings(
+        view.frontendRenderBugs,
+        view.frontendMemoLeaks,
+        view.frontendEffectHazards,
+        view.frontendPerfBugs,
+        true,
+        isCoarseDir ? 5 : undefined,
+    )
+
     printGroupedViolations(`Outgoing Violations from ${dirLabel}/`, view.violationsOut, 'target', report, isCoarseDir)
     printGroupedViolations(`Incoming Violations into ${dirLabel}/`, view.violationsIn, 'target', report, isCoarseDir)
 
@@ -860,6 +1103,7 @@ export function printFileReport(report: ArchReport, scope: ResolvedScope, elapse
         if (view.storeInsights.length > 0) {
             for (const si of view.storeInsights) printStoreInsight(si)
         }
+        printReactComponentAnatomies(view.reactAnatomies, report.reactGraph.storeShallowMap)
         printReactHotComponents(view.reactHotComponents, undefined, false)
         printExpandedHotFunctions(view.expandedHotFunctions, undefined, false)
         printLogicClones(view.clones, 8, file)
@@ -898,6 +1142,23 @@ export function printFileReport(report: ArchReport, scope: ResolvedScope, elapse
     }
 
     for (const si of view.storeInsights) printStoreInsight(si)
+
+    printReactGraphFindings(
+        view.reactSplits,
+        view.reactEffectCycles,
+        view.reactDerivedEffects,
+        view.reactStateMultiWriters,
+        view.reactWideSubscriptions,
+        false,
+    )
+    printFrontendFindings(
+        view.frontendRenderBugs,
+        view.frontendMemoLeaks,
+        view.frontendEffectHazards,
+        view.frontendPerfBugs,
+        false,
+    )
+    printReactComponentAnatomies(view.reactAnatomies, report.reactGraph.storeShallowMap)
 
     if (view.splitExports.length > 0) {
         console.log(`\nMulti-API Disjoint Export Clusters (${view.splitExports.length}):`)
@@ -1163,6 +1424,29 @@ export function printRuleReport(report: ArchReport, rule: RuleFilter, elapsedMs:
         count = report.reactHotComponents.length
         printReactHotComponents(report.reactHotComponents, undefined, true)
     }
+    else if (rule === 'reactGraph') {
+        const rg: ReactGraphReport = report.reactGraph
+        count = rg.componentSplits.length
+            + rg.effectCycles.length
+            + rg.derivedStateEffects.length
+            + rg.stateMultiWriters.length
+            + rg.wideSubscriptions.length
+        console.log(`\nReact Function–State Graph (${rg.componentsAnalyzed} components, ${rg.hooksAnalyzed} hooks):`)
+        printReactGraphFindings(
+            rg.componentSplits,
+            rg.effectCycles,
+            rg.derivedStateEffects,
+            rg.stateMultiWriters,
+            rg.wideSubscriptions,
+            true,
+        )
+    }
+    else if (rule === 'frontend') {
+        const fe = report.frontend
+        count = fe.renderBugs.length + fe.memoLeaks.length + fe.effectHazards.length + fe.perfBugs.length
+        console.log(`\nFrontend Grandmaster Audit (${report.reactGraph.componentsAnalyzed} components, ${report.reactGraph.hooksAnalyzed} hooks, ${fe.eagerEntryFiles.length} SPA entry):`)
+        printFrontendFindings(fe.renderBugs, fe.memoLeaks, fe.effectHazards, fe.perfBugs, true)
+    }
     else if (rule === 'expanded') {
         count = report.expandedHotFunctions.length
         printExpandedHotFunctions(report.expandedHotFunctions, undefined, true)
@@ -1296,6 +1580,22 @@ export function printFullReport(report: ArchReport, elapsedMs: number, delta?: D
         console.log(`\nLow-Cohesion Classes/Stores (LCOM4 > ${CONTAINER_LCOM4_LIMIT}, ${report.splitContainers.length}):`)
         for (const c of report.splitContainers) printContainerDetail(c)
     }
+
+    printReactGraphFindings(
+        report.reactGraph.componentSplits,
+        report.reactGraph.effectCycles,
+        report.reactGraph.derivedStateEffects,
+        report.reactGraph.stateMultiWriters,
+        report.reactGraph.wideSubscriptions,
+        true,
+    )
+    printFrontendFindings(
+        report.frontend.renderBugs,
+        report.frontend.memoLeaks,
+        report.frontend.effectHazards,
+        report.frontend.perfBugs,
+        true,
+    )
 
     if (report.splitExports.length > 0) {
         console.log(`\nMulti-API Disjoint Export Files (${report.splitExports.length}):`)
@@ -1455,6 +1755,26 @@ export function printFileGuardReport(g: FileGuardReport, elapsedMs: number) {
         const top = g.existingDebt.splitContainers.map(c => `${c.name}(LCOM4=${c.lcom4})`).join(', ')
         debtTags.push(`split=${top}`)
     }
+    if (g.existingDebt.reactSplits.length > 0) {
+        const top = g.existingDebt.reactSplits.map(r => `${r.component}(LCOM4=${r.lcom4})`).join(', ')
+        debtTags.push(`reactSplit=${top}`)
+    }
+    if (g.existingDebt.reactStateMultiWriters.length > 0) {
+        const top = g.existingDebt.reactStateMultiWriters.map(r => `${r.component}.${r.state}(${r.writers}w)`).join(', ')
+        debtTags.push(`reactMw=${top}`)
+    }
+    if (g.existingDebt.reactEffectIssues > 0) {
+        debtTags.push(`reactEffect=${g.existingDebt.reactEffectIssues}`)
+    }
+    if (g.existingDebt.reactWideSubscriptions.length > 0) {
+        const top = g.existingDebt.reactWideSubscriptions.map(r => `${r.hookName}():${r.line}`).join(', ')
+        debtTags.push(`reactWideSub=${top}`)
+    }
+    if (g.existingDebt.frontendIssues.length > 0) {
+        const top = g.existingDebt.frontendIssues.slice(0, 3).map(r => `${r.kind}:${r.line}`).join(', ')
+        const extra = g.existingDebt.frontendIssues.length > 3 ? `,+${g.existingDebt.frontendIssues.length - 3}` : ''
+        debtTags.push(`frontend=${top}${extra}`)
+    }
     console.log(`  Debt:      ${debtTags.length > 0 ? debtTags.join(' | ') : 'clean (0 existing gate debt)'}`)
 
     if (g.cloneSiblings.length > 0) {
@@ -1587,8 +1907,21 @@ export function printDistillReport(pkg: ModuleGenePackage, elapsedMs: number) {
     if (pkg.v1Rot.clones > 0) rotParts.push(`clones=${pkg.v1Rot.clones}`)
     if (pkg.v1Rot.shallowDirs > 0) rotParts.push(`shallowDir=${pkg.v1Rot.shallowDirs}`)
     if (pkg.v1Rot.reactArch > 0) rotParts.push(`reactArch=${pkg.v1Rot.reactArch}`)
+    if (pkg.v1Rot.reactGraph > 0) rotParts.push(`reactGraph=${pkg.v1Rot.reactGraph}`)
     if (pkg.v1Rot.constantParams > 0) rotParts.push(`constParam=${pkg.v1Rot.constantParams}`)
     console.log(`  v1 Rot:    ${rotParts.length > 0 ? rotParts.join(' | ') : 'none'}`)
+    if (pkg.reactGenes.length > 0) {
+        console.log(`\n  React Component Genes (${pkg.reactGenes.length}):`)
+        for (const rg of pkg.reactGenes.slice(0, 12)) {
+            const propsStr = rg.props.length > 0 ? `props(${rg.props.slice(0, 5).join(',')}${rg.props.length > 5 ? ',…' : ''})` : 'props()'
+            const subStr = rg.subscriptions.length > 0
+                ? ` subs[${rg.subscriptions.slice(0, 4).map(s => s.fields.length > 0 ? `${s.hookName}.${s.fields.slice(0, 3).join('/')}` : s.hookName).join(', ')}]`
+                : ''
+            const kidsStr = rg.renderedChildren.length > 0 ? ` renders[${rg.renderedChildren.slice(0, 5).join(', ')}${rg.renderedChildren.length > 5 ? ',…' : ''}]` : ''
+            console.log(`    ${rg.file}:${rg.line}  ${rg.name} [LCOM4=${rg.lcom4}, st=${rg.stateCount}, eff=${rg.effectCount}] ${propsStr}${subStr}${kidsStr}`)
+        }
+        if (pkg.reactGenes.length > 12) console.log(`    ... +${pkg.reactGenes.length - 12} more`)
+    }
 
     console.log(`\n1. External Contracts (${pkg.externalContracts.length}, implementation bodies stripped):`)
     if (pkg.externalContracts.length === 0) {

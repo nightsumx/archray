@@ -54,6 +54,8 @@ export interface RemeltLimits {
     containerStateWriters?: number
     containerLcom4?: number
     exportSplit?: number
+    reactComponentLcom4?: number
+    reactStateWriters?: number
 }
 
 export interface RemeltConfig {
@@ -108,6 +110,8 @@ export interface ResolvedRemeltLimits {
     containerStateWriters: number
     containerLcom4: number
     exportSplit: number
+    reactComponentLcom4: number
+    reactStateWriters: number
 }
 
 export interface ResolvedRemeltConfig {
@@ -157,6 +161,8 @@ export const DEFAULT_LIMITS: ResolvedRemeltLimits = {
     containerStateWriters: 5,
     containerLcom4: 2,
     exportSplit: 3,
+    reactComponentLcom4: 2,
+    reactStateWriters: 5,
 }
 
 export function defineConfig(config: RemeltConfig): RemeltConfig {
@@ -303,6 +309,8 @@ export function resolveConfig(repoRoot?: string, userConfig?: RemeltConfig): Res
         containerStateWriters: cfg.limits?.containerStateWriters ?? DEFAULT_LIMITS.containerStateWriters,
         containerLcom4: cfg.limits?.containerLcom4 ?? DEFAULT_LIMITS.containerLcom4,
         exportSplit: cfg.limits?.exportSplit ?? DEFAULT_LIMITS.exportSplit,
+        reactComponentLcom4: cfg.limits?.reactComponentLcom4 ?? DEFAULT_LIMITS.reactComponentLcom4,
+        reactStateWriters: cfg.limits?.reactStateWriters ?? DEFAULT_LIMITS.reactStateWriters,
     }
 
     return {

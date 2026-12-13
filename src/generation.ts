@@ -263,11 +263,20 @@ function computeScopeMetrics(
         + report.reactHealth.thinWrappers.filter(w => scopeFiles.has(w.file)).length
         + report.reactHealth.unusedProps.filter(u => scopeFiles.has(u.file)).length
         + report.reactHealth.unrenderedComponents.filter(u => scopeFiles.has(u.file)).length
+    const reactGraph = report.reactGraph.componentSplits.filter(r => scopeFiles.has(r.file)).length
+        + report.reactGraph.effectCycles.filter(r => scopeFiles.has(r.file)).length
+        + report.reactGraph.derivedStateEffects.filter(r => scopeFiles.has(r.file)).length
+        + report.reactGraph.stateMultiWriters.filter(r => scopeFiles.has(r.file)).length
+        + report.reactGraph.wideSubscriptions.filter(r => scopeFiles.has(r.file)).length
+        + report.frontend.renderBugs.filter(r => scopeFiles.has(r.file)).length
+        + report.frontend.memoLeaks.filter(r => scopeFiles.has(r.file)).length
+        + report.frontend.effectHazards.filter(r => scopeFiles.has(r.file)).length
+        + report.frontend.perfBugs.filter(r => scopeFiles.has(r.file)).length
     const constantParams = report.apiHygiene.constantParams.filter(c => scopeFiles.has(c.file)).length
     const testOnlyExports = report.apiHygiene.testOnlyExports.filter(t => scopeFiles.has(t.file)).length
 
     const totalDebt = violationsOut + fileCycles + symbolCycles + multiWriters + splitContainers + splitExports
-        + report.fanOut.filter(f => scopeFiles.has(f.file)).length + hotList.length
+        + report.fanOut.filter(f => scopeFiles.has(f.file)).length + hotList.length + reactGraph
 
     return {
         metrics: {

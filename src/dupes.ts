@@ -397,6 +397,19 @@ export function detectLogicClones(
     const matches: RawMatch[] = []
     const seenPairs = new Set<string>()
 
+    const countLogicalLines = (start: number, len: number): number => {
+        let count = 0
+        let last = -1
+        for (let k = 0; k < len; k++) {
+            const ln = tokLine[start + k]
+            if (ln !== last) {
+                count++
+                last = ln
+            }
+        }
+        return count
+    }
+
     const sliceFingerprint = (start: number, len: number): string => {
         let f1 = 0
         let f2 = 0
@@ -446,8 +459,8 @@ export function detectLogicClones(
                 }
                 if (len < minTokens) continue
 
-                const linesA = tokLine[a + len - 1] - tokLine[a] + 1
-                const linesB = tokLine[b + len - 1] - tokLine[b] + 1
+                const linesA = countLogicalLines(a, len)
+                const linesB = countLogicalLines(b, len)
                 if (linesA < minLines || linesB < minLines) continue
 
                 seenPairs.add(pk)
@@ -473,7 +486,7 @@ export function detectLogicClones(
     interface CandidateGroup {
         tokens: number
         lines: number
-        instances: { fileIdx: number, file: string, startTok: number, endTok: number, startLine: number, endLine: number }[]
+        instances: { fileIdx: number, file: string, startTok: number, endTok: number, startLine: number, endLine: number, logicalLines: number }[]
     }
     const candidates: CandidateGroup[] = []
     for (const { len, starts } of bySlice.values()) {
@@ -485,7 +498,8 @@ export function detectLogicClones(
             if (prev && prev.fileIdx === fIdx && s < prev.endTok) continue
             const startLine = tokLine[s]
             const endLine = tokLine[s + len - 1]
-            if (endLine - startLine + 1 < minLines) continue
+            const logicalLines = countLogicalLines(s, len)
+            if (logicalLines < minLines) continue
             insts.push({
                 fileIdx: fIdx,
                 file: files[fIdx],
@@ -493,11 +507,12 @@ export function detectLogicClones(
                 endTok: s + len,
                 startLine,
                 endLine,
+                logicalLines,
             })
         }
         if (insts.length >= 2) {
-            const minSpanLines = Math.min(...insts.map(x => x.endLine - x.startLine + 1))
-            candidates.push({ tokens: len, lines: minSpanLines, instances: insts })
+            const minLogicalLines = Math.min(...insts.map(x => x.logicalLines))
+            candidates.push({ tokens: len, lines: minLogicalLines, instances: insts })
         }
     }
 

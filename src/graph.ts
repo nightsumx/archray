@@ -12,12 +12,16 @@ import ts from 'typescript'
 import type { CallContractFileFacts, CallContractResolvedFile } from './apiHygiene'
 import type { FunctionComplexity } from './complexity'
 import type { SkipSpan } from './dupes'
+import type { FrontendFileFacts, FrontendGrandmasterReport } from './frontendRules'
+import type { ReactGraphFileFacts, ReactGraphFileInput, ReactGraphReport } from './reactGraph'
 import type { ReactFileFacts, ReactHealthReport, ReactResolvedFileInput } from './reactHealth'
 import { DEFAULT_SKIP_DIRS, DEFAULT_TEST_ROOTS, matchesExternalPackage } from './config'
 import { extractCallContractFacts } from './apiHygiene'
 import { enrichExpandedComplexity, isFnBoundary, measureOwnComplexity } from './complexity'
 import { collectNonLogicSpans } from './dupes'
+import { analyzeFrontendRules, extractFrontendFileFacts } from './frontendRules'
 import { hashContent, loadParseCache, saveParseCache } from './parseCache'
+import { analyzeReactGraph, extractReactGraphFileFacts } from './reactGraph'
 import { analyzeReactHealth, extractReactFileFacts } from './reactHealth'
 
 export type {
@@ -147,6 +151,8 @@ export interface FunctionStateGraph {
     exportCallerSplits: ExportCallerCluster[]
     nonLogicSpans: Map<string, SkipSpan[]>
     reactHealth: ReactHealthReport
+    reactGraph: ReactGraphReport
+    frontend: FrontendGrandmasterReport
     callContractFiles: CallContractResolvedFile[]
     resolveSymbolTarget: (file: string, symName: string) => { file: string, name: string } | null
 }
@@ -486,6 +492,8 @@ export interface SingleFileFacts {
     nsRefs: RawNsRefTuple[]
     propRefs: RawPropRefTuple[]
     reactFacts: ReactFileFacts
+    reactGraphFacts: ReactGraphFileFacts
+    frontendFacts: FrontendFileFacts
     callContracts: CallContractFileFacts
 }
 
@@ -493,6 +501,8 @@ export interface BuildGraphOptions {
     cacheRoot?: string
     aliases?: Readonly<Record<string, string>>
     trackedExternalPackages?: ReadonlySet<string>
+    reactComponentLcom4Limit?: number
+    reactStateWritersLimit?: number
 }
 
 function recordAccessLine(map: Map<string, Map<string, number[]>>, key: string, actor: string, line: number) {
@@ -1324,6 +1334,8 @@ export function extractSingleFileFacts(rel: string, text: string): SingleFileFac
     }
 
     const reactFacts = extractReactFileFacts(rel, sf)
+    const reactGraphFacts = extractReactGraphFileFacts(rel, sf)
+    const frontendFacts = extractFrontendFileFacts(rel, sf)
     const callContracts = extractCallContractFacts(sf)
 
     return {
@@ -1346,6 +1358,8 @@ export function extractSingleFileFacts(rel: string, text: string): SingleFileFac
         nsRefs,
         propRefs,
         reactFacts,
+        reactGraphFacts,
+        frontendFacts,
         callContracts,
     }
 }
@@ -1732,6 +1746,31 @@ export function buildFunctionStateGraph(
         hasNamespaceImportIn: namespaceTargets.has(rf.rel),
     }))
     const reactHealth = analyzeReactHealth(reactInputs, resolveSymbolTarget)
+    const reactGraphInputs: ReactGraphFileInput[] = resolvedFiles.map(rf => ({
+        file: rf.rel,
+        facts: rf.facts.reactGraphFacts,
+    }))
+    const reactGraph = analyzeReactGraph(reactGraphInputs, {
+        componentLcom4Limit: opts?.reactComponentLcom4Limit,
+        stateWritersLimit: opts?.reactStateWritersLimit,
+    })
+    const staticValueImports = new Map<string, string[]>()
+    for (const e of fileEdges) {
+        if (e.external || (e.kind !== 'value' && e.kind !== 'reexport')) continue
+        let list = staticValueImports.get(e.from)
+        if (!list) {
+            list = []
+            staticValueImports.set(e.from, list)
+        }
+        list.push(e.to)
+    }
+    const frontend = analyzeFrontendRules({
+        reactFiles: reactGraphInputs,
+        frontendFiles: resolvedFiles.map(rf => ({ file: rf.rel, facts: rf.facts.frontendFacts })),
+        storeShallowMap: reactGraph.storeShallowMap ?? {},
+        staticValueImports,
+        resolveDynamicSpecifier: (fromFile, spec) => resolve(fromFile, spec),
+    })
 
     const callContractFiles: CallContractResolvedFile[] = resolvedFiles.map(rf => ({
         file: rf.rel,
@@ -1761,6 +1800,8 @@ export function buildFunctionStateGraph(
         exportCallerSplits,
         nonLogicSpans,
         reactHealth,
+        reactGraph,
+        frontend,
         callContractFiles,
         resolveSymbolTarget,
     }

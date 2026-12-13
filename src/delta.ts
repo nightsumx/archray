@@ -105,8 +105,8 @@ export function computeDelta(
     for (const k of keys) {
         const isDead = DEAD_METRICS.has(k)
         if (isDead && (fast || !prev.lastFull)) continue
-        const before = isDead ? prev.lastFull!.summary[k] : prev.last.summary[k]
-        const after = curr.summary[k]
+        const before = (isDead ? prev.lastFull!.summary[k] : prev.last.summary[k]) ?? 0
+        const after = curr.summary[k] ?? 0
         if (after === before) continue
         const entry: MetricDelta = { metric: k, before, after, delta: after - before }
         if (after < before) improved.push(entry)
