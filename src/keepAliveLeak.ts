@@ -30,8 +30,10 @@
 import * as path from 'node:path'
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { getFileImports, isTestFilePath, lineOf, unwrapExpr } from './astUtils'
 import type { DepEdge } from './graph'
 import type { ReactGraphReport } from './reactGraph'
+import type { SemanticFacts } from './semanticFacts'
 
 export interface KeepAliveLeakConfig {
     enabled?: boolean
@@ -86,7 +88,6 @@ const DEFAULT_ACTIVE_HOOKS = [
 ] as const
 const DEFAULT_MAX_DEPTH = 5
 
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
 const REACT_WRAPPER_HOCS = new Set(['observer', 'memo', 'forwardRef'])
 const BUILTIN_JSX_WRAPPERS = new Set(['Fragment', 'Suspense', 'StrictMode', 'Profiler', 'Portal'])
 const OBSERVER_CTORS = new Set(['ResizeObserver', 'IntersectionObserver', 'MutationObserver'])
@@ -184,24 +185,6 @@ function isJsxFile(file: string): boolean {
 
 function isUpperIdent(name: string): boolean {
     return name.length > 0 && name[0] >= 'A' && name[0] <= 'Z'
-}
-
-function lineOf(sf: ts.SourceFile, node: ts.Node): number {
-    return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-}
-
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
 }
 
 function unwrapReactFn(expr: ts.Expression): ts.ArrowFunction | ts.FunctionExpression | null {
@@ -353,7 +336,116 @@ function extractLazyThenExportName(node: ts.Node): string | null {
     return found
 }
 
-function extractModuleBindings(sf: ts.SourceFile): {
+function collectExportDeclaration(
+    stmt: ts.ExportDeclaration,
+    reexports: Map<string, ImportBinding>,
+    starReexports: string[],
+    footerExports: Set<string>,
+): void {
+    const spec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
+        ? stmt.moduleSpecifier.text
+        : null
+    if (!stmt.exportClause && spec) {
+        starReexports.push(spec)
+        return
+    }
+    if (!stmt.exportClause || !ts.isNamedExports(stmt.exportClause)) return
+    for (const el of stmt.exportClause.elements) {
+        if (el.isTypeOnly) continue
+        const exported = el.name.text
+        const orig = el.propertyName ? el.propertyName.text : exported
+        if (spec) reexports.set(exported, { spec, importedName: orig })
+        else footerExports.add(orig)
+    }
+}
+
+function extractDefaultExportIdent(stmt: ts.ExportAssignment): string | null {
+    const expr = unwrapExpr(stmt.expression)
+    if (ts.isIdentifier(expr)) return expr.text
+    if (ts.isCallExpression(expr) && expr.arguments[0]) {
+        const inner = unwrapExpr(expr.arguments[0])
+        if (ts.isIdentifier(inner)) return inner.text
+    }
+    return null
+}
+
+function resolveLazyCallSpec(
+    call: ts.CallExpression,
+    directDynSpec: string | null,
+    loaderSpecs: ReadonlyMap<string, string>,
+): string | null {
+    if (directDynSpec) return directDynSpec
+    for (const arg of call.arguments) {
+        const u = unwrapExpr(arg)
+        if (ts.isIdentifier(u) && loaderSpecs.has(u.text)) {
+            return loaderSpecs.get(u.text)!
+        }
+    }
+    return null
+}
+
+function resolveLazyCallExportName(call: ts.CallExpression): string {
+    const fromThen = extractLazyThenExportName(call)
+    if (fromThen) return fromThen
+    // Look for an explicit named export string argument, e.g. `lazyNamed(loader, 'IssuesPanel')`
+    for (let i = 1; i < call.arguments.length; i++) {
+        const arg = unwrapExpr(call.arguments[i])
+        if (ts.isStringLiteral(arg) && isUpperIdent(arg.text)) {
+            return arg.text
+        }
+    }
+    return 'default'
+}
+
+function tryExtractLazyBinding(
+    call: ts.CallExpression,
+    directDynSpec: string | null,
+    loaderSpecs: ReadonlyMap<string, string>,
+): LazyBinding | null {
+    const callee = unwrapExpr(call.expression)
+    const cname = ts.isIdentifier(callee)
+        ? callee.text
+        : ts.isPropertyAccessExpression(callee)
+            ? callee.name.text
+            : ''
+    if (!/lazy/i.test(cname) && !directDynSpec) return null
+    const spec = resolveLazyCallSpec(call, directDynSpec, loaderSpecs)
+    if (!spec) return null
+    return {
+        spec,
+        exportedName: resolveLazyCallExportName(call),
+    }
+}
+
+function collectVariableModuleBindings(
+    stmt: ts.VariableStatement,
+    loaderSpecs: Map<string, string>,
+    lazyBindings: Map<string, LazyBinding>,
+): void {
+    for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
+        const varName = decl.name.text
+        const init = unwrapExpr(decl.initializer)
+
+        // Track loader variables: `const loadX = memoLoader(() => import('./X'))` or `const loadX = () => import('./X')`
+        const directDynSpec = findDynamicImportSpec(init)
+        if (directDynSpec && !isUpperIdent(varName)) {
+            loaderSpecs.set(varName, directDynSpec)
+            continue
+        }
+
+        // Track lazy component bindings:
+        //   - `const Panel = lazy(() => import('./Panel'))`
+        //   - `const Panel = lazyNamed(loadPanel, 'Panel')`
+        //   - `const Panel = lazyNamed(() => import('./Panel'), 'Panel')`
+        if (isUpperIdent(varName) && ts.isCallExpression(init)) {
+            const lazy = tryExtractLazyBinding(init, directDynSpec, loaderSpecs)
+            if (lazy) lazyBindings.set(varName, lazy)
+        }
+    }
+}
+
+function extractModuleBindings(file: string, sf: ts.SourceFile, facts?: SemanticFacts): {
     imports: Map<string, ImportBinding>
     reexports: Map<string, ImportBinding>
     starReexports: string[]
@@ -369,118 +461,25 @@ function extractModuleBindings(sf: ts.SourceFile): {
     const footerExports = new Set<string>()
     let defaultExportName: string | null = null
 
+    const cachedImports = getFileImports(file, sf, facts)
+    for (const [local, imp] of cachedImports) {
+        if (imp.isTypeOnly) continue
+        imports.set(local, { spec: imp.source, importedName: imp.imported })
+    }
+
     for (const stmt of sf.statements) {
-        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            const clause = stmt.importClause
-            if (!clause || clause.isTypeOnly) continue
-            const spec = stmt.moduleSpecifier.text
-            if (clause.name) {
-                imports.set(clause.name.text, { spec, importedName: 'default' })
-            }
-            const nb = clause.namedBindings
-            if (nb && ts.isNamespaceImport(nb)) {
-                imports.set(nb.name.text, { spec, importedName: '*' })
-            }
-            else if (nb && ts.isNamedImports(nb)) {
-                for (const el of nb.elements) {
-                    if (el.isTypeOnly) continue
-                    const local = el.name.text
-                    const orig = el.propertyName ? el.propertyName.text : local
-                    imports.set(local, { spec, importedName: orig })
-                }
-            }
-        }
-        else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly) {
-            const spec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
-                ? stmt.moduleSpecifier.text
-                : null
-            if (!stmt.exportClause && spec) {
-                starReexports.push(spec)
-            }
-            else if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
-                for (const el of stmt.exportClause.elements) {
-                    if (el.isTypeOnly) continue
-                    const exported = el.name.text
-                    const orig = el.propertyName ? el.propertyName.text : exported
-                    if (spec) {
-                        reexports.set(exported, { spec, importedName: orig })
-                    }
-                    else {
-                        footerExports.add(orig)
-                    }
-                }
-            }
+        if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly) {
+            collectExportDeclaration(stmt, reexports, starReexports, footerExports)
         }
         else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-            const expr = unwrapExpr(stmt.expression)
-            if (ts.isIdentifier(expr)) {
-                defaultExportName = expr.text
-                footerExports.add(expr.text)
-            }
-            else if (ts.isCallExpression(expr) && expr.arguments[0]) {
-                const inner = unwrapExpr(expr.arguments[0])
-                if (ts.isIdentifier(inner)) {
-                    defaultExportName = inner.text
-                    footerExports.add(inner.text)
-                }
+            const ident = extractDefaultExportIdent(stmt)
+            if (ident) {
+                defaultExportName = ident
+                footerExports.add(ident)
             }
         }
         else if (ts.isVariableStatement(stmt)) {
-            for (const decl of stmt.declarationList.declarations) {
-                if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
-                const varName = decl.name.text
-                const init = unwrapExpr(decl.initializer)
-
-                // Track loader variables: `const loadX = memoLoader(() => import('./X'))` or `const loadX = () => import('./X')`
-                const directDynSpec = findDynamicImportSpec(init)
-                if (directDynSpec && !isUpperIdent(varName)) {
-                    loaderSpecs.set(varName, directDynSpec)
-                    continue
-                }
-
-                // Track lazy component bindings:
-                //   - `const Panel = lazy(() => import('./Panel'))`
-                //   - `const Panel = lazyNamed(loadPanel, 'Panel')`
-                //   - `const Panel = lazyNamed(() => import('./Panel'), 'Panel')`
-                if (isUpperIdent(varName) && ts.isCallExpression(init)) {
-                    const callee = unwrapExpr(init.expression)
-                    const cname = ts.isIdentifier(callee)
-                        ? callee.text
-                        : ts.isPropertyAccessExpression(callee)
-                            ? callee.name.text
-                            : ''
-                    const looksLazy = /lazy/i.test(cname) || Boolean(directDynSpec)
-                    if (!looksLazy) continue
-
-                    let spec = directDynSpec
-                    if (!spec) {
-                        for (const arg of init.arguments) {
-                            const u = unwrapExpr(arg)
-                            if (ts.isIdentifier(u) && loaderSpecs.has(u.text)) {
-                                spec = loaderSpecs.get(u.text)!
-                                break
-                            }
-                        }
-                    }
-                    if (!spec) continue
-
-                    let exportedName = extractLazyThenExportName(init)
-                    if (!exportedName) {
-                        // Look for an explicit named export string argument, e.g. `lazyNamed(loader, 'IssuesPanel')`
-                        for (let i = 1; i < init.arguments.length; i++) {
-                            const arg = unwrapExpr(init.arguments[i])
-                            if (ts.isStringLiteral(arg) && isUpperIdent(arg.text)) {
-                                exportedName = arg.text
-                                break
-                            }
-                        }
-                    }
-                    lazyBindings.set(varName, {
-                        spec,
-                        exportedName: exportedName ?? 'default',
-                    })
-                }
-            }
+            collectVariableModuleBindings(stmt, loaderSpecs, lazyBindings)
         }
     }
 
@@ -507,6 +506,76 @@ function isKeepAliveTag(
     return false
 }
 
+function getBindingElementPropKey(el: ts.BindingElement): string | null {
+    if (el.dotDotDotToken) return null
+    if (el.propertyName && ts.isIdentifier(el.propertyName)) return el.propertyName.text
+    return ts.isIdentifier(el.name) ? el.name.text : null
+}
+
+function scanObjectBindingActiveProps(
+    pattern: ts.ObjectBindingPattern,
+    props: Set<string> | null,
+    activeVars: Set<string>,
+): { hasActiveProp: boolean, childrenIdent: string | null } {
+    let hasActiveProp = false
+    let childrenIdent: string | null = null
+    for (const el of pattern.elements) {
+        const propKey = getBindingElementPropKey(el)
+        if (!propKey) continue
+        props?.add(propKey)
+        if (propKey === 'children' && ts.isIdentifier(el.name)) {
+            childrenIdent = el.name.text
+        }
+        if (ACTIVE_PROP_RE.test(propKey)) {
+            hasActiveProp = true
+            if (ts.isIdentifier(el.name)) activeVars.add(el.name.text)
+        }
+    }
+    return { hasActiveProp, childrenIdent }
+}
+
+function scanPropsParamUsage(
+    body: ts.ConciseBody,
+    propsParamName: string,
+    props: Set<string>,
+    activeVars: Set<string>,
+): boolean {
+    let hasActiveProp = false
+    const scanProps = (n: ts.Node) => {
+        if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === propsParamName) {
+            const propKey = n.name.text
+            props.add(propKey)
+            if (ACTIVE_PROP_RE.test(propKey)) {
+                hasActiveProp = true
+                activeVars.add(`${propsParamName}.${propKey}`)
+            }
+        }
+        ts.forEachChild(n, scanProps)
+    }
+    scanProps(body)
+    return hasActiveProp
+}
+
+function scanExtraHookActiveParams(
+    parameters: readonly ts.ParameterDeclaration[],
+    activeVars: Set<string>,
+): boolean {
+    let hasActiveProp = false
+    for (let i = 1; i < parameters.length; i++) {
+        const p = parameters[i]
+        if (ts.isIdentifier(p.name) && ACTIVE_PROP_RE.test(p.name.text)) {
+            hasActiveProp = true
+            activeVars.add(p.name.text)
+        }
+        else if (ts.isObjectBindingPattern(p.name)) {
+            if (scanObjectBindingActiveProps(p.name, null, activeVars).hasActiveProp) {
+                hasActiveProp = true
+            }
+        }
+    }
+    return hasActiveProp
+}
+
 function extractPropsAndActivePropInfo(
     fn: ts.FunctionLikeDeclarationBase,
     kind: 'component' | 'hook',
@@ -527,23 +596,9 @@ function extractPropsAndActivePropInfo(
     if (!first) return { props, hasActiveProp, activeVars, propsParamName, childrenIdent }
 
     if (ts.isObjectBindingPattern(first.name)) {
-        for (const el of first.name.elements) {
-            if (el.dotDotDotToken) continue
-            const propKey = el.propertyName && ts.isIdentifier(el.propertyName)
-                ? el.propertyName.text
-                : ts.isIdentifier(el.name)
-                    ? el.name.text
-                    : null
-            if (!propKey) continue
-            props.add(propKey)
-            if (propKey === 'children' && ts.isIdentifier(el.name)) {
-                childrenIdent = el.name.text
-            }
-            if (ACTIVE_PROP_RE.test(propKey)) {
-                hasActiveProp = true
-                if (ts.isIdentifier(el.name)) activeVars.add(el.name.text)
-            }
-        }
+        const res = scanObjectBindingActiveProps(first.name, props, activeVars)
+        hasActiveProp = res.hasActiveProp
+        childrenIdent = res.childrenIdent
     }
     else if (ts.isIdentifier(first.name)) {
         propsParamName = first.name.text
@@ -552,45 +607,14 @@ function extractPropsAndActivePropInfo(
             hasActiveProp = true
             activeVars.add(first.name.text)
         }
-        if (fn.body) {
-            const scanProps = (n: ts.Node) => {
-                if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === propsParamName) {
-                    const propKey = n.name.text
-                    props.add(propKey)
-                    if (ACTIVE_PROP_RE.test(propKey)) {
-                        hasActiveProp = true
-                        activeVars.add(`${propsParamName}.${propKey}`)
-                    }
-                }
-                ts.forEachChild(n, scanProps)
-            }
-            scanProps(fn.body)
+        if (fn.body && scanPropsParamUsage(fn.body, propsParamName, props, activeVars)) {
+            hasActiveProp = true
         }
     }
 
     // For custom hooks, also check additional positional parameters (e.g. `usePoller(url, active)`)
-    if (kind === 'hook') {
-        for (let i = 1; i < fn.parameters.length; i++) {
-            const p = fn.parameters[i]
-            if (ts.isIdentifier(p.name) && ACTIVE_PROP_RE.test(p.name.text)) {
-                hasActiveProp = true
-                activeVars.add(p.name.text)
-            }
-            else if (ts.isObjectBindingPattern(p.name)) {
-                for (const el of p.name.elements) {
-                    if (el.dotDotDotToken) continue
-                    const propKey = el.propertyName && ts.isIdentifier(el.propertyName)
-                        ? el.propertyName.text
-                        : ts.isIdentifier(el.name)
-                            ? el.name.text
-                            : null
-                    if (propKey && ACTIVE_PROP_RE.test(propKey)) {
-                        hasActiveProp = true
-                        if (ts.isIdentifier(el.name)) activeVars.add(el.name.text)
-                    }
-                }
-            }
-        }
+    if (kind === 'hook' && scanExtraHookActiveParams(fn.parameters, activeVars)) {
+        hasActiveProp = true
     }
 
     return { props, hasActiveProp, activeVars, propsParamName, childrenIdent }
@@ -875,6 +899,132 @@ function isLoopingRafCall(
     return dfs(startFn, 0, outerHelpers)
 }
 
+function inspectEffectNewExpr(
+    n: ts.NewExpression,
+    sf: ts.SourceFile,
+    effectKind: string,
+    out: ResourceHit[],
+): void {
+    const ctor = unwrapExpr(n.expression)
+    const cname = ts.isIdentifier(ctor)
+        ? ctor.text
+        : ts.isPropertyAccessExpression(ctor) && ts.isIdentifier(ctor.expression) && GLOBAL_LISTENER_TARGETS.has(ctor.expression.text)
+            ? ctor.name.text
+            : null
+    if (cname && OBSERVER_CTORS.has(cname)) {
+        out.push({
+            kind: 'keepalive-unguarded-effect',
+            severity: 'advisory',
+            line: lineOf(sf, n),
+            resource: cname,
+            effectKind,
+        })
+    }
+}
+
+function pushEffectTimerOrRafHit(
+    name: string,
+    call: ts.CallExpression,
+    sf: ts.SourceFile,
+    effectKind: string,
+    rafHelpers: ReadonlyMap<string, HelperFnNode>,
+    out: ResourceHit[],
+): boolean {
+    if (name === 'setInterval') {
+        out.push({
+            kind: 'keepalive-unguarded-effect',
+            severity: 'error',
+            line: lineOf(sf, call),
+            resource: name,
+            effectKind,
+        })
+        return true
+    }
+    if (name === 'requestAnimationFrame') {
+        if (isLoopingRafCall(call, rafHelpers)) {
+            out.push({
+                kind: 'keepalive-unguarded-effect',
+                severity: 'error',
+                line: lineOf(sf, call),
+                resource: name,
+                effectKind,
+            })
+        }
+        return true
+    }
+    return false
+}
+
+function inspectEffectPropertyCall(
+    call: ts.CallExpression,
+    callee: ts.PropertyAccessExpression,
+    sf: ts.SourceFile,
+    effectKind: string,
+    rafHelpers: ReadonlyMap<string, HelperFnNode>,
+    out: ResourceHit[],
+): void {
+    const method = callee.name.text
+    const target = unwrapExpr(callee.expression)
+    if (ts.isIdentifier(target) && GLOBAL_LISTENER_TARGETS.has(target.text)) {
+        if (pushEffectTimerOrRafHit(method, call, sf, effectKind, rafHelpers, out)) return
+        if (method === 'addEventListener' && !isOneShotAddEventListener(call)) {
+            const evArg = call.arguments[0] ? unwrapExpr(call.arguments[0]) : null
+            const evName = evArg && ts.isStringLiteral(evArg) ? evArg.text : null
+            const resource = evName
+                ? `${target.text}.addEventListener(${evName})`
+                : `${target.text}.addEventListener`
+            out.push({
+                kind: 'keepalive-unguarded-effect',
+                severity: 'error',
+                line: lineOf(sf, call),
+                resource,
+                effectKind,
+            })
+        }
+        return
+    }
+    if (method === 'subscribe') {
+        out.push({
+            kind: 'keepalive-unguarded-subscription',
+            severity: 'advisory',
+            line: lineOf(sf, call),
+            resource: describeSubscribeTarget(callee.expression),
+            effectKind,
+        })
+    }
+}
+
+function inspectEffectCallExpr(
+    n: ts.CallExpression,
+    sf: ts.SourceFile,
+    effectKind: string,
+    localHelpers: ReadonlyMap<string, HelperFnNode>,
+    rafHelpers: ReadonlyMap<string, HelperFnNode>,
+    visitedHelpers: Set<string>,
+    out: ResourceHit[],
+    descendBody: (body: ts.ConciseBody) => void,
+): boolean {
+    const callee = unwrapExpr(n.expression)
+    // Synchronously invoked IIFE inside effect
+    if (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) {
+        descendBody(callee.body)
+        return true
+    }
+    if (ts.isIdentifier(callee)) {
+        if (pushEffectTimerOrRafHit(callee.text, n, sf, effectKind, rafHelpers, out)) return false
+        if (localHelpers.has(callee.text) && !visitedHelpers.has(callee.text)) {
+            visitedHelpers.add(callee.text)
+            const helperBody = localHelpers.get(callee.text)!.body
+            if (helperBody) descendBody(helperBody)
+        }
+        return false
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+        inspectEffectPropertyCall(n, callee, sf, effectKind, rafHelpers, out)
+    }
+    return false
+}
+
 function scanEffectBodyForResources(
     effectFn: ts.ArrowFunction | ts.FunctionExpression,
     effectKind: string,
@@ -947,6 +1097,10 @@ function scanEffectBodyForResources(
         localHelpers: ReadonlyMap<string, HelperFnNode>,
         rafHelpers: ReadonlyMap<string, HelperFnNode>,
     ): void => {
+        const descendBody = (fnBody: ts.ConciseBody) => {
+            if (ts.isBlock(fnBody)) scanBlockStatements(fnBody.statements, false, localHelpers, rafHelpers)
+            else scanStmtExprs(fnBody, localHelpers, rafHelpers)
+        }
         const walk = (n: ts.Node) => {
             if (ts.isTypeNode(n)) return
             // Do NOT descend into function declarations/expressions/arrows unless it's an IIFE
@@ -956,109 +1110,20 @@ function scanEffectBodyForResources(
             if (ts.isReturnStatement(n)) return
 
             if (ts.isNewExpression(n)) {
-                const ctor = unwrapExpr(n.expression)
-                const cname = ts.isIdentifier(ctor)
-                    ? ctor.text
-                    : ts.isPropertyAccessExpression(ctor) && ts.isIdentifier(ctor.expression) && GLOBAL_LISTENER_TARGETS.has(ctor.expression.text)
-                        ? ctor.name.text
-                        : null
-                if (cname && OBSERVER_CTORS.has(cname)) {
-                    out.push({
-                        kind: 'keepalive-unguarded-effect',
-                        severity: 'advisory',
-                        line: lineOf(sf, n),
-                        resource: cname,
-                        effectKind,
-                    })
-                }
+                inspectEffectNewExpr(n, sf, effectKind, out)
             }
             else if (ts.isCallExpression(n)) {
-                const callee = unwrapExpr(n.expression)
-                // Synchronously invoked IIFE inside effect
-                if (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) {
-                    if (ts.isBlock(callee.body)) scanBlockStatements(callee.body.statements, false, localHelpers, rafHelpers)
-                    else scanStmtExprs(callee.body, localHelpers, rafHelpers)
-                    return
-                }
-                if (ts.isIdentifier(callee)) {
-                    if (callee.text === 'setInterval') {
-                        out.push({
-                            kind: 'keepalive-unguarded-effect',
-                            severity: 'error',
-                            line: lineOf(sf, n),
-                            resource: callee.text,
-                            effectKind,
-                        })
-                    }
-                    else if (callee.text === 'requestAnimationFrame') {
-                        if (isLoopingRafCall(n, rafHelpers)) {
-                            out.push({
-                                kind: 'keepalive-unguarded-effect',
-                                severity: 'error',
-                                line: lineOf(sf, n),
-                                resource: callee.text,
-                                effectKind,
-                            })
-                        }
-                    }
-                    else if (localHelpers.has(callee.text) && !visitedHelpers.has(callee.text)) {
-                        visitedHelpers.add(callee.text)
-                        const helperBody = localHelpers.get(callee.text)!.body
-                        if (helperBody) {
-                            if (ts.isBlock(helperBody)) scanBlockStatements(helperBody.statements, false, localHelpers, rafHelpers)
-                            else scanStmtExprs(helperBody, localHelpers, rafHelpers)
-                        }
-                    }
-                }
-                else if (ts.isPropertyAccessExpression(callee)) {
-                    const method = callee.name.text
-                    const target = unwrapExpr(callee.expression)
-                    if (ts.isIdentifier(target) && GLOBAL_LISTENER_TARGETS.has(target.text)) {
-                        if (method === 'setInterval') {
-                            out.push({
-                                kind: 'keepalive-unguarded-effect',
-                                severity: 'error',
-                                line: lineOf(sf, n),
-                                resource: method,
-                                effectKind,
-                            })
-                        }
-                        else if (method === 'requestAnimationFrame') {
-                            if (isLoopingRafCall(n, rafHelpers)) {
-                                out.push({
-                                    kind: 'keepalive-unguarded-effect',
-                                    severity: 'error',
-                                    line: lineOf(sf, n),
-                                    resource: method,
-                                    effectKind,
-                                })
-                            }
-                        }
-                        else if (method === 'addEventListener' && !isOneShotAddEventListener(n)) {
-                            const evArg = n.arguments[0] ? unwrapExpr(n.arguments[0]) : null
-                            const evName = evArg && ts.isStringLiteral(evArg) ? evArg.text : null
-                            const resource = evName
-                                ? `${target.text}.addEventListener(${evName})`
-                                : `${target.text}.addEventListener`
-                            out.push({
-                                kind: 'keepalive-unguarded-effect',
-                                severity: 'error',
-                                line: lineOf(sf, n),
-                                resource,
-                                effectKind,
-                            })
-                        }
-                    }
-                    else if (method === 'subscribe') {
-                        out.push({
-                            kind: 'keepalive-unguarded-subscription',
-                            severity: 'advisory',
-                            line: lineOf(sf, n),
-                            resource: describeSubscribeTarget(callee.expression),
-                            effectKind,
-                        })
-                    }
-                }
+                const stopHere = inspectEffectCallExpr(
+                    n,
+                    sf,
+                    effectKind,
+                    localHelpers,
+                    rafHelpers,
+                    visitedHelpers,
+                    out,
+                    descendBody,
+                )
+                if (stopHere) return
             }
 
             ts.forEachChild(n, walk)
@@ -1072,6 +1137,78 @@ function scanEffectBodyForResources(
 // ---------------------------------------------------------------------------
 // Per-Unit (Component / Custom Hook) Analyzer
 // ---------------------------------------------------------------------------
+
+function isChildrenPropRef(
+    n: ts.Node,
+    childrenIdent: string | null,
+    propsParamName: string | null,
+): boolean {
+    if (
+        childrenIdent
+        && ts.isIdentifier(n)
+        && n.text === childrenIdent
+        && !(n.parent && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)
+        && !(n.parent && ts.isBindingElement(n.parent))
+    ) {
+        return true
+    }
+    return Boolean(
+        propsParamName
+        && ts.isPropertyAccessExpression(n)
+        && ts.isIdentifier(n.expression)
+        && n.expression.text === propsParamName
+        && n.name.text === 'children',
+    )
+}
+
+function isEarlyActiveNullReturn(
+    stmt: ts.Statement,
+    canGateChildren: boolean,
+    activeVars: ReadonlySet<string>,
+    propsParamName: string | null,
+): boolean {
+    return canGateChildren
+        && ts.isIfStatement(stmt)
+        && !stmt.elseStatement
+        && exprReferencesActiveVar(stmt.expression, activeVars, propsParamName)
+        && isNullishReturnStmt(stmt.thenStatement)
+}
+
+function walkJsxElementNode(
+    n: ts.JsxElement,
+    gated: boolean,
+    hostName: string,
+    sf: ts.SourceFile,
+    imports: ReadonlyMap<string, ImportBinding>,
+    keepAliveSet: ReadonlySet<string>,
+    allowSuffixFallback: boolean,
+    collectKeepAliveDescendants: (nodes: readonly ts.JsxChild[], outChildren: KeepAliveChildNode[]) => void,
+    keepAliveSites: KeepAliveSite[],
+    renderedChildren: JsxRenderSite[],
+    walkNext: (node: ts.Node, gated: boolean) => void,
+): void {
+    const tag = extractJsxTag(n.openingElement.tagName)
+    if (tag && !tag.namespace && isKeepAliveTag(tag.tagName, imports, keepAliveSet, allowSuffixFallback)) {
+        const kaChildren: KeepAliveChildNode[] = []
+        collectKeepAliveDescendants(n.children, kaChildren)
+        keepAliveSites.push({
+            hostComponent: hostName,
+            line: lineOf(sf, n),
+            children: kaChildren,
+        })
+        // Continue walking children so nested <KeepAlive> boundaries are also discovered
+        for (const ch of n.children) walkNext(ch, gated)
+        return
+    }
+    if (tag && isUpperIdent(tag.tagName) && !BUILTIN_JSX_WRAPPERS.has(tag.tagName)) {
+        renderedChildren.push({ ...tag, line: lineOf(sf, n), gatedByActive: gated })
+    }
+    for (const attr of n.openingElement.attributes.properties) {
+        if (ts.isJsxAttribute(attr) && ts.isIdentifier(attr.name) && attr.name.text === 'fallback') continue
+        walkNext(attr, gated)
+    }
+    for (const ch of n.children) walkNext(ch, gated)
+}
 
 function analyzeUnit(
     file: string,
@@ -1238,13 +1375,7 @@ function analyzeUnit(
             if (ts.isBlock(n)) {
                 let blockGated = gated
                 for (const stmt of n.statements) {
-                    if (
-                        canGateChildren
-                        && ts.isIfStatement(stmt)
-                        && !stmt.elseStatement
-                        && exprReferencesActiveVar(stmt.expression, activeVars, propsParamName)
-                        && isNullishReturnStmt(stmt.thenStatement)
-                    ) {
+                    if (isEarlyActiveNullReturn(stmt, canGateChildren, activeVars, propsParamName)) {
                         blockGated = true
                         continue
                     }
@@ -1277,51 +1408,25 @@ function analyzeUnit(
                 return
             }
 
-            if (canGateChildren) {
-                if (
-                    childrenIdent
-                    && ts.isIdentifier(n)
-                    && n.text === childrenIdent
-                    && !(n.parent && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)
-                    && !(n.parent && ts.isBindingElement(n.parent))
-                ) {
-                    if (gated) gatedChildrenRefs++
-                    else ungatedChildrenRefs++
-                }
-                else if (
-                    propsParamName
-                    && ts.isPropertyAccessExpression(n)
-                    && ts.isIdentifier(n.expression)
-                    && n.expression.text === propsParamName
-                    && n.name.text === 'children'
-                ) {
-                    if (gated) gatedChildrenRefs++
-                    else ungatedChildrenRefs++
-                }
+            if (canGateChildren && isChildrenPropRef(n, childrenIdent, propsParamName)) {
+                if (gated) gatedChildrenRefs++
+                else ungatedChildrenRefs++
             }
 
             if (ts.isJsxElement(n)) {
-                const tag = extractJsxTag(n.openingElement.tagName)
-                if (tag && !tag.namespace && isKeepAliveTag(tag.tagName, imports, keepAliveSet, allowSuffixFallback)) {
-                    const kaChildren: KeepAliveChildNode[] = []
-                    collectKeepAliveDescendants(n.children, kaChildren)
-                    keepAliveSites.push({
-                        hostComponent: name,
-                        line: lineOf(sf, n),
-                        children: kaChildren,
-                    })
-                    // Continue walking children so nested <KeepAlive> boundaries are also discovered
-                    for (const ch of n.children) walkJsx(ch, gated)
-                    return
-                }
-                if (tag && isUpperIdent(tag.tagName) && !BUILTIN_JSX_WRAPPERS.has(tag.tagName)) {
-                    renderedChildren.push({ ...tag, line: lineOf(sf, n), gatedByActive: gated })
-                }
-                for (const attr of n.openingElement.attributes.properties) {
-                    if (ts.isJsxAttribute(attr) && ts.isIdentifier(attr.name) && attr.name.text === 'fallback') continue
-                    walkJsx(attr, gated)
-                }
-                for (const ch of n.children) walkJsx(ch, gated)
+                walkJsxElementNode(
+                    n,
+                    gated,
+                    name,
+                    sf,
+                    imports,
+                    keepAliveSet,
+                    allowSuffixFallback,
+                    collectKeepAliveDescendants,
+                    keepAliveSites,
+                    renderedChildren,
+                    walkJsx,
+                )
                 return
             }
 
@@ -1361,15 +1466,17 @@ function analyzeUnit(
 
 function analyzeFile(
     file: string,
+    factFile: string,
     content: string,
     keepAliveSet: ReadonlySet<string>,
     allowSuffixFallback: boolean,
     activeHookSet: ReadonlySet<string>,
     hotSubHookSet: ReadonlySet<string>,
+    facts?: SemanticFacts,
 ): FileAnalysis {
     const sf = getParsedSourceFile(file, content)
     const isJsx = isJsxFile(file)
-    const { imports, reexports, starReexports, lazyBindings, footerExports, defaultExportName: exprDefaultName } = extractModuleBindings(sf)
+    const { imports, reexports, starReexports, lazyBindings, footerExports, defaultExportName: exprDefaultName } = extractModuleBindings(factFile, sf, facts)
     const components = new Map<string, UnitAnalysis>()
     const hooks = new Map<string, UnitAnalysis>()
     let defaultExportName = exprDefaultName
@@ -1514,6 +1621,51 @@ function createModuleResolver(
         return null
     }
 
+    const resolveLazyBindingTarget = (
+        file: string,
+        fallbackName: string,
+        lazy: LazyBinding,
+        visited: Set<string>,
+        depth: number,
+    ): UnitAnalysis | null => {
+        const target = resolveSpec(file, lazy.spec)
+        if (!target) return null
+        const resolved = resolveExported(target, lazy.exportedName, visited, depth + 1)
+        if (resolved) return resolved
+        if (lazy.exportedName === 'default') {
+            return resolveExported(target, fallbackName, visited, depth + 1)
+        }
+        return null
+    }
+
+    const resolveImportedBindingTarget = (
+        file: string,
+        binding: ImportBinding,
+        visited: Set<string>,
+        depth: number,
+    ): UnitAnalysis | null => {
+        const target = resolveSpec(file, binding.spec)
+        return target ? resolveExported(target, binding.importedName, visited, depth + 1) : null
+    }
+
+    const resolveDefaultExport = (
+        file: string,
+        fa: FileAnalysis,
+        visited: Set<string>,
+        depth: number,
+    ): UnitAnalysis | null => {
+        if (fa.defaultExportInlineComponent) return fa.defaultExportInlineComponent
+        if (fa.defaultExportName) {
+            const local = fa.components.get(fa.defaultExportName)
+            if (local) return local
+            const viaName = resolveLocalOrImported(file, fa.defaultExportName, visited, depth + 1)
+            if (viaName) return viaName
+        }
+        // Fallback: single exported component in the module
+        const exportedComps = [...fa.components.values()].filter(c => c.exported)
+        return exportedComps.length === 1 ? exportedComps[0] : null
+    }
+
     const resolveExported = (file: string, exportName: string, visited: Set<string>, depth: number): UnitAnalysis | null => {
         if (depth > 8) return null
         const visitKey = `${file}::${exportName}`
@@ -1522,53 +1674,27 @@ function createModuleResolver(
 
         const fa = files.get(file)
         if (!fa) return null
-
-        if (exportName === 'default') {
-            if (fa.defaultExportInlineComponent) return fa.defaultExportInlineComponent
-            if (fa.defaultExportName) {
-                const local = fa.components.get(fa.defaultExportName)
-                if (local) return local
-                const viaName = resolveLocalOrImported(file, fa.defaultExportName, visited, depth + 1)
-                if (viaName) return viaName
-            }
-            // Fallback: single exported component in the module
-            const exportedComps = [...fa.components.values()].filter(c => c.exported)
-            if (exportedComps.length === 1) return exportedComps[0]
-            return null
-        }
+        if (exportName === 'default') return resolveDefaultExport(file, fa, visited, depth)
 
         const directComp = fa.components.get(exportName)
         if (directComp) return directComp
 
         const lazy = fa.lazyBindings.get(exportName)
         if (lazy) {
-            const target = resolveSpec(file, lazy.spec)
-            if (target) {
-                const resolved = resolveExported(target, lazy.exportedName, visited, depth + 1)
-                if (resolved) return resolved
-                if (lazy.exportedName === 'default') {
-                    const byName = resolveExported(target, exportName, visited, depth + 1)
-                    if (byName) return byName
-                }
-            }
+            const res = resolveLazyBindingTarget(file, exportName, lazy, visited, depth)
+            if (res) return res
         }
 
         const reexp = fa.reexports.get(exportName)
         if (reexp) {
-            const target = resolveSpec(file, reexp.spec)
-            if (target) {
-                const resolved = resolveExported(target, reexp.importedName, visited, depth + 1)
-                if (resolved) return resolved
-            }
+            const res = resolveImportedBindingTarget(file, reexp, visited, depth)
+            if (res) return res
         }
 
         const imp = fa.imports.get(exportName)
         if (imp && imp.importedName !== '*') {
-            const target = resolveSpec(file, imp.spec)
-            if (target) {
-                const resolved = resolveExported(target, imp.importedName, visited, depth + 1)
-                if (resolved) return resolved
-            }
+            const res = resolveImportedBindingTarget(file, imp, visited, depth)
+            if (res) return res
         }
 
         for (const starSpec of fa.starReexports) {
@@ -1656,11 +1782,185 @@ function createModuleResolver(
 // Main Analyzer Entry Point
 // ---------------------------------------------------------------------------
 
+interface HostedEntry {
+    unit: UnitAnalysis
+    depth: number
+    chain: string[]
+}
+
+function unitKeyOf(u: UnitAnalysis): string {
+    return `${u.file}::${u.name}`
+}
+
+function discoverHostedComponents(
+    analyzedFiles: ReadonlyMap<string, FileAnalysis>,
+    resolver: ModuleResolver,
+    maxDepth: number,
+): { hostedByKey: Map<string, HostedEntry>, rootLabels: Set<string> } {
+    const hostedByKey = new Map<string, HostedEntry>()
+    const rootLabels = new Set<string>()
+    const queue: HostedEntry[] = []
+
+    const enqueueKaNodes = (
+        faFile: string,
+        hostProps: ReadonlySet<string>,
+        nodes: readonly KeepAliveChildNode[],
+        parentChain: string[],
+        depth: number,
+    ) => {
+        for (const node of nodes) {
+            const resolved = resolver.resolveComponentRef(faFile, node.tagName, node.namespace, hostProps)
+            if (resolved) {
+                if (depth === 1) rootLabels.add(`${resolved.name} (${resolved.file})`)
+                const nextChain = [...parentChain, resolved.name]
+                const key = unitKeyOf(resolved)
+                if (!hostedByKey.has(key)) {
+                    const entry: HostedEntry = { unit: resolved, depth, chain: nextChain }
+                    hostedByKey.set(key, entry)
+                    queue.push(entry)
+                }
+                // If this wrapper gates its `{children}` behind an active signal (e.g. `if (!active) return null`),
+                // its JSX children unmount when inactive — do NOT descend into them!
+                if (resolved.gatesChildrenProp) continue
+                if (node.children.length > 0) enqueueKaNodes(faFile, hostProps, node.children, nextChain, depth)
+            }
+            else if (node.children.length > 0) {
+                // Unresolved wrapper (e.g. third-party ErrorBoundary / TooltipProvider): keep walking its children
+                enqueueKaNodes(faFile, hostProps, node.children, parentChain, depth)
+            }
+        }
+    }
+
+    const sortedFiles = [...analyzedFiles.values()].sort((a, b) => a.file.localeCompare(b.file))
+    for (const fa of sortedFiles) {
+        const sortedComps = [...fa.components.values()].sort((a, b) => a.line - b.line)
+        for (const host of sortedComps) {
+            for (const site of host.keepAliveSites) {
+                enqueueKaNodes(fa.file, host.props, site.children, [`${site.hostComponent} (KeepAlive)`], 1)
+            }
+        }
+    }
+
+    // BFS along ungated JSX render edges up to `maxDepth`
+    while (queue.length > 0) {
+        const cur = queue.shift()!
+        if (cur.depth >= maxDepth) continue
+        for (const site of cur.unit.renderedChildren) {
+            // If this ancestor explicitly gates rendering of this child behind an active check,
+            // the child unmounts when inactive — do NOT traverse into it.
+            if (site.gatedByActive) continue
+            const child = resolver.resolveComponentRef(cur.unit.file, site.tagName, site.namespace, cur.unit.props)
+            if (!child) continue
+            const key = unitKeyOf(child)
+            if (hostedByKey.has(key)) continue
+            const next: HostedEntry = { unit: child, depth: cur.depth + 1, chain: [...cur.chain, child.name] }
+            hostedByKey.set(key, next)
+            queue.push(next)
+        }
+    }
+
+    return { hostedByKey, rootLabels }
+}
+
+function buildKeepAliveFinding(
+    unit: UnitAnalysis,
+    chain: string[],
+    hit: ResourceHit,
+    viaHook?: string,
+): KeepAliveLeakFinding {
+    const viaText = viaHook ? ` (via ${viaHook})` : ''
+    const chainText = chain.join(' -> ')
+    if (hit.kind === 'keepalive-unguarded-effect') {
+        return {
+            kind: 'keepalive-unguarded-effect',
+            severity: hit.severity,
+            file: unit.file,
+            line: hit.line,
+            component: unit.name,
+            resource: hit.resource,
+            keepAliveChain: [...chain],
+            detail: `${unit.name}${viaText} starts ${hit.resource} in ${hit.effectKind ?? 'useEffect'} inside KeepAlive subtree (${chainText}) without an active/visible gate`,
+            fix: `Gate ${hit.resource} behind an active hook (e.g. const active = useViewActive(); useEffect(() => { if (!active) return; ... }, [active])) or an active prop so hidden KeepAlive views release background work.`,
+        }
+    }
+    return {
+        kind: 'keepalive-unguarded-subscription',
+        severity: 'advisory',
+        file: unit.file,
+        line: hit.line,
+        component: unit.name,
+        resource: hit.resource,
+        keepAliveChain: [...chain],
+        detail: `${unit.name}${viaText} subscribes via ${hit.resource} inside KeepAlive subtree (${chainText}) without an active/visible gate`,
+        fix: `Pause or gate ${hit.resource} with useViewActive() (or conditionally unmount <${unit.name} /> when inactive) to avoid hidden-view re-renders and background subscription work.`,
+    }
+}
+
+function collectHostedHookFindings(
+    comp: UnitAnalysis,
+    chain: string[],
+    fa: FileAnalysis,
+    emitHit: (unit: UnitAnalysis, chain: string[], hit: ResourceHit, viaHook?: string) => void,
+): void {
+    const hookQueue = [...comp.calledLocalHooks]
+    const visitedHooks = new Set<string>()
+    while (hookQueue.length > 0) {
+        const hName = hookQueue.shift()!
+        if (visitedHooks.has(hName)) continue
+        visitedHooks.add(hName)
+        const hookUnit = fa.hooks.get(hName)
+        if (!hookUnit || hookUnit.hasActiveHook || hookUnit.hasActiveProp) continue
+        for (const hit of hookUnit.unguardedResources) {
+            emitHit(comp, chain, hit, hookUnit.name)
+        }
+        for (const nested of hookUnit.calledLocalHooks) {
+            if (!visitedHooks.has(nested)) hookQueue.push(nested)
+        }
+    }
+}
+
+function collectHostedFindings(
+    hostedByKey: ReadonlyMap<string, HostedEntry>,
+    analyzedFiles: ReadonlyMap<string, FileAnalysis>,
+): KeepAliveLeakFinding[] {
+    const findings: KeepAliveLeakFinding[] = []
+    const seenFindings = new Set<string>()
+
+    const emitHit = (unit: UnitAnalysis, chain: string[], hit: ResourceHit, viaHook?: string) => {
+        const dedupeKey = `${unit.file}:${hit.line}:${unit.name}:${hit.kind}:${hit.resource}`
+        if (seenFindings.has(dedupeKey)) return
+        seenFindings.add(dedupeKey)
+        findings.push(buildKeepAliveFinding(unit, chain, hit, viaHook))
+    }
+
+    for (const entry of hostedByKey.values()) {
+        const comp = entry.unit
+        // Component is explicitly active-gated via hook or active prop -> safe
+        if (comp.hasActiveHook || comp.hasActiveProp) continue
+        for (const hit of comp.unguardedResources) {
+            emitHit(comp, entry.chain, hit)
+        }
+        // Same-file custom hooks directly called by this component (1-hop + transitive same-file hooks)
+        const fa = analyzedFiles.get(comp.file)
+        if (fa) collectHostedHookFindings(comp, entry.chain, fa, emitHit)
+    }
+
+    findings.sort((a, b) =>
+        a.file.localeCompare(b.file)
+        || a.line - b.line
+        || a.component.localeCompare(b.component)
+        || a.kind.localeCompare(b.kind)
+        || a.resource.localeCompare(b.resource),
+    )
+    return findings
+}
+
 export function analyzeKeepAliveLeaks(
     fileContents: ReadonlyMap<string, string>,
     edges: readonly DepEdge[],
     _reactGraph?: ReactGraphReport,
     config?: KeepAliveLeakConfig,
+    facts?: SemanticFacts,
 ): KeepAliveLeakReport {
     if (config?.enabled === false) return EMPTY_KEEPALIVE_REPORT
 
@@ -1674,176 +1974,25 @@ export function analyzeKeepAliveLeaks(
     const analyzedFiles = new Map<string, FileAnalysis>()
     for (const [rawPath, content] of fileContents) {
         const file = normalizePath(rawPath)
-        if (!isSourceFile(file) || TEST_FILE_RE.test(file) || matchesIgnore(file, config?.ignoreFiles)) {
+        if (!isSourceFile(file) || isTestFilePath(file) || matchesIgnore(file, config?.ignoreFiles)) {
             continue
         }
+        const factFile = facts?.files.has(rawPath) ? rawPath : file
         analyzedFiles.set(
             file,
-            analyzeFile(file, content, keepAliveSet, allowSuffixFallback, activeHookSet, hotSubHookSet),
+            analyzeFile(file, factFile, content, keepAliveSet, allowSuffixFallback, activeHookSet, hotSubHookSet, facts),
         )
     }
 
     if (analyzedFiles.size === 0) return EMPTY_KEEPALIVE_REPORT
 
-    const resolver = createModuleResolver(analyzedFiles, edges)
-
     // 2. Discover all KeepAlive boundary direct component roots and BFS along render edges
-    interface HostedEntry {
-        unit: UnitAnalysis
-        depth: number
-        chain: string[]
-    }
-
-    const hostedByKey = new Map<string, HostedEntry>()
-    const rootLabels = new Set<string>()
-    const queue: HostedEntry[] = []
-
-    const unitKey = (u: UnitAnalysis) => `${u.file}::${u.name}`
-
-    const sortedFiles = [...analyzedFiles.values()].sort((a, b) => a.file.localeCompare(b.file))
-    for (const fa of sortedFiles) {
-        const sortedComps = [...fa.components.values()].sort((a, b) => a.line - b.line)
-        for (const host of sortedComps) {
-            for (const site of host.keepAliveSites) {
-                const hostLabel = `${site.hostComponent} (KeepAlive)`
-                const enqueueKaNodes = (nodes: readonly KeepAliveChildNode[], parentChain: string[], depth: number) => {
-                    for (const node of nodes) {
-                        const resolved = resolver.resolveComponentRef(fa.file, node.tagName, node.namespace, host.props)
-                        if (resolved) {
-                            if (depth === 1) rootLabels.add(`${resolved.name} (${resolved.file})`)
-                            const nextChain = [...parentChain, resolved.name]
-                            const key = unitKey(resolved)
-                            if (!hostedByKey.has(key)) {
-                                const entry: HostedEntry = {
-                                    unit: resolved,
-                                    depth,
-                                    chain: nextChain,
-                                }
-                                hostedByKey.set(key, entry)
-                                queue.push(entry)
-                            }
-                            // If this wrapper gates its `{children}` behind an active signal (e.g. `if (!active) return null`),
-                            // its JSX children unmount when inactive — do NOT descend into them!
-                            if (resolved.gatesChildrenProp) continue
-                            if (node.children.length > 0) {
-                                enqueueKaNodes(node.children, nextChain, depth)
-                            }
-                        }
-                        else if (node.children.length > 0) {
-                            // Unresolved wrapper (e.g. third-party ErrorBoundary / TooltipProvider): keep walking its children
-                            enqueueKaNodes(node.children, parentChain, depth)
-                        }
-                    }
-                }
-                enqueueKaNodes(site.children, [hostLabel], 1)
-            }
-        }
-    }
-
-    // BFS along ungated JSX render edges up to `maxDepth`
-    while (queue.length > 0) {
-        const cur = queue.shift()!
-        if (cur.depth >= maxDepth) continue
-
-        for (const site of cur.unit.renderedChildren) {
-            // If this ancestor explicitly gates rendering of this child behind an active check,
-            // the child unmounts when inactive — do NOT traverse into it.
-            if (site.gatedByActive) continue
-
-            const child = resolver.resolveComponentRef(cur.unit.file, site.tagName, site.namespace, cur.unit.props)
-            if (!child) continue
-            const key = unitKey(child)
-            if (hostedByKey.has(key)) continue
-            const next: HostedEntry = {
-                unit: child,
-                depth: cur.depth + 1,
-                chain: [...cur.chain, child.name],
-            }
-            hostedByKey.set(key, next)
-            queue.push(next)
-        }
-    }
-
+    const resolver = createModuleResolver(analyzedFiles, edges)
+    const { hostedByKey, rootLabels } = discoverHostedComponents(analyzedFiles, resolver, maxDepth)
     if (hostedByKey.size === 0) return EMPTY_KEEPALIVE_REPORT
 
     // 3. Check each non-active-gated hosted component (and its same-file called hooks)
-    const findings: KeepAliveLeakFinding[] = []
-    const seenFindings = new Set<string>()
-
-    const emitHit = (unit: UnitAnalysis, chain: string[], hit: ResourceHit, viaHook?: string) => {
-        const dedupeKey = `${unit.file}:${hit.line}:${unit.name}:${hit.kind}:${hit.resource}`
-        if (seenFindings.has(dedupeKey)) return
-        seenFindings.add(dedupeKey)
-
-        const viaText = viaHook ? ` (via ${viaHook})` : ''
-        const chainText = chain.join(' -> ')
-        if (hit.kind === 'keepalive-unguarded-effect') {
-            findings.push({
-                kind: 'keepalive-unguarded-effect',
-                severity: hit.severity,
-                file: unit.file,
-                line: hit.line,
-                component: unit.name,
-                resource: hit.resource,
-                keepAliveChain: [...chain],
-                detail: `${unit.name}${viaText} starts ${hit.resource} in ${hit.effectKind ?? 'useEffect'} inside KeepAlive subtree (${chainText}) without an active/visible gate`,
-                fix: `Gate ${hit.resource} behind an active hook (e.g. const active = useViewActive(); useEffect(() => { if (!active) return; ... }, [active])) or an active prop so hidden KeepAlive views release background work.`,
-            })
-        }
-        else {
-            findings.push({
-                kind: 'keepalive-unguarded-subscription',
-                severity: 'advisory',
-                file: unit.file,
-                line: hit.line,
-                component: unit.name,
-                resource: hit.resource,
-                keepAliveChain: [...chain],
-                detail: `${unit.name}${viaText} subscribes via ${hit.resource} inside KeepAlive subtree (${chainText}) without an active/visible gate`,
-                fix: `Pause or gate ${hit.resource} with useViewActive() (or conditionally unmount <${unit.name} /> when inactive) to avoid hidden-view re-renders and background subscription work.`,
-            })
-        }
-    }
-
-    for (const entry of hostedByKey.values()) {
-        const comp = entry.unit
-        // Component is explicitly active-gated via hook or active prop -> safe
-        if (comp.hasActiveHook || comp.hasActiveProp) continue
-
-        // Own unguarded resources
-        for (const hit of comp.unguardedResources) {
-            emitHit(comp, entry.chain, hit)
-        }
-
-        // Same-file custom hooks directly called by this component (1-hop + transitive same-file hooks)
-        const fa = analyzedFiles.get(comp.file)
-        if (!fa) continue
-        const hookQueue = [...comp.calledLocalHooks]
-        const visitedHooks = new Set<string>()
-        while (hookQueue.length > 0) {
-            const hName = hookQueue.shift()!
-            if (visitedHooks.has(hName)) continue
-            visitedHooks.add(hName)
-            const hookUnit = fa.hooks.get(hName)
-            if (!hookUnit) continue
-            // If the custom hook itself checks an active hook or active prop/param, skip it
-            if (hookUnit.hasActiveHook || hookUnit.hasActiveProp) continue
-            for (const hit of hookUnit.unguardedResources) {
-                emitHit(comp, entry.chain, hit, hookUnit.name)
-            }
-            for (const nested of hookUnit.calledLocalHooks) {
-                if (!visitedHooks.has(nested)) hookQueue.push(nested)
-            }
-        }
-    }
-
-    findings.sort((a, b) =>
-        a.file.localeCompare(b.file)
-        || a.line - b.line
-        || a.component.localeCompare(b.component)
-        || a.kind.localeCompare(b.kind)
-        || a.resource.localeCompare(b.resource),
-    )
+    const findings = collectHostedFindings(hostedByKey, analyzedFiles)
 
     let unguardedEffects = 0
     let unguardedSubscriptions = 0

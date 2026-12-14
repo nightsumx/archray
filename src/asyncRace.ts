@@ -21,6 +21,8 @@
 import * as path from 'node:path'
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { isTestFilePath, lineOf, unwrapExpr } from './astUtils'
+import type { SemanticFacts } from './semanticFacts'
 
 export interface AsyncRaceConfig {
     enabled?: boolean
@@ -58,7 +60,6 @@ export const EMPTY_ASYNC_RACE_REPORT: AsyncRaceReport = {
 
 // ─── Constants & Pattern Tables ──────────────────────────────────────────────
 
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__|fixtures)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
 const DTS_FILE_RE = /\.d\.[cm]?ts$/i
 
 /** Instance/container-wide lifecycle guard field names (matched after stripping leading `_` or `#`). */
@@ -159,7 +160,7 @@ function normalizePath(p: string): string {
 }
 
 function isSkippedFile(relPath: string): boolean {
-    return TEST_FILE_RE.test(relPath) || DTS_FILE_RE.test(relPath)
+    return isTestFilePath(relPath) || DTS_FILE_RE.test(relPath)
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -185,23 +186,6 @@ function isIgnoredFile(relPath: string, ignoreFiles?: readonly string[]): boolea
 
 function parseSourceFile(file: string, content: string): ts.SourceFile {
     return getParsedSourceFile(file, content)
-}
-
-function lineOf(sf: ts.SourceFile, node: ts.Node): number {
-    return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-}
-
-function unwrapExpr(node: ts.Expression): ts.Expression {
-    let cur = node
-    while (true) {
-        if (ts.isParenthesizedExpression(cur)) cur = cur.expression
-        else if (ts.isAsExpression(cur)) cur = cur.expression
-        else if (ts.isSatisfiesExpression(cur)) cur = cur.expression
-        else if (ts.isTypeAssertionExpression(cur)) cur = cur.expression
-        else if (ts.isNonNullExpression(cur)) cur = cur.expression
-        else break
-    }
-    return cur
 }
 
 function stripLeadingSigil(name: string): string {
@@ -1058,221 +1042,287 @@ function isValidGuardField(
     return true
 }
 
+interface ClassifiedGuards {
+    guardFields: Set<string>
+    lifecycleGuardFields: Set<string>
+    scopedGuardFields: Set<string>
+}
+
+function classifyGuardFields(
+    stateFields: ReadonlySet<string>,
+    initMap: ReadonlyMap<string, ts.Expression>,
+    mutatedFields: ReadonlySet<string>,
+    comparedWithLocal: ReadonlySet<string>,
+    persistentAbortFields?: Set<string>,
+): ClassifiedGuards {
+    const guardFields = new Set<string>()
+    const lifecycleGuardFields = new Set<string>()
+    const scopedGuardFields = new Set<string>()
+    for (const f of stateFields) {
+        if (persistentAbortFields && isAbortRelatedName(f)) persistentAbortFields.add(f)
+        if (isGuardName(f) && isValidGuardField(f, initMap.get(f), mutatedFields, comparedWithLocal)) {
+            guardFields.add(f)
+            if (isLifecycleGuardName(f)) lifecycleGuardFields.add(f)
+            else scopedGuardFields.add(f)
+        }
+    }
+    return { guardFields, lifecycleGuardFields, scopedGuardFields }
+}
+
+function collectContainerCheckedGuards(
+    callables: readonly (AsyncCallable | SyncCallable)[],
+    kind: ContainerKind,
+    guardFields: ReadonlySet<string>,
+    lifecycleGuardFields: ReadonlySet<string>,
+    scopedGuardFields: ReadonlySet<string>,
+    persistentAbortFields: ReadonlySet<string>,
+): {
+    checkedLifecycleGuards: Set<string>
+    checkedScopedGuards: Set<string>
+    checkedPersistentAbort: boolean
+    hasAnyLocalAbortCheck: boolean
+} {
+    const checkedLifecycleGuards = new Set<string>()
+    const checkedScopedGuards = new Set<string>()
+    let checkedPersistentAbort = false
+    let hasAnyLocalAbortCheck = false
+    for (const fn of callables) {
+        const shadowed = kind === 'class' ? undefined : collectLocalShadowedNames(fn.node)
+        const res = collectCheckedGuardsInNode(fn.body, kind, guardFields, persistentAbortFields, shadowed)
+        for (const f of res.checkedFields) {
+            if (lifecycleGuardFields.has(f)) checkedLifecycleGuards.add(f)
+            else if (scopedGuardFields.has(f)) checkedScopedGuards.add(f)
+        }
+        if (res.checkedPersistentAbort) checkedPersistentAbort = true
+        if (res.checkedLocalAbort) hasAnyLocalAbortCheck = true
+    }
+    return { checkedLifecycleGuards, checkedScopedGuards, checkedPersistentAbort, hasAnyLocalAbortCheck }
+}
+
+function collectGuardHelperMethods(
+    syncCallables: readonly SyncCallable[],
+    kind: ContainerKind,
+    guardFields: ReadonlySet<string>,
+    scopedGuardFields: ReadonlySet<string>,
+    persistentAbortFields: ReadonlySet<string>,
+): { guardHelperMethods: Set<string>, guardHelperScopedFields: Map<string, Set<string>> } {
+    const guardHelperMethods = new Set<string>()
+    const guardHelperScopedFields = new Map<string, Set<string>>()
+    for (const fn of syncCallables) {
+        if ((kind === 'class' && fn.name === 'constructor') || TEARDOWN_METHOD_RE.test(stripLeadingSigil(fn.name))) continue
+        const shadowed = kind === 'class' ? undefined : collectLocalShadowedNames(fn.node)
+        const res = collectCheckedGuardsInNode(fn.body, kind, guardFields, persistentAbortFields, shadowed)
+        if ((res.checkedFields.size > 0 || res.checkedPersistentAbort || res.checkedLocalAbort) && isGuardHelperBody(fn.body)) {
+            guardHelperMethods.add(fn.name)
+            const helperScoped = new Set<string>()
+            for (const f of res.checkedFields) {
+                if (scopedGuardFields.has(f)) helperScoped.add(f)
+            }
+            if (helperScoped.size > 0) guardHelperScopedFields.set(fn.name, helperScoped)
+        }
+    }
+    return { guardHelperMethods, guardHelperScopedFields }
+}
+
+interface ClassMemberScanState {
+    stateFields: Set<string>
+    persistentAbortFields: Set<string>
+    propInits: Map<string, ts.Expression>
+    mutatedFields: Set<string>
+    comparedWithLocal: Set<string>
+    dateNowFields: Set<string>
+    awaitedPromiseFields: Set<string>
+    asyncCallables: AsyncCallable[]
+    syncCallables: SyncCallable[]
+}
+
+function isClassParamProperty(p: ts.ParameterDeclaration): boolean {
+    return ts.isIdentifier(p.name) && (
+        hasModifier(p, ts.SyntaxKind.PrivateKeyword)
+        || hasModifier(p, ts.SyntaxKind.ProtectedKeyword)
+        || hasModifier(p, ts.SyntaxKind.PublicKeyword)
+        || hasModifier(p, ts.SyntaxKind.ReadonlyKeyword)
+    )
+}
+
+function recordClassCallable(
+    name: string,
+    fnNode: ts.FunctionLikeDeclaration,
+    body: ts.Block | ts.Expression,
+    isPriv: boolean,
+    st: ClassMemberScanState,
+): void {
+    if (isAsyncFunction(fnNode)) {
+        st.asyncCallables.push({ name, node: fnNode, body, isPrivate: isPriv, wrappedInSerial: false })
+        return
+    }
+    st.syncCallables.push({ name, node: fnNode, body })
+    collectWrappedAsyncCallbacks(body, name, isPriv, st.asyncCallables)
+}
+
+function recordClassPropertyDecl(member: ts.PropertyDeclaration, st: ClassMemberScanState): void {
+    const name = getPropertyNameText(member.name)
+    if (!name) return
+    const init = member.initializer ? unwrapExpr(member.initializer) : undefined
+    if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+        const isPriv = hasModifier(member, ts.SyntaxKind.PrivateKeyword) || name.startsWith('_') || name.startsWith('#')
+        recordClassCallable(name, init, init.body, isPriv, st)
+        return
+    }
+    st.stateFields.add(name)
+    if (isAbortRelatedName(name) || isAbortTypeNode(member.type) || isAbortInitExpr(init)) {
+        st.persistentAbortFields.add(name)
+    }
+    if (init) {
+        st.propInits.set(name, init)
+        if (isDateNowCall(init)) st.dateNowFields.add(name)
+    }
+}
+
+function recordClassConstructorDecl(member: ts.ConstructorDeclaration, st: ClassMemberScanState): void {
+    for (const p of member.parameters) {
+        if (!isClassParamProperty(p) || !ts.isIdentifier(p.name)) continue
+        st.stateFields.add(p.name.text)
+        const pInit = p.initializer ? unwrapExpr(p.initializer) : undefined
+        if (isAbortRelatedName(p.name.text) || isAbortTypeNode(p.type) || isAbortInitExpr(pInit)) {
+            st.persistentAbortFields.add(p.name.text)
+        }
+    }
+    if (member.body) {
+        st.syncCallables.push({ name: 'constructor', node: member, body: member.body })
+    }
+}
+
+function collectClassMembers(cls: ts.ClassLikeDeclaration, st: ClassMemberScanState): void {
+    for (const member of cls.members) {
+        if (ts.isPropertyDeclaration(member)) {
+            recordClassPropertyDecl(member, st)
+        }
+        else if (ts.isConstructorDeclaration(member)) {
+            recordClassConstructorDecl(member, st)
+        }
+        else if (ts.isMethodDeclaration(member)) {
+            const name = getPropertyNameText(member.name)
+            if (!name || !member.body) continue
+            const isPriv = hasModifier(member, ts.SyntaxKind.PrivateKeyword) || name.startsWith('_') || name.startsWith('#')
+            recordClassCallable(name, member, member.body, isPriv, st)
+        }
+        else if ((ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) && member.body) {
+            const name = getPropertyNameText(member.name)
+            if (name) st.syncCallables.push({ name, node: member, body: member.body })
+        }
+    }
+}
+
+function scanClassMemberBody(cls: ts.ClassLikeDeclaration, st: ClassMemberScanState): void {
+    const walk = (n: ts.Node) => {
+        if (ts.isTypeNode(n)) return
+        if (n !== cls && ts.isClassLike(n)) return
+        if (ts.isBinaryExpression(n)) {
+            if (ASSIGN_OPS.has(n.operatorToken.kind)) {
+                const lhs = getThisPropertyName(n.left)
+                if (lhs) {
+                    st.stateFields.add(lhs)
+                    st.mutatedFields.add(lhs)
+                    if (n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+                        if (isDateNowCall(n.right)) st.dateNowFields.add(lhs)
+                        if (isAbortInitExpr(unwrapExpr(n.right))) st.persistentAbortFields.add(lhs)
+                    }
+                }
+            }
+            else if (EQUALITY_OPS.has(n.operatorToken.kind) || ORDERING_COMPARE_OPS.has(n.operatorToken.kind)) {
+                const lThis = getThisPropertyName(n.left)
+                const rThis = getThisPropertyName(n.right)
+                const l = unwrapExpr(n.left)
+                const r = unwrapExpr(n.right)
+                if (lThis && ts.isIdentifier(r)) st.comparedWithLocal.add(lThis)
+                if (rThis && ts.isIdentifier(l)) st.comparedWithLocal.add(rThis)
+            }
+        }
+        else if (ts.isAwaitExpression(n)) {
+            const awaitedProp = getThisPropertyName(n.expression)
+            if (awaitedProp) st.awaitedPromiseFields.add(awaitedProp)
+        }
+        else if (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) {
+            if (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) {
+                const prop = getThisPropertyName(n.operand)
+                if (prop) {
+                    st.stateFields.add(prop)
+                    st.mutatedFields.add(prop)
+                }
+            }
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(cls)
+}
+
+function buildClassContainer(cls: ts.ClassLikeDeclaration, fallbackName?: string): StatefulContainer {
+    const owner = cls.name?.text ?? fallbackName ?? '<anonymous-class>'
+    const st: ClassMemberScanState = {
+        stateFields: new Set(),
+        persistentAbortFields: new Set(),
+        propInits: new Map(),
+        mutatedFields: new Set(),
+        comparedWithLocal: new Set(),
+        dateNowFields: new Set(),
+        awaitedPromiseFields: new Set(),
+        asyncCallables: [],
+        syncCallables: [],
+    }
+    collectClassMembers(cls, st)
+    scanClassMemberBody(cls, st)
+
+    const { guardFields, lifecycleGuardFields, scopedGuardFields } = classifyGuardFields(
+        st.stateFields, st.propInits, st.mutatedFields, st.comparedWithLocal, st.persistentAbortFields,
+    )
+    const checked = collectContainerCheckedGuards(
+        [...st.asyncCallables, ...st.syncCallables],
+        'class',
+        guardFields,
+        lifecycleGuardFields,
+        scopedGuardFields,
+        st.persistentAbortFields,
+    )
+    const helpers = collectGuardHelperMethods(
+        st.syncCallables, 'class', guardFields, scopedGuardFields, st.persistentAbortFields,
+    )
+    const callerSerializedMethods = findCallerSerializedMethods(cls, st.asyncCallables)
+
+    return {
+        kind: 'class',
+        owner,
+        node: cls,
+        stateFields: st.stateFields,
+        guardFields,
+        lifecycleGuardFields,
+        scopedGuardFields,
+        persistentAbortFields: st.persistentAbortFields,
+        checkedLifecycleGuards: checked.checkedLifecycleGuards,
+        checkedScopedGuards: checked.checkedScopedGuards,
+        checkedPersistentAbort: checked.checkedPersistentAbort,
+        hasLifecycleGuard: checked.checkedLifecycleGuards.size > 0 || checked.checkedPersistentAbort,
+        guardHelperMethods: helpers.guardHelperMethods,
+        guardHelperScopedFields: helpers.guardHelperScopedFields,
+        asyncCallables: st.asyncCallables,
+        syncCallables: st.syncCallables,
+        dateNowFields: st.dateNowFields,
+        awaitedPromiseFields: st.awaitedPromiseFields,
+        callerSerializedMethods,
+    }
+}
+
 function collectClassContainers(sf: ts.SourceFile): StatefulContainer[] {
     const containers: StatefulContainer[] = []
-
-    const visitClass = (cls: ts.ClassLikeDeclaration, fallbackName?: string) => {
-        const owner = cls.name?.text ?? fallbackName ?? '<anonymous-class>'
-        const stateFields = new Set<string>()
-        const persistentAbortFields = new Set<string>()
-        const propInits = new Map<string, ts.Expression>()
-        const mutatedFields = new Set<string>()
-        const comparedWithLocal = new Set<string>()
-        const dateNowFields = new Set<string>()
-        const awaitedPromiseFields = new Set<string>()
-        const asyncCallables: AsyncCallable[] = []
-        const syncCallables: SyncCallable[] = []
-
-        // Collect declared properties and methods
-        for (const member of cls.members) {
-            if (ts.isPropertyDeclaration(member)) {
-                const name = getPropertyNameText(member.name)
-                if (!name) continue
-                const init = member.initializer ? unwrapExpr(member.initializer) : undefined
-                if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
-                    const isPriv = hasModifier(member, ts.SyntaxKind.PrivateKeyword) || name.startsWith('_') || name.startsWith('#')
-                    if (isAsyncFunction(init)) {
-                        asyncCallables.push({ name, node: init, body: init.body, isPrivate: isPriv, wrappedInSerial: false })
-                    }
-                    else {
-                        syncCallables.push({ name, node: init, body: init.body })
-                        collectWrappedAsyncCallbacks(init.body, name, isPriv, asyncCallables)
-                    }
-                }
-                else {
-                    stateFields.add(name)
-                    if (isAbortRelatedName(name) || isAbortTypeNode(member.type) || isAbortInitExpr(init)) {
-                        persistentAbortFields.add(name)
-                    }
-                    if (init) {
-                        propInits.set(name, init)
-                        if (isDateNowCall(init)) dateNowFields.add(name)
-                    }
-                }
-            }
-            else if (ts.isConstructorDeclaration(member)) {
-                for (const p of member.parameters) {
-                    if (
-                        ts.isIdentifier(p.name)
-                        && (
-                            hasModifier(p, ts.SyntaxKind.PrivateKeyword)
-                            || hasModifier(p, ts.SyntaxKind.ProtectedKeyword)
-                            || hasModifier(p, ts.SyntaxKind.PublicKeyword)
-                            || hasModifier(p, ts.SyntaxKind.ReadonlyKeyword)
-                        )
-                    ) {
-                        stateFields.add(p.name.text)
-                        const pInit = p.initializer ? unwrapExpr(p.initializer) : undefined
-                        if (isAbortRelatedName(p.name.text) || isAbortTypeNode(p.type) || isAbortInitExpr(pInit)) {
-                            persistentAbortFields.add(p.name.text)
-                        }
-                    }
-                }
-                if (member.body) {
-                    syncCallables.push({ name: 'constructor', node: member, body: member.body })
-                }
-            }
-            else if (ts.isMethodDeclaration(member)) {
-                const name = getPropertyNameText(member.name)
-                if (!name || !member.body) continue
-                const isPriv = hasModifier(member, ts.SyntaxKind.PrivateKeyword) || name.startsWith('_') || name.startsWith('#')
-                if (isAsyncFunction(member)) {
-                    asyncCallables.push({ name, node: member, body: member.body, isPrivate: isPriv, wrappedInSerial: false })
-                }
-                else {
-                    syncCallables.push({ name, node: member, body: member.body })
-                    collectWrappedAsyncCallbacks(member.body, name, isPriv, asyncCallables)
-                }
-            }
-            else if (ts.isGetAccessorDeclaration(member) && member.body) {
-                const name = getPropertyNameText(member.name)
-                if (name) syncCallables.push({ name, node: member, body: member.body })
-            }
-            else if (ts.isSetAccessorDeclaration(member) && member.body) {
-                const name = getPropertyNameText(member.name)
-                if (name) syncCallables.push({ name, node: member, body: member.body })
-            }
-        }
-
-        // Scan all class members for `this.<field>` assignments, increments, Date.now() assignments, and local comparisons
-        const scanMemberBody = (root: ts.Node) => {
-            const walk = (n: ts.Node) => {
-                if (ts.isTypeNode(n)) return
-                if (n !== cls && ts.isClassLike(n)) return
-                if (ts.isBinaryExpression(n)) {
-                    if (ASSIGN_OPS.has(n.operatorToken.kind)) {
-                        const lhs = getThisPropertyName(n.left)
-                        if (lhs) {
-                            stateFields.add(lhs)
-                            mutatedFields.add(lhs)
-                            if (n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-                                if (isDateNowCall(n.right)) {
-                                    dateNowFields.add(lhs)
-                                }
-                                if (isAbortInitExpr(unwrapExpr(n.right))) {
-                                    persistentAbortFields.add(lhs)
-                                }
-                            }
-                        }
-                    }
-                    else if (EQUALITY_OPS.has(n.operatorToken.kind) || ORDERING_COMPARE_OPS.has(n.operatorToken.kind)) {
-                        const lThis = getThisPropertyName(n.left)
-                        const rThis = getThisPropertyName(n.right)
-                        const l = unwrapExpr(n.left)
-                        const r = unwrapExpr(n.right)
-                        if (lThis && ts.isIdentifier(r)) comparedWithLocal.add(lThis)
-                        if (rThis && ts.isIdentifier(l)) comparedWithLocal.add(rThis)
-                    }
-                }
-                else if (ts.isAwaitExpression(n)) {
-                    const awaitedProp = getThisPropertyName(n.expression)
-                    if (awaitedProp) awaitedPromiseFields.add(awaitedProp)
-                }
-                else if (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) {
-                    if (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) {
-                        const prop = getThisPropertyName(n.operand)
-                        if (prop) {
-                            stateFields.add(prop)
-                            mutatedFields.add(prop)
-                        }
-                    }
-                }
-                ts.forEachChild(n, walk)
-            }
-            walk(root)
-        }
-        scanMemberBody(cls)
-
-        // Identify valid guard fields (split into container-wide lifecycle vs scoped epoch/seq)
-        const guardFields = new Set<string>()
-        const lifecycleGuardFields = new Set<string>()
-        const scopedGuardFields = new Set<string>()
-        for (const f of stateFields) {
-            if (isAbortRelatedName(f)) persistentAbortFields.add(f)
-            if (isGuardName(f) && isValidGuardField(f, propInits.get(f), mutatedFields, comparedWithLocal)) {
-                guardFields.add(f)
-                if (isLifecycleGuardName(f)) lifecycleGuardFields.add(f)
-                else scopedGuardFields.add(f)
-            }
-        }
-
-        // Detect which guards are actually checked in conditionals across the class
-        const checkedLifecycleGuards = new Set<string>()
-        const checkedScopedGuards = new Set<string>()
-        let checkedPersistentAbort = false
-        for (const m of [...asyncCallables, ...syncCallables]) {
-            const res = collectCheckedGuardsInNode(m.body, 'class', guardFields, persistentAbortFields)
-            for (const f of res.checkedFields) {
-                if (lifecycleGuardFields.has(f)) checkedLifecycleGuards.add(f)
-                else if (scopedGuardFields.has(f)) checkedScopedGuards.add(f)
-            }
-            if (res.checkedPersistentAbort) checkedPersistentAbort = true
-        }
-
-        // Detect guard helper methods/getters (sync methods/getters that check/return a guard field or `.aborted`)
-        const guardHelperMethods = new Set<string>()
-        const guardHelperScopedFields = new Map<string, Set<string>>()
-        for (const m of syncCallables) {
-            if (m.name === 'constructor' || TEARDOWN_METHOD_RE.test(stripLeadingSigil(m.name))) continue
-            const res = collectCheckedGuardsInNode(m.body, 'class', guardFields, persistentAbortFields)
-            if (res.checkedFields.size > 0 || res.checkedPersistentAbort || res.checkedLocalAbort) {
-                // Only treat as a guard helper if the method is short/predicative (returns boolean or throws)
-                if (isGuardHelperBody(m.body)) {
-                    guardHelperMethods.add(m.name)
-                    const helperScoped = new Set<string>()
-                    for (const f of res.checkedFields) {
-                        if (scopedGuardFields.has(f)) helperScoped.add(f)
-                    }
-                    if (helperScoped.size > 0) guardHelperScopedFields.set(m.name, helperScoped)
-                }
-            }
-        }
-
-        // Detect private/`_`-prefixed async methods that are exclusively called inside a serialization wrapper
-        const callerSerializedMethods = findCallerSerializedMethods(cls, asyncCallables)
-
-        containers.push({
-            kind: 'class',
-            owner,
-            node: cls,
-            stateFields,
-            guardFields,
-            lifecycleGuardFields,
-            scopedGuardFields,
-            persistentAbortFields,
-            checkedLifecycleGuards,
-            checkedScopedGuards,
-            checkedPersistentAbort,
-            hasLifecycleGuard: checkedLifecycleGuards.size > 0 || checkedPersistentAbort,
-            guardHelperMethods,
-            guardHelperScopedFields,
-            asyncCallables,
-            syncCallables,
-            dateNowFields,
-            awaitedPromiseFields,
-            callerSerializedMethods,
-        })
-    }
-
     const walk = (n: ts.Node) => {
         if (ts.isClassDeclaration(n)) {
-            visitClass(n)
+            containers.push(buildClassContainer(n))
             return
         }
         if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
             const u = unwrapExpr(n.initializer)
             if (ts.isClassExpression(u)) {
-                visitClass(u, n.name.text)
+                containers.push(buildClassContainer(u, n.name.text))
                 return
             }
         }
@@ -1373,174 +1423,262 @@ function findCallerSerializedMethods(cls: ts.ClassLikeDeclaration, asyncCallable
     return result
 }
 
-/** Extracts a module-level stateful controller (top-level `let`/mutable collection vars + functions). */
-function collectModuleContainer(file: string, sf: ts.SourceFile): StatefulContainer | null {
-    const stateFields = new Set<string>()
-    const persistentAbortFields = new Set<string>()
-    const varInits = new Map<string, ts.Expression>()
-    const mutatedFields = new Set<string>()
-    const comparedWithLocal = new Set<string>()
-    const dateNowFields = new Set<string>()
-    const asyncCallables: AsyncCallable[] = []
-    const syncCallables: SyncCallable[] = []
+interface ScopeDeclScanState {
+    stateFields: Set<string>
+    persistentAbortFields: Set<string>
+    varInits: Map<string, ts.Expression>
+    mutatedFields: Set<string>
+    comparedWithLocal: Set<string>
+    dateNowFields: Set<string>
+    asyncCallables: AsyncCallable[]
+    syncCallables: SyncCallable[]
+}
 
-    for (const stmt of sf.statements) {
+function collectReturnedObjectCallables(
+    expr: ts.Expression,
+    asyncCallables: AsyncCallable[],
+    syncCallables: SyncCallable[],
+): void {
+    const retExpr = unwrapExpr(expr)
+    if (!ts.isObjectLiteralExpression(retExpr)) return
+    for (const prop of retExpr.properties) {
+        if (ts.isMethodDeclaration(prop) && prop.body) {
+            const name = getPropertyNameText(prop.name)
+            if (!name) continue
+            if (isAsyncFunction(prop)) {
+                asyncCallables.push({ name, node: prop, body: prop.body, isPrivate: false, wrappedInSerial: false })
+            }
+            else {
+                syncCallables.push({ name, node: prop, body: prop.body })
+            }
+        }
+        else if (ts.isPropertyAssignment(prop)) {
+            const name = getPropertyNameText(prop.name)
+            const init = unwrapExpr(prop.initializer)
+            if (!name) continue
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                if (isAsyncFunction(init)) {
+                    asyncCallables.push({ name, node: init, body: init.body, isPrivate: false, wrappedInSerial: false })
+                }
+                else {
+                    syncCallables.push({ name, node: init, body: init.body })
+                }
+            }
+        }
+    }
+}
+
+function recordScopeVarDecl(decl: ts.VariableDeclaration, isConst: boolean, st: ScopeDeclScanState): void {
+    if (!ts.isIdentifier(decl.name)) return
+    const name = decl.name.text
+    const init = decl.initializer ? unwrapExpr(decl.initializer) : undefined
+    if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+        if (isAsyncFunction(init)) {
+            st.asyncCallables.push({ name, node: init, body: init.body, isPrivate: false, wrappedInSerial: false })
+        }
+        else {
+            st.syncCallables.push({ name, node: init, body: init.body })
+        }
+        return
+    }
+    if (isAbortInitExpr(init) || isAbortTypeNode(decl.type) || (!isConst && isAbortRelatedName(name))) {
+        st.persistentAbortFields.add(name)
+    }
+    const isMutableCollection = init && (
+        (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && (init.expression.text === 'Map' || init.expression.text === 'Set'))
+        || ts.isArrayLiteralExpression(init)
+    )
+    if (!isConst || isMutableCollection) {
+        st.stateFields.add(name)
+        if (init) {
+            st.varInits.set(name, init)
+            if (isDateNowCall(init)) st.dateNowFields.add(name)
+        }
+    }
+}
+
+function collectScopeStatements(
+    statements: ts.NodeArray<ts.Statement>,
+    includeReturnedObjectMethods: boolean,
+): ScopeDeclScanState {
+    const st: ScopeDeclScanState = {
+        stateFields: new Set(),
+        persistentAbortFields: new Set(),
+        varInits: new Map(),
+        mutatedFields: new Set(),
+        comparedWithLocal: new Set(),
+        dateNowFields: new Set(),
+        asyncCallables: [],
+        syncCallables: [],
+    }
+    for (const stmt of statements) {
         if (ts.isVariableStatement(stmt)) {
             const isConst = Boolean(stmt.declarationList.flags & ts.NodeFlags.Const)
             for (const decl of stmt.declarationList.declarations) {
-                if (!ts.isIdentifier(decl.name)) continue
-                const name = decl.name.text
-                const init = decl.initializer ? unwrapExpr(decl.initializer) : undefined
-                if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
-                    if (isAsyncFunction(init)) {
-                        asyncCallables.push({ name, node: init, body: init.body, isPrivate: false, wrappedInSerial: false })
-                    }
-                    else {
-                        syncCallables.push({ name, node: init, body: init.body })
-                    }
-                    continue
-                }
-                if (isAbortInitExpr(init) || isAbortTypeNode(decl.type) || (!isConst && isAbortRelatedName(name))) {
-                    persistentAbortFields.add(name)
-                }
-                // Mutable `let` variable or mutable collection (`new Map()`, `new Set()`, `[]`)
-                const isMutableCollection = init && (
-                    (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && (init.expression.text === 'Map' || init.expression.text === 'Set'))
-                    || ts.isArrayLiteralExpression(init)
-                )
-                if (!isConst || isMutableCollection) {
-                    stateFields.add(name)
-                    if (init) {
-                        varInits.set(name, init)
-                        if (isDateNowCall(init)) dateNowFields.add(name)
-                    }
-                }
+                recordScopeVarDecl(decl, isConst, st)
             }
         }
         else if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
             const name = stmt.name.text
             if (isAsyncFunction(stmt)) {
-                asyncCallables.push({ name, node: stmt, body: stmt.body, isPrivate: false, wrappedInSerial: false })
+                st.asyncCallables.push({ name, node: stmt, body: stmt.body, isPrivate: false, wrappedInSerial: false })
             }
             else {
-                syncCallables.push({ name, node: stmt, body: stmt.body })
+                st.syncCallables.push({ name, node: stmt, body: stmt.body })
             }
         }
+        else if (includeReturnedObjectMethods && ts.isReturnStatement(stmt) && stmt.expression) {
+            collectReturnedObjectCallables(stmt.expression, st.asyncCallables, st.syncCallables)
+        }
     }
+    return st
+}
 
-    if (stateFields.size === 0 || asyncCallables.length === 0) return null
-
-    // Scan top-level functions for writes & comparisons on module-level vars
-    for (const fn of [...asyncCallables, ...syncCallables]) {
+function scanScopeVarMutations(st: ScopeDeclScanState): void {
+    for (const fn of [...st.asyncCallables, ...st.syncCallables]) {
         const shadowed = collectLocalShadowedNames(fn.node)
         walkSameFunction(fn.body, (n) => {
             if (ts.isBinaryExpression(n)) {
                 if (ASSIGN_OPS.has(n.operatorToken.kind)) {
                     const lhs = unwrapExpr(n.left)
-                    if (ts.isIdentifier(lhs) && stateFields.has(lhs.text) && !shadowed.has(lhs.text)) {
-                        mutatedFields.add(lhs.text)
+                    if (ts.isIdentifier(lhs) && st.stateFields.has(lhs.text) && !shadowed.has(lhs.text)) {
+                        st.mutatedFields.add(lhs.text)
                         if (n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-                            if (isDateNowCall(n.right)) {
-                                dateNowFields.add(lhs.text)
-                            }
-                            if (isAbortInitExpr(unwrapExpr(n.right))) {
-                                persistentAbortFields.add(lhs.text)
-                            }
+                            if (isDateNowCall(n.right)) st.dateNowFields.add(lhs.text)
+                            if (isAbortInitExpr(unwrapExpr(n.right))) st.persistentAbortFields.add(lhs.text)
                         }
                     }
                 }
                 else if (EQUALITY_OPS.has(n.operatorToken.kind) || ORDERING_COMPARE_OPS.has(n.operatorToken.kind)) {
                     const l = unwrapExpr(n.left)
                     const r = unwrapExpr(n.right)
-                    if (ts.isIdentifier(l) && stateFields.has(l.text) && !shadowed.has(l.text) && ts.isIdentifier(r)) {
-                        comparedWithLocal.add(l.text)
+                    if (ts.isIdentifier(l) && st.stateFields.has(l.text) && !shadowed.has(l.text) && ts.isIdentifier(r)) {
+                        st.comparedWithLocal.add(l.text)
                     }
-                    if (ts.isIdentifier(r) && stateFields.has(r.text) && !shadowed.has(r.text) && ts.isIdentifier(l)) {
-                        comparedWithLocal.add(r.text)
+                    if (ts.isIdentifier(r) && st.stateFields.has(r.text) && !shadowed.has(r.text) && ts.isIdentifier(l)) {
+                        st.comparedWithLocal.add(r.text)
                     }
                 }
             }
             else if (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) {
                 if (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) {
                     const op = unwrapExpr(n.operand)
-                    if (ts.isIdentifier(op) && stateFields.has(op.text) && !shadowed.has(op.text)) {
-                        mutatedFields.add(op.text)
+                    if (ts.isIdentifier(op) && st.stateFields.has(op.text) && !shadowed.has(op.text)) {
+                        st.mutatedFields.add(op.text)
                     }
                 }
             }
         })
     }
+}
 
-    const guardFields = new Set<string>()
-    const lifecycleGuardFields = new Set<string>()
-    const scopedGuardFields = new Set<string>()
-    for (const f of stateFields) {
-        if (isGuardName(f) && isValidGuardField(f, varInits.get(f), mutatedFields, comparedWithLocal)) {
-            guardFields.add(f)
-            if (isLifecycleGuardName(f)) lifecycleGuardFields.add(f)
-            else scopedGuardFields.add(f)
-        }
-    }
+/** Extracts a module-level stateful controller (top-level `let`/mutable collection vars + functions). */
+function collectModuleContainer(file: string, sf: ts.SourceFile): StatefulContainer | null {
+    const st = collectScopeStatements(sf.statements, false)
+    if (st.stateFields.size === 0 || st.asyncCallables.length === 0) return null
 
-    const checkedLifecycleGuards = new Set<string>()
-    const checkedScopedGuards = new Set<string>()
-    let checkedPersistentAbort = false
-    let hasAnyLocalAbortCheck = false
-    for (const fn of [...asyncCallables, ...syncCallables]) {
-        const shadowed = collectLocalShadowedNames(fn.node)
-        const res = collectCheckedGuardsInNode(fn.body, 'module', guardFields, persistentAbortFields, shadowed)
-        for (const f of res.checkedFields) {
-            if (lifecycleGuardFields.has(f)) checkedLifecycleGuards.add(f)
-            else if (scopedGuardFields.has(f)) checkedScopedGuards.add(f)
-        }
-        if (res.checkedPersistentAbort) checkedPersistentAbort = true
-        if (res.checkedLocalAbort) hasAnyLocalAbortCheck = true
-    }
+    scanScopeVarMutations(st)
 
+    const { guardFields, lifecycleGuardFields, scopedGuardFields } = classifyGuardFields(
+        st.stateFields, st.varInits, st.mutatedFields, st.comparedWithLocal,
+    )
+    const checked = collectContainerCheckedGuards(
+        [...st.asyncCallables, ...st.syncCallables],
+        'module',
+        guardFields,
+        lifecycleGuardFields,
+        scopedGuardFields,
+        st.persistentAbortFields,
+    )
     if (
-        checkedLifecycleGuards.size === 0
-        && checkedScopedGuards.size === 0
+        checked.checkedLifecycleGuards.size === 0
+        && checked.checkedScopedGuards.size === 0
         && scopedGuardFields.size === 0
-        && !checkedPersistentAbort
-        && !hasAnyLocalAbortCheck
+        && !checked.checkedPersistentAbort
+        && !checked.hasAnyLocalAbortCheck
     ) {
         return null
     }
 
-    const guardHelperMethods = new Set<string>()
-    const guardHelperScopedFields = new Map<string, Set<string>>()
-    for (const fn of syncCallables) {
-        if (TEARDOWN_METHOD_RE.test(stripLeadingSigil(fn.name))) continue
-        const shadowed = collectLocalShadowedNames(fn.node)
-        const res = collectCheckedGuardsInNode(fn.body, 'module', guardFields, persistentAbortFields, shadowed)
-        if ((res.checkedFields.size > 0 || res.checkedPersistentAbort || res.checkedLocalAbort) && isGuardHelperBody(fn.body)) {
-            guardHelperMethods.add(fn.name)
-            const helperScoped = new Set<string>()
-            for (const f of res.checkedFields) {
-                if (scopedGuardFields.has(f)) helperScoped.add(f)
-            }
-            if (helperScoped.size > 0) guardHelperScopedFields.set(fn.name, helperScoped)
-        }
-    }
+    const helpers = collectGuardHelperMethods(
+        st.syncCallables, 'module', guardFields, scopedGuardFields, st.persistentAbortFields,
+    )
 
     return {
         kind: 'module',
         owner: path.posix.basename(file),
         node: sf,
-        stateFields,
+        stateFields: st.stateFields,
         guardFields,
         lifecycleGuardFields,
         scopedGuardFields,
-        persistentAbortFields,
-        checkedLifecycleGuards,
-        checkedScopedGuards,
-        checkedPersistentAbort,
-        hasLifecycleGuard: checkedLifecycleGuards.size > 0 || checkedPersistentAbort,
-        guardHelperMethods,
-        guardHelperScopedFields,
-        asyncCallables,
-        syncCallables,
-        dateNowFields,
+        persistentAbortFields: st.persistentAbortFields,
+        checkedLifecycleGuards: checked.checkedLifecycleGuards,
+        checkedScopedGuards: checked.checkedScopedGuards,
+        checkedPersistentAbort: checked.checkedPersistentAbort,
+        hasLifecycleGuard: checked.checkedLifecycleGuards.size > 0 || checked.checkedPersistentAbort,
+        guardHelperMethods: helpers.guardHelperMethods,
+        guardHelperScopedFields: helpers.guardHelperScopedFields,
+        asyncCallables: st.asyncCallables,
+        syncCallables: st.syncCallables,
+        dateNowFields: st.dateNowFields,
+        awaitedPromiseFields: new Set(),
+        callerSerializedMethods: new Set(),
+    }
+}
+
+function buildClosureContainer(factoryName: string, body: ts.Block): StatefulContainer | null {
+    const st = collectScopeStatements(body.statements, true)
+    // Must look like a multi-method stateful controller (not a single standalone helper function)
+    if (st.stateFields.size === 0 || st.asyncCallables.length === 0) return null
+    if (st.asyncCallables.length + st.syncCallables.length < 2) return null
+
+    scanScopeVarMutations(st)
+
+    const { guardFields, lifecycleGuardFields, scopedGuardFields } = classifyGuardFields(
+        st.stateFields, st.varInits, st.mutatedFields, st.comparedWithLocal,
+    )
+    if (guardFields.size === 0 && st.persistentAbortFields.size === 0) return null
+
+    const checked = collectContainerCheckedGuards(
+        [...st.asyncCallables, ...st.syncCallables],
+        'closure',
+        guardFields,
+        lifecycleGuardFields,
+        scopedGuardFields,
+        st.persistentAbortFields,
+    )
+    if (
+        checked.checkedLifecycleGuards.size === 0
+        && checked.checkedScopedGuards.size === 0
+        && scopedGuardFields.size === 0
+        && !checked.checkedPersistentAbort
+    ) {
+        return null
+    }
+
+    const helpers = collectGuardHelperMethods(
+        st.syncCallables, 'closure', guardFields, scopedGuardFields, st.persistentAbortFields,
+    )
+
+    return {
+        kind: 'closure',
+        owner: factoryName,
+        node: body,
+        stateFields: st.stateFields,
+        guardFields,
+        lifecycleGuardFields,
+        scopedGuardFields,
+        persistentAbortFields: st.persistentAbortFields,
+        checkedLifecycleGuards: checked.checkedLifecycleGuards,
+        checkedScopedGuards: checked.checkedScopedGuards,
+        checkedPersistentAbort: checked.checkedPersistentAbort,
+        hasLifecycleGuard: checked.checkedLifecycleGuards.size > 0 || checked.checkedPersistentAbort,
+        guardHelperMethods: helpers.guardHelperMethods,
+        guardHelperScopedFields: helpers.guardHelperScopedFields,
+        asyncCallables: st.asyncCallables,
+        syncCallables: st.syncCallables,
+        dateNowFields: st.dateNowFields,
         awaitedPromiseFields: new Set(),
         callerSerializedMethods: new Set(),
     }
@@ -1551,227 +1689,22 @@ function collectModuleContainer(file: string, sf: ts.SourceFile): StatefulContai
  */
 function collectClosureControllers(sf: ts.SourceFile): StatefulContainer[] {
     const controllers: StatefulContainer[] = []
-
-    const inspectFactory = (factoryName: string, body: ts.Block) => {
-        const stateFields = new Set<string>()
-        const persistentAbortFields = new Set<string>()
-        const varInits = new Map<string, ts.Expression>()
-        const mutatedFields = new Set<string>()
-        const comparedWithLocal = new Set<string>()
-        const dateNowFields = new Set<string>()
-        const awaitedPromiseFields = new Set<string>()
-        const asyncCallables: AsyncCallable[] = []
-        const syncCallables: SyncCallable[] = []
-
-        for (const stmt of body.statements) {
-            if (ts.isVariableStatement(stmt)) {
-                const isConst = Boolean(stmt.declarationList.flags & ts.NodeFlags.Const)
-                for (const decl of stmt.declarationList.declarations) {
-                    if (!ts.isIdentifier(decl.name)) continue
-                    const name = decl.name.text
-                    const init = decl.initializer ? unwrapExpr(decl.initializer) : undefined
-                    if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
-                        if (isAsyncFunction(init)) {
-                            asyncCallables.push({ name, node: init, body: init.body, isPrivate: false, wrappedInSerial: false })
-                        }
-                        else {
-                            syncCallables.push({ name, node: init, body: init.body })
-                        }
-                        continue
-                    }
-                    if (isAbortInitExpr(init) || isAbortTypeNode(decl.type) || (!isConst && isAbortRelatedName(name))) {
-                        persistentAbortFields.add(name)
-                    }
-                    const isMutableCollection = init && (
-                        (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && (init.expression.text === 'Map' || init.expression.text === 'Set'))
-                        || ts.isArrayLiteralExpression(init)
-                    )
-                    if (!isConst || isMutableCollection) {
-                        stateFields.add(name)
-                        if (init) {
-                            varInits.set(name, init)
-                            if (isDateNowCall(init)) dateNowFields.add(name)
-                        }
-                    }
-                }
-            }
-            else if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-                const name = stmt.name.text
-                if (isAsyncFunction(stmt)) {
-                    asyncCallables.push({ name, node: stmt, body: stmt.body, isPrivate: false, wrappedInSerial: false })
-                }
-                else {
-                    syncCallables.push({ name, node: stmt, body: stmt.body })
-                }
-            }
-            else if (ts.isReturnStatement(stmt) && stmt.expression) {
-                // Collect methods defined directly inside `return { async load() {}, dispose() {} }`
-                const retExpr = unwrapExpr(stmt.expression)
-                if (ts.isObjectLiteralExpression(retExpr)) {
-                    for (const prop of retExpr.properties) {
-                        if (ts.isMethodDeclaration(prop) && prop.body) {
-                            const name = getPropertyNameText(prop.name)
-                            if (!name) continue
-                            if (isAsyncFunction(prop)) {
-                                asyncCallables.push({ name, node: prop, body: prop.body, isPrivate: false, wrappedInSerial: false })
-                            }
-                            else {
-                                syncCallables.push({ name, node: prop, body: prop.body })
-                            }
-                        }
-                        else if (ts.isPropertyAssignment(prop)) {
-                            const name = getPropertyNameText(prop.name)
-                            const init = unwrapExpr(prop.initializer)
-                            if (!name) continue
-                            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-                                if (isAsyncFunction(init)) {
-                                    asyncCallables.push({ name, node: init, body: init.body, isPrivate: false, wrappedInSerial: false })
-                                }
-                                else {
-                                    syncCallables.push({ name, node: init, body: init.body })
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Must look like a multi-method stateful controller (not a single standalone helper function)
-        if (stateFields.size === 0 || asyncCallables.length === 0) return
-        if (asyncCallables.length + syncCallables.length < 2) return
-
-        for (const fn of [...asyncCallables, ...syncCallables]) {
-            const shadowed = collectLocalShadowedNames(fn.node)
-            walkSameFunction(fn.body, (n) => {
-                if (ts.isBinaryExpression(n)) {
-                    if (ASSIGN_OPS.has(n.operatorToken.kind)) {
-                        const lhs = unwrapExpr(n.left)
-                        if (ts.isIdentifier(lhs) && stateFields.has(lhs.text) && !shadowed.has(lhs.text)) {
-                            mutatedFields.add(lhs.text)
-                            if (n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-                                if (isDateNowCall(n.right)) {
-                                    dateNowFields.add(lhs.text)
-                                }
-                                if (isAbortInitExpr(unwrapExpr(n.right))) {
-                                    persistentAbortFields.add(lhs.text)
-                                }
-                            }
-                        }
-                    }
-                    else if (EQUALITY_OPS.has(n.operatorToken.kind) || ORDERING_COMPARE_OPS.has(n.operatorToken.kind)) {
-                        const l = unwrapExpr(n.left)
-                        const r = unwrapExpr(n.right)
-                        if (ts.isIdentifier(l) && stateFields.has(l.text) && !shadowed.has(l.text) && ts.isIdentifier(r)) {
-                            comparedWithLocal.add(l.text)
-                        }
-                        if (ts.isIdentifier(r) && stateFields.has(r.text) && !shadowed.has(r.text) && ts.isIdentifier(l)) {
-                            comparedWithLocal.add(r.text)
-                        }
-                    }
-                }
-                else if (ts.isAwaitExpression(n)) {
-                    const awaitedProp = getThisPropertyName(n.expression)
-                    if (awaitedProp) awaitedPromiseFields.add(awaitedProp)
-                }
-                else if (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) {
-                    if (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) {
-                        const op = unwrapExpr(n.operand)
-                        if (ts.isIdentifier(op) && stateFields.has(op.text) && !shadowed.has(op.text)) {
-                            mutatedFields.add(op.text)
-                        }
-                    }
-                }
-            })
-        }
-
-        const guardFields = new Set<string>()
-        const lifecycleGuardFields = new Set<string>()
-        const scopedGuardFields = new Set<string>()
-        for (const f of stateFields) {
-            if (isGuardName(f) && isValidGuardField(f, varInits.get(f), mutatedFields, comparedWithLocal)) {
-                guardFields.add(f)
-                if (isLifecycleGuardName(f)) lifecycleGuardFields.add(f)
-                else scopedGuardFields.add(f)
-            }
-        }
-        if (guardFields.size === 0 && persistentAbortFields.size === 0) return
-
-        const checkedLifecycleGuards = new Set<string>()
-        const checkedScopedGuards = new Set<string>()
-        let checkedPersistentAbort = false
-        for (const fn of [...asyncCallables, ...syncCallables]) {
-            const shadowed = collectLocalShadowedNames(fn.node)
-            const res = collectCheckedGuardsInNode(fn.body, 'closure', guardFields, persistentAbortFields, shadowed)
-            for (const f of res.checkedFields) {
-                if (lifecycleGuardFields.has(f)) checkedLifecycleGuards.add(f)
-                else if (scopedGuardFields.has(f)) checkedScopedGuards.add(f)
-            }
-            if (res.checkedPersistentAbort) checkedPersistentAbort = true
-        }
-        if (
-            checkedLifecycleGuards.size === 0
-            && checkedScopedGuards.size === 0
-            && scopedGuardFields.size === 0
-            && !checkedPersistentAbort
-        ) {
-            return
-        }
-
-        const guardHelperMethods = new Set<string>()
-        const guardHelperScopedFields = new Map<string, Set<string>>()
-        for (const fn of syncCallables) {
-            if (TEARDOWN_METHOD_RE.test(stripLeadingSigil(fn.name))) continue
-            const shadowed = collectLocalShadowedNames(fn.node)
-            const res = collectCheckedGuardsInNode(fn.body, 'closure', guardFields, persistentAbortFields, shadowed)
-            if ((res.checkedFields.size > 0 || res.checkedPersistentAbort || res.checkedLocalAbort) && isGuardHelperBody(fn.body)) {
-                guardHelperMethods.add(fn.name)
-                const helperScoped = new Set<string>()
-                for (const f of res.checkedFields) {
-                    if (scopedGuardFields.has(f)) helperScoped.add(f)
-                }
-                if (helperScoped.size > 0) guardHelperScopedFields.set(fn.name, helperScoped)
-            }
-        }
-
-        controllers.push({
-            kind: 'closure',
-            owner: factoryName,
-            node: body,
-            stateFields,
-            guardFields,
-            lifecycleGuardFields,
-            scopedGuardFields,
-            persistentAbortFields,
-            checkedLifecycleGuards,
-            checkedScopedGuards,
-            checkedPersistentAbort,
-            hasLifecycleGuard: checkedLifecycleGuards.size > 0 || checkedPersistentAbort,
-            guardHelperMethods,
-            guardHelperScopedFields,
-            asyncCallables,
-            syncCallables,
-            dateNowFields,
-            awaitedPromiseFields: new Set(),
-            callerSerializedMethods: new Set(),
-        })
-    }
-
     for (const stmt of sf.statements) {
         if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && !isAsyncFunction(stmt)) {
-            inspectFactory(stmt.name.text, stmt.body)
+            const c = buildClosureContainer(stmt.name.text, stmt.body)
+            if (c) controllers.push(c)
         }
         else if (ts.isVariableStatement(stmt)) {
             for (const decl of stmt.declarationList.declarations) {
                 if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
                 const init = unwrapExpr(decl.initializer)
                 if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && !isAsyncFunction(init) && ts.isBlock(init.body)) {
-                    inspectFactory(decl.name.text, init.body)
+                    const c = buildClosureContainer(decl.name.text, init.body)
+                    if (c) controllers.push(c)
                 }
             }
         }
     }
-
     return controllers
 }
 
@@ -2012,6 +1945,413 @@ function findEngagedScopedGuards(
     return engaged
 }
 
+interface StaleWriteWalker {
+    sf: ts.SourceFile
+    container: StatefulContainer
+    shadowedLocals?: ReadonlySet<string>
+    guardCtx: (state: FlowState, ignoreAwaitCount?: boolean) => GuardExprContext
+    recordWrite: (state: FlowState, node: ts.Node, field: string, rhs?: ts.Expression, isCollectionMutator?: boolean) => void
+    evalExpr: (expr: ts.Expression, state: FlowState) => void
+    walkStmt: (stmt: ts.Statement, inState: FlowState) => { state: FlowState, terminated: boolean }
+    walkBlock: (block: ts.Block, inState: FlowState) => { state: FlowState, terminated: boolean }
+}
+
+function evalStaleLogicalBinary(u: ts.BinaryExpression, state: FlowState, w: StaleWriteWalker): void {
+    const op = u.operatorToken.kind
+    w.evalExpr(u.left, state)
+    const rhsState = cloneFlowState(state)
+    const lhsPolarity = exprGuardPolarity(u.left, w.guardCtx(state))
+    if (
+        lhsPolarity === 'any'
+        || (op === ts.SyntaxKind.AmpersandAmpersandToken && lhsPolarity === 'fresh')
+        || (op === ts.SyntaxKind.BarBarToken && lhsPolarity === 'stale')
+    ) {
+        rhsState.afterAwaitUnguarded = false
+    }
+    w.evalExpr(u.right, rhsState)
+    // Propagate any await inside rhs conservatively
+    if (rhsState.afterAwaitUnguarded && !state.afterAwaitUnguarded) {
+        state.afterAwaitUnguarded = true
+        state.lastAwaitLine = rhsState.lastAwaitLine
+    }
+    if (rhsState.awaitCount > state.awaitCount) {
+        state.awaitCount = rhsState.awaitCount
+    }
+}
+
+function findNestedStateTarget(
+    lhsU: ts.Expression,
+    container: StatefulContainer,
+    shadowedLocals?: ReadonlySet<string>,
+): string | null {
+    if (container.kind === 'class') {
+        return getRootThisPropertyName(lhsU)
+    }
+    if (!ts.isPropertyAccessExpression(lhsU) && !ts.isElementAccessExpression(lhsU)) return null
+    let base: ts.Expression = lhsU.expression
+    while (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
+        base = base.expression
+    }
+    const baseU = unwrapExpr(base)
+    if (ts.isIdentifier(baseU) && container.stateFields.has(baseU.text) && !shadowedLocals?.has(baseU.text)) {
+        return baseU.text
+    }
+    return null
+}
+
+function evalStaleAssignment(u: ts.BinaryExpression, state: FlowState, w: StaleWriteWalker): void {
+    const op = u.operatorToken.kind
+    w.evalExpr(u.right, state)
+
+    // Track pre-await token assignments (`this.activeReq = req`, `req = this.activeReq = ...`, `req = this.activeReq`)
+    const rhsU = unwrapExpr(u.right)
+    const lhsU = unwrapExpr(u.left)
+    if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(rhsU)) {
+        const targetField = isStateRefForContainer(u.left, w.container.kind, w.container.stateFields, w.shadowedLocals)
+        if (targetField) {
+            state.tokenComparisons.set(rhsU.text, { field: targetField, capturedAtAwait: state.awaitCount })
+        }
+    }
+
+    // Check direct state property assignment (`this.x = ...` or `moduleVar = ...`)
+    const directField = isStateRefForContainer(u.left, w.container.kind, w.container.stateFields, w.shadowedLocals)
+    if (directField) {
+        w.recordWrite(state, u, directField, u.right, false)
+        return
+    }
+
+    // Check nested property/element assignment (`this.cache[k] = ...`, `this.obj.prop = ...`)
+    const nestedField = findNestedStateTarget(lhsU, w.container, w.shadowedLocals)
+    if (nestedField) {
+        w.recordWrite(state, u, nestedField, u.right, false)
+        return
+    }
+
+    // Also track reassignment of local snapshot/token/version vars (`ep = this.epoch`, `tok = this._cts = ...`, `ver = model.getVersionId()`)
+    if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(lhsU)) {
+        const lhsId = lhsU.text
+        if (exprChecksGuard(u.right, w.guardCtx(state))) {
+            state.snapshotVars.add(lhsId)
+        }
+        const refField = isStateRefForContainer(rhsU, w.container.kind, w.container.stateFields, w.shadowedLocals)
+            ?? extractAssignedStateField(rhsU, w.container.kind, w.container.stateFields, w.shadowedLocals)
+        if (refField) {
+            state.tokenComparisons.set(lhsId, { field: refField, capturedAtAwait: state.awaitCount })
+        }
+        else {
+            state.tokenComparisons.delete(lhsId)
+        }
+        const snapKey = canonicalSnapshotExpr(rhsU)
+        if (snapKey) {
+            state.snapshotExprs.set(lhsId, { key: snapKey, capturedAtAwait: state.awaitCount })
+        }
+        else {
+            state.snapshotExprs.delete(lhsId)
+        }
+    }
+
+    w.evalExpr(u.left, state)
+}
+
+function evalStaleConditional(u: ts.ConditionalExpression, state: FlowState, w: StaleWriteWalker): void {
+    w.evalExpr(u.condition, state)
+    const condPolarity = exprGuardPolarity(u.condition, w.guardCtx(state))
+    const whenTrueState = cloneFlowState(state)
+    const whenFalseState = cloneFlowState(state)
+    if (condPolarity === 'any') {
+        whenTrueState.afterAwaitUnguarded = false
+        whenFalseState.afterAwaitUnguarded = false
+    }
+    else if (condPolarity === 'fresh') {
+        whenTrueState.afterAwaitUnguarded = false
+    }
+    else if (condPolarity === 'stale') {
+        whenFalseState.afterAwaitUnguarded = false
+    }
+    w.evalExpr(u.whenTrue, whenTrueState)
+    w.evalExpr(u.whenFalse, whenFalseState)
+    const merged = mergeFlowStates(whenTrueState, whenFalseState)
+    state.afterAwaitUnguarded = merged.afterAwaitUnguarded
+    state.lastAwaitLine = merged.lastAwaitLine
+    state.awaitCount = merged.awaitCount
+}
+
+function evalStaleObjectAssignCall(u: ts.CallExpression, state: FlowState, w: StaleWriteWalker): boolean {
+    const calleeU = unwrapExpr(u.expression)
+    if (
+        !ts.isPropertyAccessExpression(calleeU)
+        || !ts.isIdentifier(calleeU.expression)
+        || calleeU.expression.text !== 'Object'
+        || calleeU.name.text !== 'assign'
+        || u.arguments.length < 2
+    ) {
+        return false
+    }
+    const target0 = unwrapExpr(u.arguments[0])
+    if (w.container.kind === 'class' && isThisRef(target0)) {
+        const keys = extractObjectLiteralKeys(u.arguments[1])
+        if (keys.length > 0) {
+            for (const k of keys) w.recordWrite(state, u, k, undefined, false)
+        }
+        else {
+            w.recordWrite(state, u, 'this', undefined, false)
+        }
+        return true
+    }
+    const targetField = w.container.kind === 'class'
+        ? getRootThisPropertyName(target0)
+        : isStateRefForContainer(target0, w.container.kind, w.container.stateFields, w.shadowedLocals)
+    if (targetField) {
+        w.recordWrite(state, u, targetField, undefined, false)
+        return true
+    }
+    return false
+}
+
+function evalStaleCallExpr(u: ts.CallExpression, state: FlowState, w: StaleWriteWalker): void {
+    // Evaluate arguments first (in case an argument has `await`)
+    const isSyncWrapper = isSyncCallbackWrapperCall(u)
+    for (const arg of u.arguments) {
+        const argU = unwrapExpr(arg)
+        if (isSyncWrapper && (ts.isArrowFunction(argU) || ts.isFunctionExpression(argU)) && !isAsyncFunction(argU)) {
+            if (ts.isBlock(argU.body)) {
+                const out = w.walkBlock(argU.body, state)
+                Object.assign(state, out.state)
+            }
+            else {
+                w.evalExpr(argU.body, state)
+            }
+        }
+        else {
+            w.evalExpr(arg, state)
+        }
+    }
+
+    // Check for assertion guard call (`this.assertAlive()`, `signal.throwIfAborted()`)
+    if (isThrowIfAbortedCall(u)) {
+        state.afterAwaitUnguarded = false
+        return
+    }
+    const calleeU = unwrapExpr(u.expression)
+    const calleeName = getCalleeName(calleeU)
+    if (
+        calleeName
+        && /^(?:assert|ensure|check|throwIf|guard)/i.test(stripLeadingSigil(calleeName))
+        && (GUARD_HELPER_NAME_RE.test(stripLeadingSigil(calleeName)) || w.container.guardHelperMethods.has(calleeName))
+    ) {
+        state.afterAwaitUnguarded = false
+        return
+    }
+
+    // Check store mutator calls (`this.setState(...)`, `this.patch(...)`)
+    if (w.container.kind === 'class' && ts.isPropertyAccessExpression(calleeU) && isThisRef(calleeU.expression)) {
+        if (STORE_MUTATOR_METHODS.has(calleeU.name.text)) {
+            const keys = u.arguments.length > 0 ? extractObjectLiteralKeys(u.arguments[0]) : []
+            if (keys.length > 0) {
+                for (const k of keys) w.recordWrite(state, u, k, undefined, false)
+            }
+            else {
+                w.recordWrite(state, u, calleeU.name.text, undefined, false)
+            }
+            return
+        }
+    }
+
+    // Check `Object.assign(this, ...)` / `Object.assign(this.field, ...)`
+    if (evalStaleObjectAssignCall(u, state, w)) return
+
+    // Check mutating method calls on a state field (`this.map.set(...)`, `this.items.push(...)`)
+    if (ts.isPropertyAccessExpression(calleeU) && MUTATING_COLLECTION_METHODS.has(calleeU.name.text)) {
+        const recv = unwrapExpr(calleeU.expression)
+        const recvField = w.container.kind === 'class'
+            ? getThisPropertyName(recv)
+            : isStateRefForContainer(recv, w.container.kind, w.container.stateFields, w.shadowedLocals)
+        if (recvField) {
+            w.recordWrite(state, u, recvField, undefined, true)
+            return
+        }
+    }
+
+    w.evalExpr(u.expression, state)
+}
+
+function walkStaleVariableStmt(stmt: ts.VariableStatement, state: FlowState, w: StaleWriteWalker): void {
+    for (const decl of stmt.declarationList.declarations) {
+        if (!decl.initializer) continue
+        const initU = unwrapExpr(decl.initializer)
+
+        // Local guard closure: `const isStale = () => this.closed || ep !== this.epoch`
+        if (ts.isIdentifier(decl.name) && (ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) && !isAsyncFunction(initU)) {
+            const res = collectCheckedGuardsInNode(
+                initU.body, w.container.kind, w.container.guardFields, w.container.persistentAbortFields, w.shadowedLocals,
+            )
+            const usesSnapshot = exprChecksGuard(initU.body, w.guardCtx(state, true))
+            if (res.checkedFields.size > 0 || res.checkedPersistentAbort || res.checkedLocalAbort || usesSnapshot) {
+                state.localGuardFns.add(decl.name.text)
+            }
+            continue
+        }
+
+        w.evalExpr(decl.initializer, state)
+
+        // Local snapshot of a guard field (`const ep = this.epoch`, `const seq = ++this.loadSeq`),
+        // identity-token field (`const prev = this.activeReq`, `const cts = this._cts = new CTS()`),
+        // or version/snapshot expression (`const ver = model.getVersionId()`, `const v = doc.version`).
+        if (ts.isIdentifier(decl.name)) {
+            if (exprChecksGuard(decl.initializer, w.guardCtx(state))) {
+                state.snapshotVars.add(decl.name.text)
+            }
+            const refField = isStateRefForContainer(decl.initializer, w.container.kind, w.container.stateFields, w.shadowedLocals)
+                ?? extractAssignedStateField(decl.initializer, w.container.kind, w.container.stateFields, w.shadowedLocals)
+            if (refField && !w.container.guardFields.has(refField)) {
+                state.tokenComparisons.set(decl.name.text, { field: refField, capturedAtAwait: state.awaitCount })
+            }
+            const snapKey = canonicalSnapshotExpr(decl.initializer)
+            if (snapKey) {
+                state.snapshotExprs.set(decl.name.text, { key: snapKey, capturedAtAwait: state.awaitCount })
+            }
+        }
+    }
+}
+
+function walkStaleIfStmt(stmt: ts.IfStatement, state: FlowState, w: StaleWriteWalker): { state: FlowState, terminated: boolean } {
+    w.evalExpr(stmt.expression, state)
+    const guardPolarity = exprGuardPolarity(stmt.expression, w.guardCtx(state))
+    const thenTerminatesStatic = definitelyTerminates(stmt.thenStatement)
+    const elseTerminatesStatic = stmt.elseStatement ? definitelyTerminates(stmt.elseStatement) : false
+
+    const thenIn = cloneFlowState(state)
+    const elseIn = cloneFlowState(state)
+
+    if (guardPolarity === 'any') {
+        if (thenTerminatesStatic && !elseTerminatesStatic) {
+            elseIn.afterAwaitUnguarded = false
+        }
+        else if (!thenTerminatesStatic) {
+            thenIn.afterAwaitUnguarded = false
+        }
+    }
+    else if (guardPolarity === 'stale') {
+        if ((thenTerminatesStatic && !elseTerminatesStatic) || (!thenTerminatesStatic && !elseTerminatesStatic && stmt.elseStatement)) {
+            elseIn.afterAwaitUnguarded = false
+        }
+    }
+    else if (guardPolarity === 'fresh' && !thenTerminatesStatic) {
+        thenIn.afterAwaitUnguarded = false
+    }
+
+    const thenRes = w.walkStmt(stmt.thenStatement, thenIn)
+    const elseRes = stmt.elseStatement
+        ? w.walkStmt(stmt.elseStatement, elseIn)
+        : { state: elseIn, terminated: false }
+
+    if (thenRes.terminated && elseRes.terminated) {
+        return { state: mergeFlowStates(thenRes.state, elseRes.state), terminated: true }
+    }
+    if (thenRes.terminated) return { state: elseRes.state, terminated: false }
+    if (elseRes.terminated) return { state: thenRes.state, terminated: false }
+    return { state: mergeFlowStates(thenRes.state, elseRes.state), terminated: false }
+}
+
+function walkStaleTryStmt(stmt: ts.TryStatement, state: FlowState, w: StaleWriteWalker): { state: FlowState, terminated: boolean } {
+    const tryRes = w.walkBlock(stmt.tryBlock, state)
+    const tryHadAwait = nodeContainsAwait(stmt.tryBlock)
+
+    let catchRes: { state: FlowState, terminated: boolean } | null = null
+    if (stmt.catchClause) {
+        const catchIn = cloneFlowState(state)
+        if (tryHadAwait || tryRes.state.afterAwaitUnguarded) {
+            catchIn.afterAwaitUnguarded = true
+            catchIn.lastAwaitLine = tryRes.state.lastAwaitLine || lineOf(w.sf, stmt.tryBlock)
+            catchIn.awaitCount = Math.max(catchIn.awaitCount + 1, tryRes.state.awaitCount)
+        }
+        catchRes = w.walkBlock(stmt.catchClause.block, catchIn)
+    }
+
+    if (stmt.finallyBlock) {
+        const finallyIn = cloneFlowState(state)
+        finallyIn.inFinally = true
+        w.walkBlock(stmt.finallyBlock, finallyIn)
+    }
+
+    if (!catchRes) return tryRes
+    if (tryRes.terminated && catchRes.terminated) {
+        return { state: mergeFlowStates(tryRes.state, catchRes.state), terminated: true }
+    }
+    if (tryRes.terminated) return catchRes
+    if (catchRes.terminated) return tryRes
+    return { state: mergeFlowStates(tryRes.state, catchRes.state), terminated: false }
+}
+
+function walkStaleLoopStmt(stmt: ts.Statement, state: FlowState, w: StaleWriteWalker): { state: FlowState, terminated: boolean } | null {
+    if (ts.isForOfStatement(stmt)) {
+        w.evalExpr(stmt.expression, state)
+        const bodyIn = cloneFlowState(state)
+        if (stmt.awaitModifier) {
+            bodyIn.afterAwaitUnguarded = true
+            bodyIn.lastAwaitLine = lineOf(w.sf, stmt)
+            bodyIn.awaitCount++
+        }
+        const bodyRes = w.walkStmt(stmt.statement, bodyIn)
+        return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
+    }
+    if (ts.isForInStatement(stmt)) {
+        w.evalExpr(stmt.expression, state)
+        const bodyRes = w.walkStmt(stmt.statement, state)
+        return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
+    }
+    if (ts.isForStatement(stmt)) {
+        if (stmt.initializer) {
+            if (ts.isVariableDeclarationList(stmt.initializer)) {
+                for (const d of stmt.initializer.declarations) {
+                    if (d.initializer) w.evalExpr(d.initializer, state)
+                }
+            }
+            else {
+                w.evalExpr(stmt.initializer, state)
+            }
+        }
+        if (stmt.condition) w.evalExpr(stmt.condition, state)
+        const bodyIn = cloneFlowState(state)
+        if (stmt.condition) {
+            const condPolarity = exprGuardPolarity(stmt.condition, w.guardCtx(state))
+            if (condPolarity === 'any' || condPolarity === 'fresh') bodyIn.afterAwaitUnguarded = false
+        }
+        const bodyRes = w.walkStmt(stmt.statement, bodyIn)
+        if (stmt.incrementor) w.evalExpr(stmt.incrementor, bodyRes.state)
+        return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
+    }
+    if (ts.isWhileStatement(stmt)) {
+        w.evalExpr(stmt.expression, state)
+        const bodyIn = cloneFlowState(state)
+        const condPolarity = exprGuardPolarity(stmt.expression, w.guardCtx(state))
+        if (condPolarity === 'any' || condPolarity === 'fresh') bodyIn.afterAwaitUnguarded = false
+        const bodyRes = w.walkStmt(stmt.statement, bodyIn)
+        return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
+    }
+    if (ts.isDoStatement(stmt)) {
+        const bodyRes = w.walkStmt(stmt.statement, state)
+        w.evalExpr(stmt.expression, bodyRes.state)
+        return { state: bodyRes.state, terminated: false }
+    }
+    return null
+}
+
+function walkStaleSwitchStmt(stmt: ts.SwitchStatement, state: FlowState, w: StaleWriteWalker): { state: FlowState, terminated: boolean } {
+    w.evalExpr(stmt.expression, state)
+    let merged = cloneFlowState(state)
+    for (const clause of stmt.caseBlock.clauses) {
+        let cur = cloneFlowState(state)
+        for (const s of clause.statements) {
+            const r = w.walkStmt(s, cur)
+            cur = r.state
+            if (r.terminated) break
+        }
+        merged = mergeFlowStates(merged, cur)
+    }
+    return { state: merged, terminated: false }
+}
+
 function analyzeStaleWritesInContainer(
     file: string,
     sf: ts.SourceFile,
@@ -2081,8 +2421,6 @@ function analyzeStaleWritesInContainer(
 
         const evalExpr = (expr: ts.Expression, state: FlowState): void => {
             const u = unwrapExpr(expr)
-
-            // Await expression: evaluate inner expression first, then mark unguarded post-await
             if (ts.isAwaitExpression(u)) {
                 evalExpr(u.expression, state)
                 state.afterAwaitUnguarded = true
@@ -2090,141 +2428,25 @@ function analyzeStaleWritesInContainer(
                 state.awaitCount++
                 return
             }
-
-            // Do not descend into nested function/class declarations except synchronous wrapper calls
-            if (isFunctionLikeNode(u) || ts.isClassLike(u)) {
-                return
-            }
-
-            // Logical short-circuit: `!this.closed && (this.data = res)` or `this.closed || (this.data = res)`
+            if (isFunctionLikeNode(u) || ts.isClassLike(u)) return
             if (ts.isBinaryExpression(u)) {
                 const op = u.operatorToken.kind
                 if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
-                    evalExpr(u.left, state)
-                    const rhsState = cloneFlowState(state)
-                    const lhsPolarity = exprGuardPolarity(u.left, guardCtx(state))
-                    if (
-                        lhsPolarity === 'any'
-                        || (op === ts.SyntaxKind.AmpersandAmpersandToken && lhsPolarity === 'fresh')
-                        || (op === ts.SyntaxKind.BarBarToken && lhsPolarity === 'stale')
-                    ) {
-                        rhsState.afterAwaitUnguarded = false
-                    }
-                    evalExpr(u.right, rhsState)
-                    // Propagate any await inside rhs conservatively
-                    if (rhsState.afterAwaitUnguarded && !state.afterAwaitUnguarded) {
-                        state.afterAwaitUnguarded = true
-                        state.lastAwaitLine = rhsState.lastAwaitLine
-                    }
-                    if (rhsState.awaitCount > state.awaitCount) {
-                        state.awaitCount = rhsState.awaitCount
-                    }
+                    evalStaleLogicalBinary(u, state, walker)
                     return
                 }
-
-                // Assignment expression: evaluate RHS FIRST (catches `this.data = await fetch()`),
-                // then inspect LHS mutation!
                 if (ASSIGN_OPS.has(op)) {
-                    evalExpr(u.right, state)
-
-                    // Track pre-await token assignments (`this.activeReq = req`, `req = this.activeReq = ...`, `req = this.activeReq`)
-                    const rhsU = unwrapExpr(u.right)
-                    const lhsU = unwrapExpr(u.left)
-                    if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(rhsU)) {
-                        const targetField = isStateRefForContainer(u.left, container.kind, container.stateFields, shadowedLocals)
-                        if (targetField) {
-                            state.tokenComparisons.set(rhsU.text, { field: targetField, capturedAtAwait: state.awaitCount })
-                        }
-                    }
-
-                    // Check direct state property assignment (`this.x = ...` or `moduleVar = ...`)
-                    const directField = isStateRefForContainer(u.left, container.kind, container.stateFields, shadowedLocals)
-                    if (directField) {
-                        recordWrite(state, u, directField, u.right, false)
-                        return
-                    }
-
-                    // Check nested property/element assignment (`this.cache[k] = ...`, `this.obj.prop = ...`)
-                    if (container.kind === 'class') {
-                        const rootProp = getRootThisPropertyName(u.left)
-                        if (rootProp) {
-                            recordWrite(state, u, rootProp, u.right, false)
-                            return
-                        }
-                    }
-                    else {
-                        if (ts.isPropertyAccessExpression(lhsU) || ts.isElementAccessExpression(lhsU)) {
-                            let base: ts.Expression = lhsU.expression
-                            while (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
-                                base = base.expression
-                            }
-                            const baseU = unwrapExpr(base)
-                            if (ts.isIdentifier(baseU) && container.stateFields.has(baseU.text) && !shadowedLocals?.has(baseU.text)) {
-                                recordWrite(state, u, baseU.text, u.right, false)
-                                return
-                            }
-                        }
-                    }
-
-                    // Also track reassignment of local snapshot/token/version vars (`ep = this.epoch`, `tok = this._cts = ...`, `ver = model.getVersionId()`)
-                    if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(lhsU)) {
-                        const lhsId = lhsU.text
-                        if (exprChecksGuard(u.right, guardCtx(state))) {
-                            state.snapshotVars.add(lhsId)
-                        }
-                        const refField = isStateRefForContainer(rhsU, container.kind, container.stateFields, shadowedLocals)
-                            ?? extractAssignedStateField(rhsU, container.kind, container.stateFields, shadowedLocals)
-                        if (refField) {
-                            state.tokenComparisons.set(lhsId, { field: refField, capturedAtAwait: state.awaitCount })
-                        }
-                        else {
-                            state.tokenComparisons.delete(lhsId)
-                        }
-                        const snapKey = canonicalSnapshotExpr(rhsU)
-                        if (snapKey) {
-                            state.snapshotExprs.set(lhsId, { key: snapKey, capturedAtAwait: state.awaitCount })
-                        }
-                        else {
-                            state.snapshotExprs.delete(lhsId)
-                        }
-                    }
-
-                    evalExpr(u.left, state)
+                    evalStaleAssignment(u, state, walker)
                     return
                 }
-
-                // General binary expression
                 evalExpr(u.left, state)
                 evalExpr(u.right, state)
                 return
             }
-
-            // Conditional expression: `this.closed ? null : (this.data = res)`
             if (ts.isConditionalExpression(u)) {
-                evalExpr(u.condition, state)
-                const condPolarity = exprGuardPolarity(u.condition, guardCtx(state))
-                const whenTrueState = cloneFlowState(state)
-                const whenFalseState = cloneFlowState(state)
-                if (condPolarity === 'any') {
-                    whenTrueState.afterAwaitUnguarded = false
-                    whenFalseState.afterAwaitUnguarded = false
-                }
-                else if (condPolarity === 'fresh') {
-                    whenTrueState.afterAwaitUnguarded = false
-                }
-                else if (condPolarity === 'stale') {
-                    whenFalseState.afterAwaitUnguarded = false
-                }
-                evalExpr(u.whenTrue, whenTrueState)
-                evalExpr(u.whenFalse, whenFalseState)
-                const merged = mergeFlowStates(whenTrueState, whenFalseState)
-                state.afterAwaitUnguarded = merged.afterAwaitUnguarded
-                state.lastAwaitLine = merged.lastAwaitLine
-                state.awaitCount = merged.awaitCount
+                evalStaleConditional(u, state, walker)
                 return
             }
-
-            // Prefix/postfix increment/decrement (`this.count++`, `delete this.x`)
             if (ts.isPrefixUnaryExpression(u) || ts.isPostfixUnaryExpression(u)) {
                 if (u.operator === ts.SyntaxKind.PlusPlusToken || u.operator === ts.SyntaxKind.MinusMinusToken) {
                     const field = isStateRefForContainer(u.operand, container.kind, container.stateFields, shadowedLocals)
@@ -2240,105 +2462,13 @@ function analyzeStaleWritesInContainer(
                 const field = container.kind === 'class'
                     ? getRootThisPropertyName(u.expression)
                     : isStateRefForContainer(u.expression, container.kind, container.stateFields, shadowedLocals)
-                if (field) {
-                    recordWrite(state, u, field, undefined, true)
-                }
+                if (field) recordWrite(state, u, field, undefined, true)
                 return
             }
-
-            // Call expressions
             if (ts.isCallExpression(u)) {
-                // Evaluate arguments first (in case an argument has `await`)
-                const isSyncWrapper = isSyncCallbackWrapperCall(u)
-                for (const arg of u.arguments) {
-                    const argU = unwrapExpr(arg)
-                    if (isSyncWrapper && (ts.isArrowFunction(argU) || ts.isFunctionExpression(argU)) && !isAsyncFunction(argU)) {
-                        if (ts.isBlock(argU.body)) {
-                            const out = walkBlock(argU.body, state)
-                            Object.assign(state, out.state)
-                        }
-                        else {
-                            evalExpr(argU.body, state)
-                        }
-                    }
-                    else {
-                        evalExpr(arg, state)
-                    }
-                }
-
-                // Check for assertion guard call (`this.assertAlive()`, `signal.throwIfAborted()`)
-                if (isThrowIfAbortedCall(u)) {
-                    state.afterAwaitUnguarded = false
-                    return
-                }
-                const calleeU = unwrapExpr(u.expression)
-                const calleeName = getCalleeName(calleeU)
-                if (calleeName && /^(?:assert|ensure|check|throwIf|guard)/i.test(stripLeadingSigil(calleeName))) {
-                    if (GUARD_HELPER_NAME_RE.test(stripLeadingSigil(calleeName)) || container.guardHelperMethods.has(calleeName)) {
-                        state.afterAwaitUnguarded = false
-                        return
-                    }
-                }
-
-                // Check store mutator calls (`this.setState(...)`, `this.patch(...)`)
-                if (container.kind === 'class' && ts.isPropertyAccessExpression(calleeU) && isThisRef(calleeU.expression)) {
-                    if (STORE_MUTATOR_METHODS.has(calleeU.name.text)) {
-                        const keys = u.arguments.length > 0 ? extractObjectLiteralKeys(u.arguments[0]) : []
-                        if (keys.length > 0) {
-                            for (const k of keys) recordWrite(state, u, k, undefined, false)
-                        }
-                        else {
-                            recordWrite(state, u, calleeU.name.text, undefined, false)
-                        }
-                        return
-                    }
-                }
-
-                // Check `Object.assign(this, ...)` / `Object.assign(this.field, ...)`
-                if (
-                    ts.isPropertyAccessExpression(calleeU)
-                    && ts.isIdentifier(calleeU.expression)
-                    && calleeU.expression.text === 'Object'
-                    && calleeU.name.text === 'assign'
-                    && u.arguments.length >= 2
-                ) {
-                    const target0 = unwrapExpr(u.arguments[0])
-                    if (container.kind === 'class' && isThisRef(target0)) {
-                        const keys = extractObjectLiteralKeys(u.arguments[1])
-                        if (keys.length > 0) {
-                            for (const k of keys) recordWrite(state, u, k, undefined, false)
-                        }
-                        else {
-                            recordWrite(state, u, 'this', undefined, false)
-                        }
-                        return
-                    }
-                    const targetField = container.kind === 'class'
-                        ? getRootThisPropertyName(target0)
-                        : isStateRefForContainer(target0, container.kind, container.stateFields, shadowedLocals)
-                    if (targetField) {
-                        recordWrite(state, u, targetField, undefined, false)
-                        return
-                    }
-                }
-
-                // Check mutating method calls on a state field (`this.map.set(...)`, `this.items.push(...)`)
-                if (ts.isPropertyAccessExpression(calleeU) && MUTATING_COLLECTION_METHODS.has(calleeU.name.text)) {
-                    const recv = unwrapExpr(calleeU.expression)
-                    const recvField = container.kind === 'class'
-                        ? getThisPropertyName(recv)
-                        : isStateRefForContainer(recv, container.kind, container.stateFields, shadowedLocals)
-                    if (recvField) {
-                        recordWrite(state, u, recvField, undefined, true)
-                        return
-                    }
-                }
-
-                evalExpr(u.expression, state)
+                evalStaleCallExpr(u, state, walker)
                 return
             }
-
-            // Recurse into other expression children (array literals, object literals, template expressions, etc.)
             ts.forEachChild(u, (child) => {
                 if (ts.isExpression(child)) evalExpr(child, state)
             })
@@ -2346,241 +2476,30 @@ function analyzeStaleWritesInContainer(
 
         const walkStmt = (stmt: ts.Statement, inState: FlowState): { state: FlowState, terminated: boolean } => {
             const state = cloneFlowState(inState)
-
-            if (ts.isBlock(stmt)) {
-                return walkBlock(stmt, state)
-            }
-
+            if (ts.isBlock(stmt)) return walkBlock(stmt, state)
             if (ts.isEmptyStatement(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)) {
                 return { state, terminated: false }
             }
-
             if (ts.isVariableStatement(stmt)) {
-                for (const decl of stmt.declarationList.declarations) {
-                    if (!decl.initializer) continue
-                    const initU = unwrapExpr(decl.initializer)
-
-                    // Local guard closure: `const isStale = () => this.closed || ep !== this.epoch`
-                    if (ts.isIdentifier(decl.name) && (ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) && !isAsyncFunction(initU)) {
-                        const res = collectCheckedGuardsInNode(initU.body, container.kind, container.guardFields, container.persistentAbortFields, shadowedLocals)
-                        const usesSnapshot = exprChecksGuard(initU.body, guardCtx(state, true))
-                        if (res.checkedFields.size > 0 || res.checkedPersistentAbort || res.checkedLocalAbort || usesSnapshot) {
-                            state.localGuardFns.add(decl.name.text)
-                        }
-                        continue
-                    }
-
-                    evalExpr(decl.initializer, state)
-
-                    // Local snapshot of a guard field (`const ep = this.epoch`, `const seq = ++this.loadSeq`),
-                    // identity-token field (`const prev = this.activeReq`, `const cts = this._cts = new CTS()`),
-                    // or version/snapshot expression (`const ver = model.getVersionId()`, `const v = doc.version`).
-                    if (ts.isIdentifier(decl.name)) {
-                        if (exprChecksGuard(decl.initializer, guardCtx(state))) {
-                            state.snapshotVars.add(decl.name.text)
-                        }
-                        const refField = isStateRefForContainer(decl.initializer, container.kind, container.stateFields, shadowedLocals)
-                            ?? extractAssignedStateField(decl.initializer, container.kind, container.stateFields, shadowedLocals)
-                        if (refField && !container.guardFields.has(refField)) {
-                            state.tokenComparisons.set(decl.name.text, { field: refField, capturedAtAwait: state.awaitCount })
-                        }
-                        const snapKey = canonicalSnapshotExpr(decl.initializer)
-                        if (snapKey) {
-                            state.snapshotExprs.set(decl.name.text, { key: snapKey, capturedAtAwait: state.awaitCount })
-                        }
-                    }
-                }
+                walkStaleVariableStmt(stmt, state, walker)
                 return { state, terminated: false }
             }
-
             if (ts.isExpressionStatement(stmt)) {
                 evalExpr(stmt.expression, state)
                 return { state, terminated: false }
             }
-
-            if (ts.isReturnStatement(stmt)) {
+            if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) {
                 if (stmt.expression) evalExpr(stmt.expression, state)
                 return { state, terminated: true }
             }
-
-            if (ts.isThrowStatement(stmt)) {
-                if (stmt.expression) evalExpr(stmt.expression, state)
-                return { state, terminated: true }
-            }
-
             if (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt)) {
                 return { state, terminated: true }
             }
-
-            if (ts.isIfStatement(stmt)) {
-                evalExpr(stmt.expression, state)
-                const guardPolarity = exprGuardPolarity(stmt.expression, guardCtx(state))
-                const thenTerminatesStatic = definitelyTerminates(stmt.thenStatement)
-                const elseTerminatesStatic = stmt.elseStatement ? definitelyTerminates(stmt.elseStatement) : false
-
-                const thenIn = cloneFlowState(state)
-                const elseIn = cloneFlowState(state)
-
-                if (guardPolarity === 'any') {
-                    if (thenTerminatesStatic && !elseTerminatesStatic) {
-                        // Pattern: `if (this.closed) return; ...` -> fallthrough / else is guarded!
-                        elseIn.afterAwaitUnguarded = false
-                    }
-                    else if (!thenTerminatesStatic && elseTerminatesStatic) {
-                        // Pattern: `if (!this.closed) { ... } else { return }` -> then is guarded!
-                        thenIn.afterAwaitUnguarded = false
-                    }
-                    else if (!thenTerminatesStatic && !elseTerminatesStatic) {
-                        // Pattern: `if (!this.closed) { this.data = res }` -> then is guarded, fallthrough stays unguarded
-                        thenIn.afterAwaitUnguarded = false
-                    }
-                }
-                else if (guardPolarity === 'stale') {
-                    // Truthy when stale/cancelled (`token.isCancellationRequested`, `tok !== this._cts`, `ver !== model.getVersionId()`):
-                    // early-exit `then` guards fallthrough; non-terminating `then` with `else` guards `else`.
-                    if (thenTerminatesStatic && !elseTerminatesStatic) {
-                        elseIn.afterAwaitUnguarded = false
-                    }
-                    else if (!thenTerminatesStatic && !elseTerminatesStatic && stmt.elseStatement) {
-                        elseIn.afterAwaitUnguarded = false
-                    }
-                }
-                else if (guardPolarity === 'fresh') {
-                    // Truthy when still current (`!token.isCancellationRequested`, `tok === this._cts`, `ver === model.getVersionId()`):
-                    // non-terminating `then` is guarded (and if `else` terminates, fallthrough inherits `then`).
-                    if (!thenTerminatesStatic) {
-                        thenIn.afterAwaitUnguarded = false
-                    }
-                }
-
-                const thenRes = walkStmt(stmt.thenStatement, thenIn)
-                const elseRes = stmt.elseStatement
-                    ? walkStmt(stmt.elseStatement, elseIn)
-                    : { state: elseIn, terminated: false }
-
-                if (thenRes.terminated && elseRes.terminated) {
-                    return { state: mergeFlowStates(thenRes.state, elseRes.state), terminated: true }
-                }
-                if (thenRes.terminated) {
-                    return { state: elseRes.state, terminated: false }
-                }
-                if (elseRes.terminated) {
-                    return { state: thenRes.state, terminated: false }
-                }
-                return { state: mergeFlowStates(thenRes.state, elseRes.state), terminated: false }
-            }
-
-            if (ts.isTryStatement(stmt)) {
-                const tryRes = walkBlock(stmt.tryBlock, state)
-                const tryHadAwait = nodeContainsAwait(stmt.tryBlock)
-
-                let catchRes: { state: FlowState, terminated: boolean } | null = null
-                if (stmt.catchClause) {
-                    const catchIn = cloneFlowState(state)
-                    if (tryHadAwait || tryRes.state.afterAwaitUnguarded) {
-                        catchIn.afterAwaitUnguarded = true
-                        catchIn.lastAwaitLine = tryRes.state.lastAwaitLine || lineOf(sf, stmt.tryBlock)
-                        catchIn.awaitCount = Math.max(catchIn.awaitCount + 1, tryRes.state.awaitCount)
-                    }
-                    catchRes = walkBlock(stmt.catchClause.block, catchIn)
-                }
-
-                if (stmt.finallyBlock) {
-                    const finallyIn = cloneFlowState(state)
-                    finallyIn.inFinally = true
-                    walkBlock(stmt.finallyBlock, finallyIn)
-                }
-
-                if (catchRes) {
-                    if (tryRes.terminated && catchRes.terminated) {
-                        return { state: mergeFlowStates(tryRes.state, catchRes.state), terminated: true }
-                    }
-                    if (tryRes.terminated) return catchRes
-                    if (catchRes.terminated) return tryRes
-                    return { state: mergeFlowStates(tryRes.state, catchRes.state), terminated: false }
-                }
-                return tryRes
-            }
-
-            if (ts.isForOfStatement(stmt)) {
-                evalExpr(stmt.expression, state)
-                const bodyIn = cloneFlowState(state)
-                if (stmt.awaitModifier) {
-                    bodyIn.afterAwaitUnguarded = true
-                    bodyIn.lastAwaitLine = lineOf(sf, stmt)
-                    bodyIn.awaitCount++
-                }
-                const bodyRes = walkStmt(stmt.statement, bodyIn)
-                return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
-            }
-
-            if (ts.isForInStatement(stmt)) {
-                evalExpr(stmt.expression, state)
-                const bodyRes = walkStmt(stmt.statement, state)
-                return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
-            }
-
-            if (ts.isForStatement(stmt)) {
-                if (stmt.initializer) {
-                    if (ts.isVariableDeclarationList(stmt.initializer)) {
-                        for (const d of stmt.initializer.declarations) {
-                            if (d.initializer) evalExpr(d.initializer, state)
-                        }
-                    }
-                    else {
-                        evalExpr(stmt.initializer, state)
-                    }
-                }
-                if (stmt.condition) evalExpr(stmt.condition, state)
-                const bodyIn = cloneFlowState(state)
-                if (stmt.condition) {
-                    const condPolarity = exprGuardPolarity(stmt.condition, guardCtx(state))
-                    if (condPolarity === 'any' || condPolarity === 'fresh') {
-                        bodyIn.afterAwaitUnguarded = false
-                    }
-                }
-                const bodyRes = walkStmt(stmt.statement, bodyIn)
-                if (stmt.incrementor) evalExpr(stmt.incrementor, bodyRes.state)
-                return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
-            }
-
-            if (ts.isWhileStatement(stmt)) {
-                evalExpr(stmt.expression, state)
-                const bodyIn = cloneFlowState(state)
-                const condPolarity = exprGuardPolarity(stmt.expression, guardCtx(state))
-                if (condPolarity === 'any' || condPolarity === 'fresh') {
-                    bodyIn.afterAwaitUnguarded = false
-                }
-                const bodyRes = walkStmt(stmt.statement, bodyIn)
-                return { state: mergeFlowStates(state, bodyRes.state), terminated: false }
-            }
-
-            if (ts.isDoStatement(stmt)) {
-                const bodyRes = walkStmt(stmt.statement, state)
-                evalExpr(stmt.expression, bodyRes.state)
-                return { state: bodyRes.state, terminated: false }
-            }
-
-            if (ts.isSwitchStatement(stmt)) {
-                evalExpr(stmt.expression, state)
-                let merged = cloneFlowState(state)
-                for (const clause of stmt.caseBlock.clauses) {
-                    let cur = cloneFlowState(state)
-                    for (const s of clause.statements) {
-                        const r = walkStmt(s, cur)
-                        cur = r.state
-                        if (r.terminated) break
-                    }
-                    merged = mergeFlowStates(merged, cur)
-                }
-                return { state: merged, terminated: false }
-            }
-
-            if (ts.isLabeledStatement(stmt)) {
-                return walkStmt(stmt.statement, state)
-            }
-
-            return { state, terminated: false }
+            if (ts.isIfStatement(stmt)) return walkStaleIfStmt(stmt, state, walker)
+            if (ts.isTryStatement(stmt)) return walkStaleTryStmt(stmt, state, walker)
+            if (ts.isSwitchStatement(stmt)) return walkStaleSwitchStmt(stmt, state, walker)
+            if (ts.isLabeledStatement(stmt)) return walkStmt(stmt.statement, state)
+            return walkStaleLoopStmt(stmt, state, walker) ?? { state, terminated: false }
         }
 
         const walkBlock = (block: ts.Block, inState: FlowState): { state: FlowState, terminated: boolean } => {
@@ -2591,6 +2510,17 @@ function analyzeStaleWritesInContainer(
                 if (res.terminated) return { state: cur, terminated: true }
             }
             return { state: cur, terminated: false }
+        }
+
+        const walker: StaleWriteWalker = {
+            sf,
+            container,
+            shadowedLocals,
+            guardCtx,
+            recordWrite,
+            evalExpr,
+            walkStmt,
+            walkBlock,
         }
 
         const initialState: FlowState = {
@@ -3001,6 +2931,267 @@ function isGuardOnlyEarlyReturnRead(propExpr: ts.PropertyAccessExpression): bool
     return false
 }
 
+interface RmwScanner {
+    sf: ts.SourceFile
+    container: StatefulContainer
+    readBeforeAwait: Map<string, number>
+    tokenComparisons: Map<string, TokenRef>
+    snapshotExprs: Map<string, SnapshotExprRef>
+    epochSnapshots: Set<string>
+    localGuardFns: Set<string>
+    awaitCount: number
+    seenAwait: boolean
+    lastAwaitLine: number
+    epochGuardedSinceAwait: boolean
+    checkGuardPolarity: (cond: ts.Node, ignoreAwaitCount?: boolean) => GuardPolarity
+    recordFieldRead: (node: ts.PropertyAccessExpression, field: string) => void
+    recordFieldWrite: (node: ts.Node, field: string, rhs: ts.Expression | undefined, inFinally: boolean) => void
+    scanExpr: (expr: ts.Expression, inFinally: boolean) => void
+    scanStmt: (stmt: ts.Statement, inFinally: boolean) => void
+    scanBlock: (block: ts.Block, inFinally: boolean) => void
+}
+
+function restoreRmwMapSnapshots(
+    r: RmwScanner,
+    savedReads: ReadonlyMap<string, number>,
+    savedTokens: ReadonlyMap<string, TokenRef>,
+    savedSnapExprs: ReadonlyMap<string, SnapshotExprRef>,
+): void {
+    r.readBeforeAwait.clear()
+    for (const [k, v] of savedReads) r.readBeforeAwait.set(k, v)
+    r.tokenComparisons.clear()
+    for (const [k, v] of savedTokens) r.tokenComparisons.set(k, v)
+    r.snapshotExprs.clear()
+    for (const [k, v] of savedSnapExprs) r.snapshotExprs.set(k, v)
+}
+
+function scanRmwAssignExpr(u: ts.BinaryExpression, inFinally: boolean, r: RmwScanner): void {
+    // Compound assignments like `this.count += ...` read `this.count` too
+    const lhsProp = getThisPropertyName(u.left)
+    if (lhsProp && u.operatorToken.kind !== ts.SyntaxKind.EqualsToken && !r.seenAwait) {
+        const lhsU = unwrapExpr(u.left)
+        if (ts.isPropertyAccessExpression(lhsU)) r.recordFieldRead(lhsU, lhsProp)
+    }
+    r.scanExpr(u.right, inFinally)
+    if (u.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const rhsU = unwrapExpr(u.right)
+        const lhsU = unwrapExpr(u.left)
+        if (lhsProp && ts.isIdentifier(rhsU)) {
+            r.tokenComparisons.set(rhsU.text, { field: lhsProp, capturedAtAwait: r.awaitCount })
+        }
+        if (ts.isIdentifier(lhsU)) {
+            const refField = getThisPropertyName(rhsU)
+                ?? extractAssignedStateField(rhsU, 'class', r.container.stateFields)
+            if (refField && !isCounterGuardName(refField)) {
+                r.tokenComparisons.set(lhsU.text, { field: refField, capturedAtAwait: r.awaitCount })
+            }
+            else {
+                r.tokenComparisons.delete(lhsU.text)
+            }
+            const snapKey = canonicalSnapshotExpr(rhsU)
+            if (snapKey) {
+                r.snapshotExprs.set(lhsU.text, { key: snapKey, capturedAtAwait: r.awaitCount })
+            }
+            else {
+                r.snapshotExprs.delete(lhsU.text)
+            }
+            if (r.checkGuardPolarity(rhsU, false) !== 'none') {
+                r.epochSnapshots.add(lhsU.text)
+            }
+        }
+    }
+    if (lhsProp) {
+        r.recordFieldWrite(u, lhsProp, u.right, inFinally)
+        return
+    }
+    const rootProp = getRootThisPropertyName(u.left)
+    if (rootProp) {
+        r.recordFieldWrite(u, rootProp, u.right, inFinally)
+        return
+    }
+    r.scanExpr(u.left, inFinally)
+}
+
+function scanRmwCallExpr(u: ts.CallExpression, inFinally: boolean, r: RmwScanner): void {
+    const isSyncWrapper = isSyncCallbackWrapperCall(u)
+    for (const arg of u.arguments) {
+        const argU = unwrapExpr(arg)
+        if (isSyncWrapper && (ts.isArrowFunction(argU) || ts.isFunctionExpression(argU)) && !isAsyncFunction(argU)) {
+            if (ts.isBlock(argU.body)) r.scanBlock(argU.body, inFinally)
+            else r.scanExpr(argU.body, inFinally)
+        }
+        else {
+            r.scanExpr(arg, inFinally)
+        }
+    }
+    const calleeU = unwrapExpr(u.expression)
+    if (ts.isPropertyAccessExpression(calleeU) && MUTATING_COLLECTION_METHODS.has(calleeU.name.text)) {
+        const recvProp = getThisPropertyName(calleeU.expression)
+        if (recvProp) {
+            r.recordFieldWrite(u, recvProp, undefined, inFinally)
+            return
+        }
+    }
+    if (ts.isPropertyAccessExpression(calleeU) && isThisRef(calleeU.expression) && STORE_MUTATOR_METHODS.has(calleeU.name.text)) {
+        const keys = u.arguments.length > 0 ? extractObjectLiteralKeys(u.arguments[0]) : []
+        for (const k of keys) r.recordFieldWrite(u, k, undefined, inFinally)
+        return
+    }
+    r.scanExpr(u.expression, inFinally)
+}
+
+function scanRmwVariableStmt(stmt: ts.VariableStatement, inFinally: boolean, r: RmwScanner): void {
+    for (const decl of stmt.declarationList.declarations) {
+        if (!decl.initializer) continue
+        const initU = unwrapExpr(decl.initializer)
+
+        if (ts.isIdentifier(decl.name) && (ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) && !isAsyncFunction(initU)) {
+            if (r.checkGuardPolarity(initU.body, true) !== 'none') {
+                r.localGuardFns.add(decl.name.text)
+            }
+            continue
+        }
+
+        r.scanExpr(decl.initializer, inFinally)
+
+        if (ts.isIdentifier(decl.name)) {
+            const prop = getThisPropertyName(decl.initializer)
+                ?? extractAssignedStateField(decl.initializer, 'class', r.container.stateFields)
+            if (prop) {
+                if (isCounterGuardName(prop)) r.epochSnapshots.add(decl.name.text)
+                else r.tokenComparisons.set(decl.name.text, { field: prop, capturedAtAwait: r.awaitCount })
+            }
+            else {
+                // Also handle `const seq = ++this.epoch`
+                walkSameFunction(decl.initializer, (n) => {
+                    if (ts.isExpression(n)) {
+                        const p = getThisPropertyName(n)
+                        if (p && isCounterGuardName(p)) r.epochSnapshots.add(decl.name.getText(r.sf))
+                    }
+                })
+            }
+            const snapKey = canonicalSnapshotExpr(decl.initializer)
+            if (snapKey) {
+                r.snapshotExprs.set(decl.name.text, { key: snapKey, capturedAtAwait: r.awaitCount })
+            }
+            if (r.checkGuardPolarity(decl.initializer, false) !== 'none') {
+                r.epochSnapshots.add(decl.name.text)
+            }
+        }
+    }
+}
+
+function scanRmwIfStmt(stmt: ts.IfStatement, inFinally: boolean, r: RmwScanner): void {
+    r.scanExpr(stmt.expression, inFinally)
+    const polarity = r.checkGuardPolarity(stmt.expression, false)
+    const thenTerm = definitelyTerminates(stmt.thenStatement)
+    const elseTerm = stmt.elseStatement ? definitelyTerminates(stmt.elseStatement) : false
+
+    const guardsFallthroughAfterThenTerm = r.seenAwait && thenTerm && !elseTerm && (polarity === 'any' || polarity === 'stale')
+    const guardsThenBranch = r.seenAwait && !thenTerm && (polarity === 'any' || polarity === 'fresh')
+    const guardsElseBranch = r.seenAwait && !thenTerm && !elseTerm && Boolean(stmt.elseStatement) && polarity === 'stale'
+
+    if (guardsFallthroughAfterThenTerm) r.epochGuardedSinceAwait = true
+
+    const savedReads = new Map(r.readBeforeAwait)
+    const savedTokens = new Map(r.tokenComparisons)
+    const savedSnapExprs = new Map(r.snapshotExprs)
+    const prevEpochGuard = r.epochGuardedSinceAwait
+    if (guardsThenBranch) r.epochGuardedSinceAwait = true
+    r.scanStmt(stmt.thenStatement, inFinally)
+    if (!thenTerm && !(elseTerm && guardsThenBranch)) {
+        r.epochGuardedSinceAwait = prevEpochGuard
+    }
+    if (thenTerm && !elseTerm) {
+        restoreRmwMapSnapshots(r, savedReads, savedTokens, savedSnapExprs)
+    }
+
+    if (stmt.elseStatement) {
+        const beforeElseReads = new Map(r.readBeforeAwait)
+        const beforeElseTokens = new Map(r.tokenComparisons)
+        const beforeElseSnapExprs = new Map(r.snapshotExprs)
+        const beforeElseGuard = r.epochGuardedSinceAwait
+        if (guardsElseBranch) r.epochGuardedSinceAwait = true
+        r.scanStmt(stmt.elseStatement, inFinally)
+        if (guardsElseBranch) r.epochGuardedSinceAwait = beforeElseGuard
+        if (elseTerm && !thenTerm) {
+            restoreRmwMapSnapshots(r, beforeElseReads, beforeElseTokens, beforeElseSnapExprs)
+        }
+    }
+}
+
+function scanRmwTryStmt(stmt: ts.TryStatement, inFinally: boolean, r: RmwScanner): void {
+    const beforeTryEpochGuard = r.epochGuardedSinceAwait
+    r.scanBlock(stmt.tryBlock, inFinally)
+    const afterTryEpochGuard = r.epochGuardedSinceAwait
+    if (stmt.catchClause) {
+        r.epochGuardedSinceAwait = beforeTryEpochGuard
+        r.scanBlock(stmt.catchClause.block, inFinally)
+        if (definitelyTerminates(stmt.catchClause.block)) {
+            r.epochGuardedSinceAwait = afterTryEpochGuard
+        }
+        else {
+            r.epochGuardedSinceAwait = afterTryEpochGuard && r.epochGuardedSinceAwait
+        }
+    }
+    if (stmt.finallyBlock) r.scanBlock(stmt.finallyBlock, true)
+}
+
+function scanRmwLoopOrSwitchStmt(stmt: ts.Statement, inFinally: boolean, r: RmwScanner): void {
+    if (ts.isForOfStatement(stmt)) {
+        r.scanExpr(stmt.expression, inFinally)
+        if (stmt.awaitModifier) {
+            r.seenAwait = true
+            r.awaitCount++
+            r.lastAwaitLine = lineOf(r.sf, stmt)
+            r.epochGuardedSinceAwait = false
+        }
+        r.scanStmt(stmt.statement, inFinally)
+        return
+    }
+    if (ts.isForInStatement(stmt)) {
+        r.scanExpr(stmt.expression, inFinally)
+        r.scanStmt(stmt.statement, inFinally)
+        return
+    }
+    if (ts.isForStatement(stmt)) {
+        if (stmt.initializer) {
+            if (ts.isVariableDeclarationList(stmt.initializer)) {
+                for (const d of stmt.initializer.declarations) {
+                    if (d.initializer) r.scanExpr(d.initializer, inFinally)
+                }
+            }
+            else {
+                r.scanExpr(stmt.initializer, inFinally)
+            }
+        }
+        if (stmt.condition) r.scanExpr(stmt.condition, inFinally)
+        r.scanStmt(stmt.statement, inFinally)
+        if (stmt.incrementor) r.scanExpr(stmt.incrementor, inFinally)
+        return
+    }
+    if (ts.isWhileStatement(stmt)) {
+        r.scanExpr(stmt.expression, inFinally)
+        r.scanStmt(stmt.statement, inFinally)
+        return
+    }
+    if (ts.isDoStatement(stmt)) {
+        r.scanStmt(stmt.statement, inFinally)
+        r.scanExpr(stmt.expression, inFinally)
+        return
+    }
+    if (ts.isSwitchStatement(stmt)) {
+        r.scanExpr(stmt.expression, inFinally)
+        for (const c of stmt.caseBlock.clauses) {
+            for (const s of c.statements) r.scanStmt(s, inFinally)
+        }
+        return
+    }
+    if (ts.isLabeledStatement(stmt)) {
+        r.scanStmt(stmt.statement, inFinally)
+    }
+}
+
 function analyzeUnserializedMutatorsInClass(
     file: string,
     sf: ts.SourceFile,
@@ -3015,19 +3206,6 @@ function analyzeUnserializedMutatorsInClass(
         if (methodHasSerialization(callable, callable.body)) continue
         if (!nodeContainsAwait(callable.body)) continue
 
-        // Walk statements in order to detect:
-        //  - data read of `this.<field>` before an `await`
-        //  - write of the same `this.<field>` after that `await` (outside `finally`)
-        //  - WITHOUT an epoch/seq/CAS/cancellation/identity-token/version-snapshot check between the `await` and the write
-        const readBeforeAwait = new Map<string, number>() // field -> first read line
-        const tokenComparisons = new Map<string, TokenRef>() // localVar -> { field, capturedAtAwait }
-        const snapshotExprs = new Map<string, SnapshotExprRef>() // localVar -> { key, capturedAtAwait }
-        const epochSnapshots = new Set<string>()
-        const localGuardFns = new Set<string>()
-        let awaitCount = 0
-        let seenAwait = false
-        let lastAwaitLine = 0
-        let epochGuardedSinceAwait = false
         const rmwHits = new Map<string, { readLine: number, awaitLine: number, writeLine: number }>()
 
         const isCandidateRmwField = (field: string): boolean => {
@@ -3055,8 +3233,6 @@ function analyzeUnserializedMutatorsInClass(
                         return combineGuardPolarity(evalNode(u.left), evalNode(u.right))
                     }
 
-                    // Identity-token / CAS check (`tok !== this._cts`, `this.items !== cur`)
-                    // and version-snapshot check (`ver !== model.getVersionId()`, `v !== doc.version`)
                     if (EQUALITY_OPS.has(op)) {
                         const l = unwrapExpr(u.left)
                         const r = unwrapExpr(u.right)
@@ -3064,37 +3240,29 @@ function analyzeUnserializedMutatorsInClass(
 
                         const checkTokenPair = (a: ts.Expression, b: ts.Expression): boolean => {
                             if (!ts.isIdentifier(a)) return false
-                            const ref = tokenComparisons.get(a.text)
+                            const ref = scanner.tokenComparisons.get(a.text)
                             if (!ref) return false
-                            if (!ignoreAwaitCount && awaitCount <= ref.capturedAtAwait) return false
+                            if (!ignoreAwaitCount && scanner.awaitCount <= ref.capturedAtAwait) return false
                             return getThisPropertyName(b) === ref.field
                         }
-                        if (checkTokenPair(l, r) || checkTokenPair(r, l)) {
-                            return polarity
-                        }
+                        if (checkTokenPair(l, r) || checkTokenPair(r, l)) return polarity
 
                         const checkSnapPair = (a: ts.Expression, b: ts.Expression): boolean => {
                             if (!ts.isIdentifier(a)) return false
-                            const ref = snapshotExprs.get(a.text)
+                            const ref = scanner.snapshotExprs.get(a.text)
                             if (!ref) return false
-                            if (!ignoreAwaitCount && awaitCount <= ref.capturedAtAwait) return false
+                            if (!ignoreAwaitCount && scanner.awaitCount <= ref.capturedAtAwait) return false
                             return canonicalSnapshotExpr(b) === ref.key
                         }
-                        if (checkSnapPair(l, r) || checkSnapPair(r, l)) {
-                            return polarity
-                        }
+                        if (checkSnapPair(l, r) || checkSnapPair(r, l)) return polarity
                     }
                 }
 
-                // VS Code / Monaco `CancellationToken` `.isCancellationRequested`
-                if (ts.isPropertyAccessExpression(u) && isCancellationRequestedAccess(u)) {
-                    return 'stale'
-                }
+                if (ts.isPropertyAccessExpression(u) && isCancellationRequestedAccess(u)) return 'stale'
 
                 let foundClassic = false
                 walkSameFunction(u, (n) => {
                     if (foundClassic) return false
-                    // Counter epoch/seq check (`ep !== this.epoch`, `this.seq !== seq`)
                     if (ts.isExpression(n)) {
                         const prop = getThisPropertyName(n)
                         if (prop && isCounterGuardName(prop)) {
@@ -3106,14 +3274,13 @@ function analyzeUnserializedMutatorsInClass(
                         foundClassic = true
                         return false
                     }
-                    if (ts.isIdentifier(n) && epochSnapshots.has(n.text)) {
+                    if (ts.isIdentifier(n) && scanner.epochSnapshots.has(n.text)) {
                         foundClassic = true
                         return false
                     }
-                    // Guard helper call (`this.isStale(...)`, `this.isCurrent(...)`, local guard closure)
                     if (ts.isCallExpression(n)) {
                         const callee = unwrapExpr(n.expression)
-                        if (ts.isIdentifier(callee) && localGuardFns.has(callee.text)) {
+                        if (ts.isIdentifier(callee) && scanner.localGuardFns.has(callee.text)) {
                             foundClassic = true
                             return false
                         }
@@ -3132,7 +3299,6 @@ function analyzeUnserializedMutatorsInClass(
         const recordFieldRead = (node: ts.PropertyAccessExpression, field: string) => {
             if (!isCandidateRmwField(field)) return
             if (isGuardOnlyEarlyReturnRead(node)) return
-            // Don't treat the LHS of a simple assignment (`this.x = ...`) as a read
             if (
                 node.parent
                 && ts.isBinaryExpression(node.parent)
@@ -3141,122 +3307,71 @@ function analyzeUnserializedMutatorsInClass(
             ) {
                 return
             }
-            // Don't treat a method call directly on `this` (`this.helper()`) as a state field read
             if (node.parent && ts.isCallExpression(node.parent) && unwrapExpr(node.parent.expression) === node) {
                 return
             }
-            if (!readBeforeAwait.has(field)) {
-                readBeforeAwait.set(field, lineOf(sf, node))
+            if (!scanner.readBeforeAwait.has(field)) {
+                scanner.readBeforeAwait.set(field, lineOf(sf, node))
             }
         }
 
         const recordFieldWrite = (node: ts.Node, field: string, rhs: ts.Expression | undefined, inFinally: boolean) => {
-            if (inFinally || !seenAwait) return
-            if (epochGuardedSinceAwait) return
+            if (inFinally || !scanner.seenAwait || scanner.epochGuardedSinceAwait) return
             if (!isCandidateRmwField(field)) return
-            // Ignore writing a boolean/null literal unless the field was genuinely read as data into a var or used in RHS
-            const readLine = readBeforeAwait.get(field)
+            const readLine = scanner.readBeforeAwait.get(field)
             if (readLine === undefined) return
             if (rhs && isBooleanOrNullLiteral(rhs)) return
             if (!rmwHits.has(field)) {
-                rmwHits.set(field, { readLine, awaitLine: lastAwaitLine, writeLine: lineOf(sf, node) })
+                rmwHits.set(field, { readLine, awaitLine: scanner.lastAwaitLine, writeLine: lineOf(sf, node) })
             }
         }
 
         const scanExpr = (expr: ts.Expression, inFinally: boolean) => {
             const u = unwrapExpr(expr)
             if (isFunctionLikeNode(u) || ts.isClassLike(u)) return
-
             if (ts.isAwaitExpression(u)) {
                 scanExpr(u.expression, inFinally)
-                seenAwait = true
-                awaitCount++
-                lastAwaitLine = lineOf(sf, u)
-                epochGuardedSinceAwait = false
+                scanner.seenAwait = true
+                scanner.awaitCount++
+                scanner.lastAwaitLine = lineOf(sf, u)
+                scanner.epochGuardedSinceAwait = false
                 return
             }
-
             if (ts.isBinaryExpression(u) && (u.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || u.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
                 scanExpr(u.left, inFinally)
                 const polarity = checkRmwGuardPolarity(u.left, false)
-                const prev = epochGuardedSinceAwait
-                const guardsRhs = seenAwait && (
+                const prev = scanner.epochGuardedSinceAwait
+                const guardsRhs = scanner.seenAwait && (
                     polarity === 'any'
                     || (u.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && polarity === 'fresh')
                     || (u.operatorToken.kind === ts.SyntaxKind.BarBarToken && polarity === 'stale')
                 )
-                if (guardsRhs) epochGuardedSinceAwait = true
+                if (guardsRhs) scanner.epochGuardedSinceAwait = true
                 scanExpr(u.right, inFinally)
-                if (guardsRhs) epochGuardedSinceAwait = prev
+                if (guardsRhs) scanner.epochGuardedSinceAwait = prev
                 return
             }
-
             if (ts.isConditionalExpression(u)) {
                 scanExpr(u.condition, inFinally)
                 const polarity = checkRmwGuardPolarity(u.condition, false)
-                const prev = epochGuardedSinceAwait
-                if (seenAwait && (polarity === 'any' || polarity === 'fresh')) epochGuardedSinceAwait = true
+                const prev = scanner.epochGuardedSinceAwait
+                if (scanner.seenAwait && (polarity === 'any' || polarity === 'fresh')) scanner.epochGuardedSinceAwait = true
                 scanExpr(u.whenTrue, inFinally)
-                epochGuardedSinceAwait = prev
-                if (seenAwait && (polarity === 'any' || polarity === 'stale')) epochGuardedSinceAwait = true
+                scanner.epochGuardedSinceAwait = prev
+                if (scanner.seenAwait && (polarity === 'any' || polarity === 'stale')) scanner.epochGuardedSinceAwait = true
                 scanExpr(u.whenFalse, inFinally)
-                epochGuardedSinceAwait = prev
+                scanner.epochGuardedSinceAwait = prev
                 return
             }
-
             if (ts.isBinaryExpression(u) && ASSIGN_OPS.has(u.operatorToken.kind)) {
-                // Compound assignments like `this.count += ...` read `this.count` too
-                const lhsProp = getThisPropertyName(u.left)
-                if (lhsProp && u.operatorToken.kind !== ts.SyntaxKind.EqualsToken && !seenAwait) {
-                    const lhsU = unwrapExpr(u.left)
-                    if (ts.isPropertyAccessExpression(lhsU)) recordFieldRead(lhsU, lhsProp)
-                }
-                scanExpr(u.right, inFinally)
-                if (u.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-                    const rhsU = unwrapExpr(u.right)
-                    const lhsU = unwrapExpr(u.left)
-                    if (lhsProp && ts.isIdentifier(rhsU)) {
-                        tokenComparisons.set(rhsU.text, { field: lhsProp, capturedAtAwait: awaitCount })
-                    }
-                    if (ts.isIdentifier(lhsU)) {
-                        const refField = getThisPropertyName(rhsU)
-                            ?? extractAssignedStateField(rhsU, 'class', container.stateFields)
-                        if (refField && !isCounterGuardName(refField)) {
-                            tokenComparisons.set(lhsU.text, { field: refField, capturedAtAwait: awaitCount })
-                        }
-                        else {
-                            tokenComparisons.delete(lhsU.text)
-                        }
-                        const snapKey = canonicalSnapshotExpr(rhsU)
-                        if (snapKey) {
-                            snapshotExprs.set(lhsU.text, { key: snapKey, capturedAtAwait: awaitCount })
-                        }
-                        else {
-                            snapshotExprs.delete(lhsU.text)
-                        }
-                        if (checkRmwGuardPolarity(rhsU, false) !== 'none') {
-                            epochSnapshots.add(lhsU.text)
-                        }
-                    }
-                }
-                if (lhsProp) {
-                    recordFieldWrite(u, lhsProp, u.right, inFinally)
-                    return
-                }
-                const rootProp = getRootThisPropertyName(u.left)
-                if (rootProp) {
-                    recordFieldWrite(u, rootProp, u.right, inFinally)
-                    return
-                }
-                scanExpr(u.left, inFinally)
+                scanRmwAssignExpr(u, inFinally, scanner)
                 return
             }
-
             if (ts.isPrefixUnaryExpression(u) || ts.isPostfixUnaryExpression(u)) {
                 if (u.operator === ts.SyntaxKind.PlusPlusToken || u.operator === ts.SyntaxKind.MinusMinusToken) {
                     const prop = getThisPropertyName(u.operand)
                     if (prop) {
-                        if (!seenAwait) {
+                        if (!scanner.seenAwait) {
                             const opU = unwrapExpr(u.operand)
                             if (ts.isPropertyAccessExpression(opU)) recordFieldRead(opU, prop)
                         }
@@ -3269,43 +3384,14 @@ function analyzeUnserializedMutatorsInClass(
                 scanExpr(u.operand, inFinally)
                 return
             }
-
             if (ts.isCallExpression(u)) {
-                const isSyncWrapper = isSyncCallbackWrapperCall(u)
-                for (const arg of u.arguments) {
-                    const argU = unwrapExpr(arg)
-                    if (isSyncWrapper && (ts.isArrowFunction(argU) || ts.isFunctionExpression(argU)) && !isAsyncFunction(argU)) {
-                        if (ts.isBlock(argU.body)) scanBlock(argU.body, inFinally)
-                        else scanExpr(argU.body, inFinally)
-                    }
-                    else {
-                        scanExpr(arg, inFinally)
-                    }
-                }
-                const calleeU = unwrapExpr(u.expression)
-                if (ts.isPropertyAccessExpression(calleeU) && MUTATING_COLLECTION_METHODS.has(calleeU.name.text)) {
-                    const recvProp = getThisPropertyName(calleeU.expression)
-                    if (recvProp) {
-                        recordFieldWrite(u, recvProp, undefined, inFinally)
-                        return
-                    }
-                }
-                if (ts.isPropertyAccessExpression(calleeU) && isThisRef(calleeU.expression) && STORE_MUTATOR_METHODS.has(calleeU.name.text)) {
-                    const keys = u.arguments.length > 0 ? extractObjectLiteralKeys(u.arguments[0]) : []
-                    for (const k of keys) recordFieldWrite(u, k, undefined, inFinally)
-                    return
-                }
-                scanExpr(u.expression, inFinally)
+                scanRmwCallExpr(u, inFinally, scanner)
                 return
             }
-
             if (ts.isPropertyAccessExpression(u) && isThisRef(u.expression)) {
-                if (!seenAwait) {
-                    recordFieldRead(u, u.name.text)
-                }
+                if (!scanner.seenAwait) recordFieldRead(u, u.name.text)
                 return
             }
-
             ts.forEachChild(u, (c) => {
                 if (ts.isExpression(c)) scanExpr(c, inFinally)
             })
@@ -3317,190 +3403,50 @@ function analyzeUnserializedMutatorsInClass(
                 return
             }
             if (ts.isVariableStatement(stmt)) {
-                for (const decl of stmt.declarationList.declarations) {
-                    if (!decl.initializer) continue
-                    const initU = unwrapExpr(decl.initializer)
-
-                    if (ts.isIdentifier(decl.name) && (ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) && !isAsyncFunction(initU)) {
-                        if (checkRmwGuardPolarity(initU.body, true) !== 'none') {
-                            localGuardFns.add(decl.name.text)
-                        }
-                        continue
-                    }
-
-                    scanExpr(decl.initializer, inFinally)
-
-                    if (ts.isIdentifier(decl.name)) {
-                        const prop = getThisPropertyName(decl.initializer)
-                            ?? extractAssignedStateField(decl.initializer, 'class', container.stateFields)
-                        if (prop) {
-                            if (isCounterGuardName(prop)) epochSnapshots.add(decl.name.text)
-                            else tokenComparisons.set(decl.name.text, { field: prop, capturedAtAwait: awaitCount })
-                        }
-                        else {
-                            // Also handle `const seq = ++this.epoch`
-                            walkSameFunction(decl.initializer, (n) => {
-                                if (ts.isExpression(n)) {
-                                    const p = getThisPropertyName(n)
-                                    if (p && isCounterGuardName(p)) epochSnapshots.add(decl.name.getText(sf))
-                                }
-                            })
-                        }
-                        const snapKey = canonicalSnapshotExpr(decl.initializer)
-                        if (snapKey) {
-                            snapshotExprs.set(decl.name.text, { key: snapKey, capturedAtAwait: awaitCount })
-                        }
-                        if (checkRmwGuardPolarity(decl.initializer, false) !== 'none') {
-                            epochSnapshots.add(decl.name.text)
-                        }
-                    }
-                }
+                scanRmwVariableStmt(stmt, inFinally, scanner)
                 return
             }
             if (ts.isExpressionStatement(stmt)) {
                 scanExpr(stmt.expression, inFinally)
                 return
             }
-            if (ts.isReturnStatement(stmt) && stmt.expression) {
-                scanExpr(stmt.expression, inFinally)
-                return
-            }
-            if (ts.isThrowStatement(stmt) && stmt.expression) {
+            if ((ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) && stmt.expression) {
                 scanExpr(stmt.expression, inFinally)
                 return
             }
             if (ts.isIfStatement(stmt)) {
-                scanExpr(stmt.expression, inFinally)
-                const polarity = checkRmwGuardPolarity(stmt.expression, false)
-                const thenTerm = definitelyTerminates(stmt.thenStatement)
-                const elseTerm = stmt.elseStatement ? definitelyTerminates(stmt.elseStatement) : false
-
-                const guardsFallthroughAfterThenTerm = seenAwait && thenTerm && !elseTerm && (polarity === 'any' || polarity === 'stale')
-                const guardsThenBranch = seenAwait && !thenTerm && (polarity === 'any' || polarity === 'fresh')
-                const guardsElseBranch = seenAwait && !thenTerm && !elseTerm && Boolean(stmt.elseStatement) && polarity === 'stale'
-
-                if (guardsFallthroughAfterThenTerm) {
-                    epochGuardedSinceAwait = true
-                }
-
-                // Reads inside a terminating branch (e.g. `if (this.client) return this.client`)
-                // cannot flow past the `if` into a subsequent `await`.
-                const savedReads = new Map(readBeforeAwait)
-                const savedTokens = new Map(tokenComparisons)
-                const savedSnapExprs = new Map(snapshotExprs)
-                const prevEpochGuard = epochGuardedSinceAwait
-                if (guardsThenBranch) {
-                    epochGuardedSinceAwait = true
-                }
-                scanStmt(stmt.thenStatement, inFinally)
-                if (!thenTerm && !(elseTerm && guardsThenBranch)) {
-                    epochGuardedSinceAwait = prevEpochGuard
-                }
-                if (thenTerm && !elseTerm) {
-                    readBeforeAwait.clear()
-                    for (const [k, v] of savedReads) readBeforeAwait.set(k, v)
-                    tokenComparisons.clear()
-                    for (const [k, v] of savedTokens) tokenComparisons.set(k, v)
-                    snapshotExprs.clear()
-                    for (const [k, v] of savedSnapExprs) snapshotExprs.set(k, v)
-                }
-
-                if (stmt.elseStatement) {
-                    const beforeElseReads = new Map(readBeforeAwait)
-                    const beforeElseTokens = new Map(tokenComparisons)
-                    const beforeElseSnapExprs = new Map(snapshotExprs)
-                    const beforeElseGuard = epochGuardedSinceAwait
-                    if (guardsElseBranch) {
-                        epochGuardedSinceAwait = true
-                    }
-                    scanStmt(stmt.elseStatement, inFinally)
-                    if (guardsElseBranch) {
-                        epochGuardedSinceAwait = beforeElseGuard
-                    }
-                    if (elseTerm && !thenTerm) {
-                        readBeforeAwait.clear()
-                        for (const [k, v] of beforeElseReads) readBeforeAwait.set(k, v)
-                        tokenComparisons.clear()
-                        for (const [k, v] of beforeElseTokens) tokenComparisons.set(k, v)
-                        snapshotExprs.clear()
-                        for (const [k, v] of beforeElseSnapExprs) snapshotExprs.set(k, v)
-                    }
-                }
+                scanRmwIfStmt(stmt, inFinally, scanner)
                 return
             }
             if (ts.isTryStatement(stmt)) {
-                const beforeTryEpochGuard = epochGuardedSinceAwait
-                scanBlock(stmt.tryBlock, inFinally)
-                const afterTryEpochGuard = epochGuardedSinceAwait
-                if (stmt.catchClause) {
-                    epochGuardedSinceAwait = beforeTryEpochGuard
-                    scanBlock(stmt.catchClause.block, inFinally)
-                    if (definitelyTerminates(stmt.catchClause.block)) {
-                        epochGuardedSinceAwait = afterTryEpochGuard
-                    }
-                    else {
-                        epochGuardedSinceAwait = afterTryEpochGuard && epochGuardedSinceAwait
-                    }
-                }
-                if (stmt.finallyBlock) scanBlock(stmt.finallyBlock, true)
+                scanRmwTryStmt(stmt, inFinally, scanner)
                 return
             }
-            if (ts.isForOfStatement(stmt)) {
-                scanExpr(stmt.expression, inFinally)
-                if (stmt.awaitModifier) {
-                    seenAwait = true
-                    awaitCount++
-                    lastAwaitLine = lineOf(sf, stmt)
-                    epochGuardedSinceAwait = false
-                }
-                scanStmt(stmt.statement, inFinally)
-                return
-            }
-            if (ts.isForInStatement(stmt)) {
-                scanExpr(stmt.expression, inFinally)
-                scanStmt(stmt.statement, inFinally)
-                return
-            }
-            if (ts.isForStatement(stmt)) {
-                if (stmt.initializer) {
-                    if (ts.isVariableDeclarationList(stmt.initializer)) {
-                        for (const d of stmt.initializer.declarations) {
-                            if (d.initializer) scanExpr(d.initializer, inFinally)
-                        }
-                    }
-                    else {
-                        scanExpr(stmt.initializer, inFinally)
-                    }
-                }
-                if (stmt.condition) scanExpr(stmt.condition, inFinally)
-                scanStmt(stmt.statement, inFinally)
-                if (stmt.incrementor) scanExpr(stmt.incrementor, inFinally)
-                return
-            }
-            if (ts.isWhileStatement(stmt)) {
-                scanExpr(stmt.expression, inFinally)
-                scanStmt(stmt.statement, inFinally)
-                return
-            }
-            if (ts.isDoStatement(stmt)) {
-                scanStmt(stmt.statement, inFinally)
-                scanExpr(stmt.expression, inFinally)
-                return
-            }
-            if (ts.isSwitchStatement(stmt)) {
-                scanExpr(stmt.expression, inFinally)
-                for (const c of stmt.caseBlock.clauses) {
-                    for (const s of c.statements) scanStmt(s, inFinally)
-                }
-                return
-            }
-            if (ts.isLabeledStatement(stmt)) {
-                scanStmt(stmt.statement, inFinally)
-            }
+            scanRmwLoopOrSwitchStmt(stmt, inFinally, scanner)
         }
 
         const scanBlock = (block: ts.Block, inFinally: boolean) => {
             for (const s of block.statements) scanStmt(s, inFinally)
+        }
+
+        const scanner: RmwScanner = {
+            sf,
+            container,
+            readBeforeAwait: new Map(),
+            tokenComparisons: new Map(),
+            snapshotExprs: new Map(),
+            epochSnapshots: new Set(),
+            localGuardFns: new Set(),
+            awaitCount: 0,
+            seenAwait: false,
+            lastAwaitLine: 0,
+            epochGuardedSinceAwait: false,
+            checkGuardPolarity: checkRmwGuardPolarity,
+            recordFieldRead,
+            recordFieldWrite,
+            scanExpr,
+            scanStmt,
+            scanBlock,
         }
 
         if (ts.isBlock(callable.body)) {
@@ -3567,6 +3513,7 @@ function collectModuleDateNowVars(sf: ts.SourceFile): Set<string> {
 export function analyzeAsyncRaces(
     fileContents: ReadonlyMap<string, string>,
     config?: AsyncRaceConfig,
+    _facts?: SemanticFacts,
 ): AsyncRaceReport {
     if (config?.enabled === false) {
         return {

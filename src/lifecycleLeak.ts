@@ -29,6 +29,8 @@
 
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { isTestFilePath, lineOf, unwrapExpr } from './astUtils'
+import type { SemanticFacts } from './semanticFacts'
 
 export interface LifecycleLeakConfig {
     enabled?: boolean
@@ -90,7 +92,6 @@ export const EMPTY_LIFECYCLE_REPORT: LifecycleLeakReport = {
 
 // ─── Constants & Matchers (applied only to AST identifier/path strings) ──────
 
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
 const SOURCE_FILE_RE = /\.[cm]?[jt]sx?$/i
 const DECL_FILE_RE = /\.d\.[cm]?ts$/i
 
@@ -163,22 +164,14 @@ function parseSourceFile(file: string, content: string): ts.SourceFile {
     return getParsedSourceFile(file, content)
 }
 
-function lineOf(sf: ts.SourceFile, node: ts.Node): number {
-    return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-}
-
 function normalizePath(file: string): string {
     return file.replace(/\\/g, '/')
-}
-
-function isTestFile(file: string): boolean {
-    return TEST_FILE_RE.test(normalizePath(file))
 }
 
 function shouldSkipFile(file: string, ignoreFiles?: readonly string[]): boolean {
     const norm = normalizePath(file)
     if (!SOURCE_FILE_RE.test(norm) || DECL_FILE_RE.test(norm)) return true
-    if (isTestFile(norm)) return true
+    if (isTestFilePath(norm)) return true
     if (!ignoreFiles || ignoreFiles.length === 0) return false
     for (const raw of ignoreFiles) {
         const pat = normalizePath(raw).trim()
@@ -193,19 +186,6 @@ function shouldSkipFile(file: string, ignoreFiles?: readonly string[]): boolean 
         }
     }
     return false
-}
-
-function unwrapExpr(node: ts.Expression): ts.Expression {
-    let cur = node
-    while (true) {
-        if (ts.isParenthesizedExpression(cur)) cur = cur.expression
-        else if (ts.isAsExpression(cur)) cur = cur.expression
-        else if (ts.isSatisfiesExpression(cur)) cur = cur.expression
-        else if (ts.isTypeAssertionExpression(cur)) cur = cur.expression
-        else if (ts.isNonNullExpression(cur)) cur = cur.expression
-        else break
-    }
-    return cur
 }
 
 function getPropertyNameText(name: ts.PropertyName | ts.BindingName): string | null {
@@ -1046,6 +1026,250 @@ function ensureResource(
     return created
 }
 
+function classifyResourceInitExpr(
+    ctx: OwnerAnalysisContext,
+    name: string,
+    targetKey: string,
+    expr: ts.Expression,
+    ln: number,
+    acquiredOutsideTeardown: boolean,
+    externalNames: ReadonlySet<string>,
+): void {
+    if (isNewExpressionOf(expr, 'Map')) {
+        ensureResource(ctx.resources, name, 'map', ln, acquiredOutsideTeardown)
+    }
+    else if (isNewExpressionOf(expr, 'Set')) {
+        ensureResource(ctx.resources, name, 'set', ln, acquiredOutsideTeardown)
+    }
+    else if (isNewExpressionOf(expr, 'AbortController')) {
+        ensureResource(ctx.resources, name, 'abort-controller', ln, acquiredOutsideTeardown)
+    }
+    else if (isTimerCall(expr)) {
+        ensureResource(ctx.resources, name, 'timer', ln, acquiredOutsideTeardown)
+    }
+    else if (isSubscriptionCall(expr)) {
+        ensureResource(ctx.resources, name, 'subscription', ln, acquiredOutsideTeardown)
+    }
+    else if (isEmptyArrayLiteral(expr) && isDisposerArrayName(name)) {
+        ensureResource(ctx.resources, name, 'disposer-array', ln, acquiredOutsideTeardown)
+    }
+    else if (isCreateElementCall(expr)) {
+        ctx.hasCreatedDomElements = true
+        ctx.createdDomTargets.add(targetKey)
+    }
+    else if (isExternalTargetExpr(expr, externalNames)) {
+        ctx.externalTargets.add(targetKey)
+    }
+}
+
+function getOwnedMemberName(
+    expr: ts.Expression,
+    ctx: OwnerAnalysisContext,
+    localVars: ReadonlySet<string>,
+): string | null {
+    if (ctx.kind === 'class') return getThisPropName(expr)
+    return ts.isIdentifier(expr) && !localVars.has(expr.text) && ctx.closureVars?.has(expr.text) ? expr.text : null
+}
+
+function scanAssignmentForResources(
+    node: ts.BinaryExpression,
+    ctx: OwnerAnalysisContext,
+    localVars: ReadonlySet<string>,
+    nextExternal: ReadonlySet<string>,
+    inTeardown: boolean,
+): void {
+    const left = unwrapExpr(node.left)
+    const right = unwrapExpr(node.right)
+
+    // Collect property-assigned close/exit handlers (e.g. ws.onclose = () => { ... }, this.ws.onclose = ...)
+    if (ts.isPropertyAccessExpression(left) && PAIRED_CLOSE_PROP_RE.test(left.name.text)) {
+        const handlerFn = resolveCallbackFunctionNode(right, node, ctx)
+        if (handlerFn) ctx.exitHandlers.push(handlerFn)
+    }
+
+    const targetName = getOwnedMemberName(left, ctx, localVars)
+    if (!targetName) return
+    const targetKey = ctx.kind === 'class' ? `this.${targetName}` : targetName
+    classifyResourceInitExpr(ctx, targetName, targetKey, right, lineOf(ctx.sf, node), !inTeardown, nextExternal)
+}
+
+function scanExitEventListenerCall(node: ts.CallExpression, ctx: OwnerAnalysisContext): void {
+    const callee = unwrapExpr(node.expression)
+    if (!ts.isPropertyAccessExpression(callee)) return
+    const m = callee.name.text
+    if (m !== 'on' && m !== 'once' && m !== 'addEventListener') return
+    const evArg = node.arguments[0] ? unwrapExpr(node.arguments[0]) : undefined
+    const cbArg = node.arguments[1] ? unwrapExpr(node.arguments[1]) : undefined
+    if (evArg && cbArg && (ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg)) && LIFECYCLE_EXIT_EVENTS.has(evArg.text)) {
+        const handlerFn = resolveCallbackFunctionNode(cbArg, node, ctx)
+        if (handlerFn) ctx.exitHandlers.push(handlerFn)
+    }
+}
+
+function scanSetOrAddCall(
+    node: ts.CallExpression,
+    obj: ts.Expression,
+    methodName: string,
+    ctx: OwnerAnalysisContext,
+    localVars: ReadonlySet<string>,
+): void {
+    const ownedName = extractOwnerRef(obj, ctx.kind, new Set(ctx.resources.keys()), undefined, localVars)
+    if (ownedName) {
+        const res = ctx.resources.get(ownedName)!
+        if (res.kind !== 'map' && res.kind !== 'set' && res.kind !== 'timer-collection' && res.kind !== 'abort-collection') return
+        res.mutated = true
+        const keyArg = node.arguments[0]
+        if (keyArg && !isLiteralKey(keyArg)) res.hasNonLiteralKey = true
+        const valArg = methodName === 'set' ? node.arguments[1] : node.arguments[0]
+        if (!valArg) return
+        if (isTimerCall(valArg)) res.kind = 'timer-collection'
+        else if (isNewExpressionOf(valArg, 'AbortController')) res.kind = 'abort-collection'
+        return
+    }
+    if (methodName !== 'add' || node.arguments.length === 0) return
+    const memberName = getOwnedMemberName(obj, ctx, localVars)
+    if (!memberName) return
+    const extractedCbs: ts.FunctionLikeDeclaration[] = []
+    for (const arg of node.arguments) {
+        if (isDisposerObjectLiteral(arg)) {
+            extractedCbs.push(...extractDisposerCallbacksFromArg(arg, node, ctx, false))
+        }
+    }
+    recordPushedMemberCallbacks(ctx, memberName, extractedCbs)
+}
+
+function scanDisposerPushCall(
+    node: ts.CallExpression,
+    obj: ts.Expression,
+    ctx: OwnerAnalysisContext,
+    localVars: ReadonlySet<string>,
+    inTeardown: boolean,
+): void {
+    const memberName = getOwnedMemberName(obj, ctx, localVars)
+    if (!memberName) return
+    const existing = ctx.resources.get(memberName)
+    const isDisposerName = isDisposerArrayName(memberName)
+    const isGeneralSubscriber = GENERAL_SUBSCRIBER_ARRAY_RE.test(memberName) && !isDisposerName
+    const hasDisposerObjArg = node.arguments.some(arg => isDisposerObjectLiteral(arg))
+    const hasCleanupReturnArg = hasDisposerObjArg || node.arguments.some(arg => {
+        const u = unwrapExpr(arg)
+        return isSubscriptionCall(u)
+            || isTimerCall(u)
+            || isNewExpressionOf(u, 'AbortController')
+            || (ts.isIdentifier(u) && isDisposerArrayName(u.text))
+    })
+    const hasFnArg = node.arguments.some(arg => {
+        const u = unwrapExpr(arg)
+        return ts.isArrowFunction(u) || ts.isFunctionExpression(u)
+    })
+
+    const isDisposerArr = existing?.kind === 'disposer-array'
+        || (isDisposerName && (hasCleanupReturnArg || hasFnArg))
+        || (!isGeneralSubscriber && hasCleanupReturnArg)
+
+    const extractedCbs: ts.FunctionLikeDeclaration[] = []
+    for (const arg of node.arguments) {
+        extractedCbs.push(...extractDisposerCallbacksFromArg(arg, node, ctx, isDisposerArr))
+    }
+    recordPushedMemberCallbacks(ctx, memberName, extractedCbs)
+
+    if (isDisposerArr) {
+        const res = ensureResource(ctx.resources, memberName, 'disposer-array', lineOf(ctx.sf, node), !inTeardown)
+        res.pushedCount++
+        for (const cb of extractedCbs) res.pushedCallbacks.push(cb)
+    }
+}
+
+function scanForwardedDisposerArgs(
+    node: ts.CallExpression,
+    targetMethod: OwnerMethod,
+    ctx: OwnerAnalysisContext,
+    inTeardown: boolean,
+): void {
+    for (let i = 0; i < node.arguments.length; i++) {
+        const arg = node.arguments[i]!
+        const hasDisposerObj = isDisposerObjectLiteral(arg)
+        const cbs = extractDisposerCallbacksFromArg(arg, node, ctx, false)
+        if (cbs.length === 0 && !hasDisposerObj) continue
+        const forwardedTarget = findForwardedDisposerTarget(targetMethod.node, i, ctx.kind, ctx)
+        if (!forwardedTarget) continue
+        recordPushedMemberCallbacks(ctx, forwardedTarget, cbs)
+        const existing = ctx.resources.get(forwardedTarget)
+        const isDispName = isDisposerArrayName(forwardedTarget)
+        if (existing?.kind === 'disposer-array' || isDispName || hasDisposerObj) {
+            const res = ensureResource(ctx.resources, forwardedTarget, 'disposer-array', lineOf(ctx.sf, node), !inTeardown)
+            res.pushedCount++
+            for (const cb of cbs) res.pushedCallbacks.push(cb)
+        }
+    }
+}
+
+function scanAddEventListenerCall(
+    node: ts.CallExpression,
+    obj: ts.Expression,
+    ctx: OwnerAnalysisContext,
+    localVars: ReadonlySet<string>,
+): void {
+    const targetKey = getTargetKey(obj, ctx.kind, ctx, localVars)
+    if (!targetKey) return
+    const evArg = unwrapExpr(node.arguments[0]!)
+    const eventName = (ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg))
+        ? evArg.text
+        : undefined
+    const opts = parseEventListenerOptions(node.arguments[2], ctx.kind, new Set(ctx.resources.keys()), localVars)
+    if (opts.once || isSelfRemovingTransientEventListener(node, targetKey, eventName, ctx, localVars)) return
+    const resKey = eventName ? `${targetKey}:${eventName}` : `${targetKey}:addEventListener`
+    if (ctx.resources.has(resKey)) return
+    const res = ensureResource(ctx.resources, resKey, 'event-listener', lineOf(ctx.sf, node), true)
+    res.targetKey = targetKey
+    res.eventName = eventName
+    res.signalController = opts.signalController
+    if (opts.hasSignal && !opts.signalController) {
+        res.once = true // managed externally by caller's AbortSignal
+    }
+}
+
+function scanCallForResources(
+    node: ts.CallExpression,
+    ctx: OwnerAnalysisContext,
+    localVars: ReadonlySet<string>,
+    inTeardown: boolean,
+): void {
+    scanExitEventListenerCall(node, ctx)
+    const callee = unwrapExpr(node.expression)
+    if (ts.isPropertyAccessExpression(callee)) {
+        const methodName = callee.name.text
+        const obj = unwrapExpr(callee.expression)
+
+        if (methodName === 'set' || methodName === 'add') {
+            scanSetOrAddCall(node, obj, methodName, ctx, localVars)
+        }
+        if (methodName === 'push' && node.arguments.length > 0) {
+            scanDisposerPushCall(node, obj, ctx, localVars, inTeardown)
+        }
+        if (ctx.kind === 'class' && unwrapExpr(obj).kind === ts.SyntaxKind.ThisKeyword && node.arguments.length > 0) {
+            const targetMethod = ctx.methods.get(methodName)
+            if (targetMethod) {
+                scanForwardedDisposerArgs(node, targetMethod, ctx, inTeardown)
+            }
+            else if (ctx.hasSuperclass && (methodName === '_register' || methodName === 'register')) {
+                for (const arg of node.arguments) {
+                    const cbs = extractDisposerCallbacksFromArg(arg, node, ctx, true)
+                    for (const cb of cbs) ctx.superRegisteredCallbacks.push(cb)
+                }
+            }
+        }
+        if (methodName === 'addEventListener' && !inTeardown && node.arguments.length >= 2) {
+            scanAddEventListenerCall(node, obj, ctx, localVars)
+        }
+        return
+    }
+    if (ctx.kind === 'factory' && ts.isIdentifier(callee) && node.arguments.length > 0) {
+        const targetMethod = ctx.methods.get(callee.text)
+        if (targetMethod) scanForwardedDisposerArgs(node, targetMethod, ctx, inTeardown)
+    }
+}
+
 function scanOwnerBodyForResources(
     root: ts.Node,
     ctx: OwnerAnalysisContext,
@@ -1054,34 +1278,24 @@ function scanOwnerBodyForResources(
     outerLocals: ReadonlySet<string>,
     initialExternalNames: ReadonlySet<string> = new Set(),
 ): void {
-    const mode = ctx.kind
     const visit = (
         node: ts.Node,
         localVars: ReadonlySet<string>,
         externalNames: ReadonlySet<string>,
         inTeardown: boolean,
     ): void => {
-        // Do not descend into nested classes
         if (node !== root && ts.isClassLike(node)) return
+        if (isClassBody && node !== root && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node))) return
 
-        // For class mode, non-arrow functions rebind `this`, so don't treat their `this` as outer class's `this`
-        if (isClassBody && node !== root && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node))) {
-            return
-        }
-
-        // Extend localVars and externalNames when entering an inner function
         let nextLocals = localVars
         let nextExternal = externalNames
         if (node !== root && isFunctionLikeNode(node)) {
             const fnLocals = collectSameFunctionLocalVars(node)
             nextLocals = new Set([...localVars, ...fnLocals])
             const fnParams = collectParamNames(node)
-            if (fnParams.size > 0) {
-                nextExternal = new Set([...externalNames, ...fnParams])
-            }
+            if (fnParams.size > 0) nextExternal = new Set([...externalNames, ...fnParams])
         }
 
-        // Track local variables derived from external targets (e.g. const { parent } = config; const doc = this.dom.ownerDocument)
         if (ts.isVariableDeclaration(node) && node.initializer && isExternalTargetExpr(node.initializer, nextExternal)) {
             const ids: string[] = []
             collectBindingIdentifiers(node.name, ids)
@@ -1092,245 +1306,12 @@ function scanOwnerBodyForResources(
             }
         }
 
-        // Track any createElement / createElementNS call inside this owner
-        if (ts.isCallExpression(node) && isCreateElementCall(node)) {
-            ctx.hasCreatedDomElements = true
-        }
-
-        // 1. Assignments: this.x = ... or closureVar = ... or ws.onclose = ...
-        if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-            const left = unwrapExpr(node.left)
-            const right = unwrapExpr(node.right)
-
-            // Collect property-assigned close/exit handlers (e.g. ws.onclose = () => { ... }, this.ws.onclose = ...)
-            if (ts.isPropertyAccessExpression(left) && PAIRED_CLOSE_PROP_RE.test(left.name.text)) {
-                const handlerFn = resolveCallbackFunctionNode(right, node, ctx)
-                if (handlerFn) {
-                    ctx.exitHandlers.push(handlerFn)
-                }
-            }
-
-            const targetName = mode === 'class'
-                ? getThisPropName(left)
-                : (ts.isIdentifier(left) && !localVars.has(left.text) && ctx.closureVars?.has(left.text) ? left.text : null)
-
-            if (targetName) {
-                const ln = lineOf(ctx.sf, node)
-                const targetKey = mode === 'class' ? `this.${targetName}` : targetName
-                if (isNewExpressionOf(right, 'Map')) {
-                    ensureResource(ctx.resources, targetName, 'map', ln, !inTeardown)
-                }
-                else if (isNewExpressionOf(right, 'Set')) {
-                    ensureResource(ctx.resources, targetName, 'set', ln, !inTeardown)
-                }
-                else if (isNewExpressionOf(right, 'AbortController')) {
-                    ensureResource(ctx.resources, targetName, 'abort-controller', ln, !inTeardown)
-                }
-                else if (isTimerCall(right)) {
-                    // Ignore if immediately cleared on the same line (rare, guarded anyway)
-                    ensureResource(ctx.resources, targetName, 'timer', ln, !inTeardown)
-                }
-                else if (isSubscriptionCall(right)) {
-                    ensureResource(ctx.resources, targetName, 'subscription', ln, !inTeardown)
-                }
-                else if (isEmptyArrayLiteral(right) && isDisposerArrayName(targetName)) {
-                    ensureResource(ctx.resources, targetName, 'disposer-array', ln, !inTeardown)
-                }
-                else if (isCreateElementCall(right)) {
-                    ctx.hasCreatedDomElements = true
-                    ctx.createdDomTargets.add(targetKey)
-                }
-                else if (isExternalTargetExpr(right, nextExternal)) {
-                    ctx.externalTargets.add(targetKey)
-                }
-            }
-        }
-
-        // 1b. Collect lifecycle exit/close event handlers (e.g. this.child.on('exit', finish), this.ws.on('close', ...))
         if (ts.isCallExpression(node)) {
-            const callee = unwrapExpr(node.expression)
-            if (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'on' || callee.name.text === 'once' || callee.name.text === 'addEventListener')) {
-                const evArg = node.arguments[0] ? unwrapExpr(node.arguments[0]) : undefined
-                const cbArg = node.arguments[1] ? unwrapExpr(node.arguments[1]) : undefined
-                if (evArg && cbArg && (ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg)) && LIFECYCLE_EXIT_EVENTS.has(evArg.text)) {
-                    const handlerFn = resolveCallbackFunctionNode(cbArg, node, ctx)
-                    if (handlerFn) {
-                        ctx.exitHandlers.push(handlerFn)
-                    }
-                }
-            }
+            if (isCreateElementCall(node)) ctx.hasCreatedDomElements = true
+            scanCallForResources(node, ctx, localVars, inTeardown)
         }
-
-        // 2. Method calls on owned resources (.set, .add, .push) & addEventListener
-        if (ts.isCallExpression(node)) {
-            const callee = unwrapExpr(node.expression)
-            if (ts.isPropertyAccessExpression(callee)) {
-                const methodName = callee.name.text
-                const obj = unwrapExpr(callee.expression)
-
-                // Map.set / Set.add (and DisposableStore.add({ dispose: ... }))
-                if (methodName === 'set' || methodName === 'add') {
-                    const ownedName = extractOwnerRef(obj, mode, new Set(ctx.resources.keys()), undefined, localVars)
-                    if (ownedName) {
-                        const res = ctx.resources.get(ownedName)!
-                        if (res.kind === 'map' || res.kind === 'set' || res.kind === 'timer-collection' || res.kind === 'abort-collection') {
-                            res.mutated = true
-                            const keyArg = node.arguments[0]
-                            if (keyArg && !isLiteralKey(keyArg)) {
-                                res.hasNonLiteralKey = true
-                            }
-                            const valArg = methodName === 'set' ? node.arguments[1] : node.arguments[0]
-                            if (valArg) {
-                                if (isTimerCall(valArg)) {
-                                    res.kind = 'timer-collection'
-                                }
-                                else if (isNewExpressionOf(valArg, 'AbortController')) {
-                                    res.kind = 'abort-collection'
-                                }
-                            }
-                        }
-                    }
-                    else if (methodName === 'add' && node.arguments.length > 0) {
-                        const memberName = mode === 'class'
-                            ? getThisPropName(obj)
-                            : (ts.isIdentifier(obj) && !localVars.has(obj.text) && ctx.closureVars?.has(obj.text) ? obj.text : null)
-                        if (memberName) {
-                            const extractedCbs: ts.FunctionLikeDeclaration[] = []
-                            for (const arg of node.arguments) {
-                                if (isDisposerObjectLiteral(arg)) {
-                                    extractedCbs.push(...extractDisposerCallbacksFromArg(arg, node, ctx, false))
-                                }
-                            }
-                            recordPushedMemberCallbacks(ctx, memberName, extractedCbs)
-                        }
-                    }
-                }
-
-                // disposers.push(...) / unsubs.push(...) / _session.push(...)
-                if (methodName === 'push' && node.arguments.length > 0) {
-                    const memberName = mode === 'class'
-                        ? getThisPropName(obj)
-                        : (ts.isIdentifier(obj) && !localVars.has(obj.text) && ctx.closureVars?.has(obj.text) ? obj.text : null)
-
-                    if (memberName) {
-                        const existing = ctx.resources.get(memberName)
-                        const isDisposerName = isDisposerArrayName(memberName)
-                        const isGeneralSubscriber = GENERAL_SUBSCRIBER_ARRAY_RE.test(memberName) && !isDisposerName
-                        const hasDisposerObjArg = node.arguments.some(arg => isDisposerObjectLiteral(arg))
-                        const hasCleanupReturnArg = hasDisposerObjArg || node.arguments.some(arg => {
-                            const u = unwrapExpr(arg)
-                            return isSubscriptionCall(u)
-                                || isTimerCall(u)
-                                || isNewExpressionOf(u, 'AbortController')
-                                || (ts.isIdentifier(u) && isDisposerArrayName(u.text))
-                        })
-                        const hasFnArg = node.arguments.some(arg => {
-                            const u = unwrapExpr(arg)
-                            return ts.isArrowFunction(u) || ts.isFunctionExpression(u)
-                        })
-
-                        const isDisposerArr = existing?.kind === 'disposer-array'
-                            || (isDisposerName && (hasCleanupReturnArg || hasFnArg))
-                            || (!isGeneralSubscriber && hasCleanupReturnArg)
-
-                        const extractedCbs: ts.FunctionLikeDeclaration[] = []
-                        for (const arg of node.arguments) {
-                            extractedCbs.push(...extractDisposerCallbacksFromArg(arg, node, ctx, isDisposerArr))
-                        }
-                        recordPushedMemberCallbacks(ctx, memberName, extractedCbs)
-
-                        if (isDisposerArr) {
-                            const res = ensureResource(ctx.resources, memberName, 'disposer-array', lineOf(ctx.sf, node), !inTeardown)
-                            res.pushedCount++
-                            for (const cb of extractedCbs) {
-                                res.pushedCallbacks.push(cb)
-                            }
-                        }
-                    }
-                }
-
-                // Helper forwarding into a disposer array / superclass _register (e.g. this._register({ dispose: () => ... }))
-                if (mode === 'class' && unwrapExpr(obj).kind === ts.SyntaxKind.ThisKeyword && node.arguments.length > 0) {
-                    const targetMethod = ctx.methods.get(methodName)
-                    if (targetMethod) {
-                        for (let i = 0; i < node.arguments.length; i++) {
-                            const arg = node.arguments[i]!
-                            const hasDisposerObj = isDisposerObjectLiteral(arg)
-                            const cbs = extractDisposerCallbacksFromArg(arg, node, ctx, false)
-                            if (cbs.length === 0 && !hasDisposerObj) continue
-                            const forwardedTarget = findForwardedDisposerTarget(targetMethod.node, i, mode, ctx)
-                            if (forwardedTarget) {
-                                recordPushedMemberCallbacks(ctx, forwardedTarget, cbs)
-                                const existing = ctx.resources.get(forwardedTarget)
-                                const isDispName = isDisposerArrayName(forwardedTarget)
-                                if (existing?.kind === 'disposer-array' || isDispName || hasDisposerObj) {
-                                    const res = ensureResource(ctx.resources, forwardedTarget, 'disposer-array', lineOf(ctx.sf, node), !inTeardown)
-                                    res.pushedCount++
-                                    for (const cb of cbs) res.pushedCallbacks.push(cb)
-                                }
-                            }
-                        }
-                    }
-                    else if (ctx.hasSuperclass && (methodName === '_register' || methodName === 'register')) {
-                        for (const arg of node.arguments) {
-                            const cbs = extractDisposerCallbacksFromArg(arg, node, ctx, true)
-                            for (const cb of cbs) ctx.superRegisteredCallbacks.push(cb)
-                        }
-                    }
-                }
-
-                // target.addEventListener(event, handler, options?)
-                if (methodName === 'addEventListener' && !inTeardown && node.arguments.length >= 2) {
-                    const targetKey = getTargetKey(obj, mode, ctx, localVars)
-                    if (targetKey) {
-                        const evArg = unwrapExpr(node.arguments[0]!)
-                        const eventName = (ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg))
-                            ? evArg.text
-                            : undefined
-                        const opts = parseEventListenerOptions(
-                            node.arguments[2],
-                            mode,
-                            new Set(ctx.resources.keys()),
-                            localVars,
-                        )
-                        if (!opts.once && !isSelfRemovingTransientEventListener(node, targetKey, eventName, ctx, localVars)) {
-                            const resKey = eventName ? `${targetKey}:${eventName}` : `${targetKey}:addEventListener`
-                            if (!ctx.resources.has(resKey)) {
-                                const res = ensureResource(ctx.resources, resKey, 'event-listener', lineOf(ctx.sf, node), true)
-                                res.targetKey = targetKey
-                                res.eventName = eventName
-                                res.signalController = opts.signalController
-                                // If passed an external/unknown signal object (`{ signal }`), don't flag as unhandled
-                                if (opts.hasSignal && !opts.signalController) {
-                                    res.once = true // managed externally by caller's AbortSignal
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            else if (mode === 'factory' && ts.isIdentifier(callee) && node.arguments.length > 0) {
-                const targetMethod = ctx.methods.get(callee.text)
-                if (targetMethod) {
-                    for (let i = 0; i < node.arguments.length; i++) {
-                        const arg = node.arguments[i]!
-                        const hasDisposerObj = isDisposerObjectLiteral(arg)
-                        const cbs = extractDisposerCallbacksFromArg(arg, node, ctx, false)
-                        if (cbs.length === 0 && !hasDisposerObj) continue
-                        const forwardedTarget = findForwardedDisposerTarget(targetMethod.node, i, mode, ctx)
-                        if (forwardedTarget) {
-                            recordPushedMemberCallbacks(ctx, forwardedTarget, cbs)
-                            const existing = ctx.resources.get(forwardedTarget)
-                            const isDispName = isDisposerArrayName(forwardedTarget)
-                            if (existing?.kind === 'disposer-array' || isDispName || hasDisposerObj) {
-                                const res = ensureResource(ctx.resources, forwardedTarget, 'disposer-array', lineOf(ctx.sf, node), !inTeardown)
-                                res.pushedCount++
-                                for (const cb of cbs) res.pushedCallbacks.push(cb)
-                            }
-                        }
-                    }
-                }
-            }
+        else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+            scanAssignmentForResources(node, ctx, localVars, nextExternal, inTeardown)
         }
 
         ts.forEachChild(node, child => visit(child, nextLocals, nextExternal, inTeardown))
@@ -1377,74 +1358,85 @@ function mergeCleanupSummary(dst: CleanupSummary, src: CleanupSummary): void {
     if (src.calledSuperTeardown) dst.calledSuperTeardown = true
 }
 
+interface ParamCleanupFlags {
+    cleaned: boolean
+    deleted: boolean
+    drained: boolean
+}
+
+function recordHelperParamMethodCleanup(method: string, resourceKind: ResourceKind, flags: ParamCleanupFlags): void {
+    if (method === 'clear' && (resourceKind === 'map' || resourceKind === 'set' || resourceKind === 'timer-collection' || resourceKind === 'abort-collection')) {
+        flags.cleaned = true
+    }
+    else if (method === 'delete' && (resourceKind === 'map' || resourceKind === 'set')) {
+        flags.cleaned = true
+        flags.deleted = true
+    }
+    else if (method === 'abort' && resourceKind === 'abort-controller') {
+        flags.cleaned = true
+    }
+    else if (SUBSCRIPTION_CLEANUP_METHODS.has(method) && resourceKind === 'subscription') {
+        flags.cleaned = true
+    }
+    else if (method === 'forEach' && (resourceKind === 'disposer-array' || resourceKind === 'timer-collection' || resourceKind === 'abort-collection')) {
+        flags.cleaned = true
+        if (resourceKind === 'disposer-array') flags.drained = true
+    }
+    else if (method === 'splice' && (resourceKind === 'disposer-array' || resourceKind === 'timer-collection' || resourceKind === 'abort-collection')) {
+        flags.cleaned = true
+    }
+}
+
+function inspectHelperParamCallNode(
+    node: ts.CallExpression,
+    pName: string,
+    resourceKind: ResourceKind,
+    flags: ParamCleanupFlags,
+): void {
+    const callee = unwrapExpr(node.expression)
+    if (isSimpleCallee(callee, TIMER_CLEAR_NAMES) && node.arguments.some(a => {
+        const u = unwrapExpr(a)
+        return ts.isIdentifier(u) && u.text === pName
+    })) {
+        flags.cleaned = true
+    }
+    if (ts.isIdentifier(callee) && callee.text === pName && resourceKind === 'subscription') {
+        flags.cleaned = true
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+        const obj = unwrapExpr(callee.expression)
+        if (ts.isIdentifier(obj) && obj.text === pName) {
+            recordHelperParamMethodCleanup(callee.name.text, resourceKind, flags)
+        }
+    }
+}
+
 function inspectHelperParamCleanup(
     helper: ts.FunctionLikeDeclaration,
     paramIndex: number,
     resourceKind: ResourceKind,
     sf: ts.SourceFile,
-): { cleaned: boolean, deleted: boolean, drained: boolean } {
+): ParamCleanupFlags {
     const param = helper.parameters[paramIndex]
     if (!param || !ts.isIdentifier(param.name) || !helper.body) {
         return { cleaned: false, deleted: false, drained: false }
     }
     const pName = param.name.text
-    let cleaned = false
-    let deleted = false
-    let drained = false
+    const flags: ParamCleanupFlags = { cleaned: false, deleted: false, drained: false }
 
     const visit = (node: ts.Node): void => {
         if (ts.isCallExpression(node)) {
-            const callee = unwrapExpr(node.expression)
-            // clearTimeout(p) / clearInterval(p)
-            if (isSimpleCallee(callee, TIMER_CLEAR_NAMES) && node.arguments.some(a => {
-                const u = unwrapExpr(a)
-                return ts.isIdentifier(u) && u.text === pName
-            })) {
-                cleaned = true
-            }
-            // p() / p?.()
-            if (ts.isIdentifier(callee) && callee.text === pName) {
-                if (resourceKind === 'subscription') cleaned = true
-            }
-            // p.clear() / p.delete() / p.abort() / p.unsubscribe() / p.forEach() / p.splice()
-            if (ts.isPropertyAccessExpression(callee)) {
-                const obj = unwrapExpr(callee.expression)
-                const m = callee.name.text
-                if (ts.isIdentifier(obj) && obj.text === pName) {
-                    if (m === 'clear' && (resourceKind === 'map' || resourceKind === 'set' || resourceKind === 'timer-collection' || resourceKind === 'abort-collection')) {
-                        cleaned = true
-                    }
-                    else if (m === 'delete' && (resourceKind === 'map' || resourceKind === 'set')) {
-                        cleaned = true
-                        deleted = true
-                    }
-                    else if (m === 'abort' && resourceKind === 'abort-controller') {
-                        cleaned = true
-                    }
-                    else if (SUBSCRIPTION_CLEANUP_METHODS.has(m) && resourceKind === 'subscription') {
-                        cleaned = true
-                    }
-                    else if (m === 'forEach' && (resourceKind === 'disposer-array' || resourceKind === 'timer-collection' || resourceKind === 'abort-collection')) {
-                        cleaned = true
-                        if (resourceKind === 'disposer-array') drained = true
-                    }
-                    else if (m === 'splice' && (resourceKind === 'disposer-array' || resourceKind === 'timer-collection' || resourceKind === 'abort-collection')) {
-                        cleaned = true
-                    }
-                }
-            }
+            inspectHelperParamCallNode(node, pName, resourceKind, flags)
         }
-        if (ts.isForOfStatement(node)) {
+        else if (ts.isForOfStatement(node)) {
             let iter = unwrapExpr(node.expression)
             while (ts.isCallExpression(iter) && ts.isPropertyAccessExpression(unwrapExpr(iter.expression))) {
                 iter = unwrapExpr((unwrapExpr(iter.expression) as ts.PropertyAccessExpression).expression)
             }
-            const isOverParam = ts.isIdentifier(iter) && iter.text === pName
-            if (isOverParam) {
-                if (resourceKind === 'disposer-array' || resourceKind === 'timer-collection' || resourceKind === 'abort-collection') {
-                    cleaned = true
-                    if (resourceKind === 'disposer-array') drained = true
-                }
+            if (ts.isIdentifier(iter) && iter.text === pName
+                && (resourceKind === 'disposer-array' || resourceKind === 'timer-collection' || resourceKind === 'abort-collection')) {
+                flags.cleaned = true
+                if (resourceKind === 'disposer-array') flags.drained = true
             }
         }
         ts.forEachChild(node, visit)
@@ -1452,7 +1444,362 @@ function inspectHelperParamCleanup(
 
     void sf
     visit(helper.body)
-    return { cleaned, deleted, drained }
+    return flags
+}
+
+interface TeardownScanContext {
+    fnNode: ts.FunctionLikeDeclaration
+    ctx: OwnerAnalysisContext
+    mode: 'class' | 'factory'
+    hop: number
+    knownNames: ReadonlySet<string>
+    aliases: Map<string, string>
+    multiAliases: Map<string, string[]>
+    localShadowed: Set<string>
+    summary: CleanupSummary
+    resolveAliasSources: (init: ts.Expression) => string[]
+    resolveAliasSource: (init: ts.Expression) => string | null
+    markCleaned: (resName: string, viaDelete?: boolean) => void
+    markDrainedDisposer: (resName: string) => void
+    recurseTeardown: (targetFn: ts.FunctionLikeDeclaration, nextShadowed: ReadonlySet<string>) => void
+}
+
+function checkTeardownIterationCall(
+    n: ts.CallExpression,
+    loopVars: ReadonlySet<string>,
+    resName: string,
+    res: OwnedResource | undefined,
+    hasPushedCbs: boolean,
+    td: TeardownScanContext,
+): void {
+    const callee = unwrapExpr(n.expression)
+    if (isSimpleCallee(callee, TIMER_CLEAR_NAMES) && n.arguments.some(a => {
+        const u = unwrapExpr(a)
+        return ts.isIdentifier(u) && loopVars.has(u.text)
+    })) {
+        if (res?.kind === 'timer-collection') td.markCleaned(resName)
+        else if (res?.kind === 'disposer-array') td.markDrainedDisposer(resName)
+    }
+    if (ts.isIdentifier(callee) && loopVars.has(callee.text) && (res?.kind === 'disposer-array' || hasPushedCbs)) {
+        td.markDrainedDisposer(resName)
+    }
+    if (!ts.isPropertyAccessExpression(callee)) return
+    const obj = unwrapExpr(callee.expression)
+    const m = callee.name.text
+    if (ts.isIdentifier(obj) && loopVars.has(obj.text)) {
+        if (m === 'abort') {
+            if (res?.kind === 'abort-collection') td.markCleaned(resName)
+            else if (res?.kind === 'disposer-array') td.markDrainedDisposer(resName)
+        }
+        if (SUBSCRIPTION_CLEANUP_METHODS.has(m) && (res?.kind === 'disposer-array' || hasPushedCbs)) {
+            td.markDrainedDisposer(resName)
+        }
+    }
+    if (m === 'delete' && res) {
+        const target = extractOwnerRef(obj, td.mode, td.knownNames, td.aliases, td.localShadowed)
+        if (target === resName) td.markCleaned(resName, true)
+    }
+}
+
+function checkTeardownIterationBody(
+    body: ts.Node,
+    loopVars: ReadonlySet<string>,
+    resName: string,
+    td: TeardownScanContext,
+): void {
+    const res = td.ctx.resources.get(resName)
+    const hasPushedCbs = td.ctx.pushedMemberCallbacks.has(resName)
+    if (!res && !hasPushedCbs) return
+    const check = (n: ts.Node): void => {
+        if (ts.isCallExpression(n)) {
+            checkTeardownIterationCall(n, loopVars, resName, res, hasPushedCbs, td)
+        }
+        ts.forEachChild(n, check)
+    }
+    check(body)
+}
+
+function scanTeardownForOfStmt(node: ts.ForOfStatement, td: TeardownScanContext): void {
+    const sourceResources = td.resolveAliasSources(node.expression)
+    if (sourceResources.length === 0) return
+    const loopVars = new Set<string>()
+    if (ts.isVariableDeclarationList(node.initializer)) {
+        for (const d of node.initializer.declarations) {
+            const ids: string[] = []
+            collectBindingIdentifiers(d.name, ids)
+            for (const id of ids) loopVars.add(id)
+        }
+    }
+    else if (ts.isIdentifier(node.initializer)) {
+        loopVars.add(node.initializer.text)
+    }
+    if (loopVars.size === 0) return
+    for (const sourceRes of sourceResources) {
+        checkTeardownIterationBody(node.statement, loopVars, sourceRes, td)
+    }
+}
+
+function scanTeardownForOrWhileLoop(node: ts.ForStatement | ts.WhileStatement, td: TeardownScanContext): void {
+    const extractIndexedOrPoppedArray = (expr: ts.Expression): string | null => {
+        const u = unwrapExpr(expr)
+        if (ts.isElementAccessExpression(u)) {
+            return extractOwnerRef(u.expression, td.mode, td.knownNames, td.aliases, td.localShadowed)
+        }
+        if (ts.isCallExpression(u)) {
+            const innerCallee = unwrapExpr(u.expression)
+            if (ts.isPropertyAccessExpression(innerCallee) && (innerCallee.name.text === 'pop' || innerCallee.name.text === 'shift')) {
+                return extractOwnerRef(innerCallee.expression, td.mode, td.knownNames, td.aliases, td.localShadowed)
+            }
+        }
+        return null
+    }
+    const isTrackedDisposer = (name: string | null): name is string =>
+        !!name && (td.ctx.resources.get(name)?.kind === 'disposer-array' || td.ctx.pushedMemberCallbacks.has(name))
+
+    const checkLoopBody = (n: ts.Node): void => {
+        if (ts.isCallExpression(n)) {
+            const callee = unwrapExpr(n.expression)
+            const directArr = extractIndexedOrPoppedArray(callee)
+            if (isTrackedDisposer(directArr)) {
+                td.markDrainedDisposer(directArr)
+            }
+            else if (ts.isPropertyAccessExpression(callee) && SUBSCRIPTION_CLEANUP_METHODS.has(callee.name.text)) {
+                const methodArr = extractIndexedOrPoppedArray(callee.expression)
+                if (isTrackedDisposer(methodArr)) td.markDrainedDisposer(methodArr)
+            }
+        }
+        ts.forEachChild(n, checkLoopBody)
+    }
+    checkLoopBody(node.statement)
+}
+
+function forwardTeardownHelperArgs(
+    node: ts.CallExpression,
+    helperFn: ts.FunctionLikeDeclaration,
+    td: TeardownScanContext,
+): void {
+    for (let i = 0; i < node.arguments.length; i++) {
+        for (const argRes of td.resolveAliasSources(node.arguments[i]!)) {
+            const res = td.ctx.resources.get(argRes)
+            const resKind: ResourceKind = res?.kind ?? 'disposer-array'
+            const result = inspectHelperParamCleanup(helperFn, i, resKind, td.ctx.sf)
+            if (result.drained) td.markDrainedDisposer(argRes)
+            else if (result.cleaned && res) td.markCleaned(argRes, result.deleted)
+        }
+    }
+}
+
+function scanTeardownTimerOrExtraCall(node: ts.CallExpression, callee: ts.Expression, td: TeardownScanContext): void {
+    if (isSimpleCallee(callee, TIMER_CLEAR_NAMES) && node.arguments[0]) {
+        td.summary.performedResourceTeardown = true
+        const arg0 = unwrapExpr(node.arguments[0])
+        const resName = td.resolveAliasSource(arg0)
+        const res = resName ? td.ctx.resources.get(resName) : undefined
+        if (resName && res) {
+            if (res.kind === 'timer' || res.kind === 'timer-collection') td.markCleaned(resName)
+        }
+        else {
+            const anyMember = extractAnyOwnedMemberName(arg0, td.mode, td.ctx, td.aliases, td.localShadowed)
+            if (anyMember) {
+                td.summary.cleanedAnyOwnedMember = true
+                td.summary.cleanedOtherMembers.add(anyMember)
+            }
+        }
+        return
+    }
+    if (isSimpleCallee(callee, EXTRA_TEARDOWN_CALL_NAMES)) {
+        td.summary.performedResourceTeardown = true
+        if (node.arguments[0]) {
+            const anyMember = extractAnyOwnedMemberName(unwrapExpr(node.arguments[0]), td.mode, td.ctx, td.aliases, td.localShadowed)
+            if (anyMember) {
+                td.summary.cleanedAnyOwnedMember = true
+                td.summary.cleanedOtherMembers.add(anyMember)
+            }
+        }
+    }
+}
+
+function scanTeardownEventOrDomMethod(
+    node: ts.CallExpression,
+    m: string,
+    obj: ts.Expression,
+    td: TeardownScanContext,
+): void {
+    if (m === 'removeEventListener' && node.arguments[0]) {
+        td.summary.performedResourceTeardown = true
+        const targetKey = getTargetKey(obj, td.mode, td.ctx, td.localShadowed)
+        if (!targetKey) return
+        const evArg = unwrapExpr(node.arguments[0])
+        const evKey = (ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg))
+            ? `${targetKey}:${evArg.text}`
+            : `${targetKey}:*`
+        td.summary.cleanedEvents.add(evKey)
+        td.summary.cleanedAnyOwnedMember = true
+        td.summary.cleanedOtherMembers.add(targetKey)
+        return
+    }
+    if (m === 'removeAllListeners') {
+        td.summary.performedResourceTeardown = true
+        const targetKey = getTargetKey(obj, td.mode, td.ctx, td.localShadowed)
+        if (!targetKey) return
+        td.summary.cleanedEvents.add(`${targetKey}:*`)
+        td.summary.cleanedAnyOwnedMember = true
+        td.summary.cleanedOtherMembers.add(targetKey)
+        return
+    }
+    if (m === 'remove') {
+        const targetKey = getTargetKey(obj, td.mode, td.ctx, td.localShadowed)
+        if (targetKey && td.ctx.createdDomTargets.has(targetKey)) {
+            td.summary.cleanedEvents.add(`${targetKey}:*`)
+            td.summary.cleanedAnyOwnedMember = true
+            td.summary.cleanedOtherMembers.add(targetKey)
+            td.summary.performedResourceTeardown = true
+            td.summary.detachedDomRoot = true
+        }
+        else if (td.ctx.hasCreatedDomElements && (!targetKey || !isGlobalOrExternalTargetKey(targetKey, td.ctx))) {
+            const knownRes = td.resolveAliasSource(obj)
+            if (!knownRes || !td.ctx.resources.has(knownRes)) {
+                td.summary.detachedDomRoot = true
+                td.summary.performedResourceTeardown = true
+            }
+        }
+        return
+    }
+    if (m === 'replaceChildren' || m === 'removeChild') {
+        td.summary.detachedDomRoot = true
+        td.summary.performedResourceTeardown = true
+        const targetKey = getTargetKey(obj, td.mode, td.ctx, td.localShadowed)
+        if (targetKey) {
+            td.summary.cleanedAnyOwnedMember = true
+            td.summary.cleanedOtherMembers.add(targetKey)
+        }
+    }
+}
+
+function scanTeardownResourceMethod(
+    node: ts.CallExpression,
+    m: string,
+    obj: ts.Expression,
+    td: TeardownScanContext,
+): void {
+    const objSources = td.resolveAliasSources(obj)
+    if (m === 'forEach' && node.arguments[0] && objSources.length > 0) {
+        const cb = unwrapExpr(node.arguments[0])
+        if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+            const paramIds: string[] = []
+            for (const p of cb.parameters) collectBindingIdentifiers(p.name, paramIds)
+            if (paramIds.length > 0) {
+                const paramSet = new Set(paramIds)
+                for (const srcRes of objSources) checkTeardownIterationBody(cb.body, paramSet, srcRes, td)
+            }
+        }
+        return
+    }
+    if (objSources.length === 1) {
+        const resName = objSources[0]!
+        const res = td.ctx.resources.get(resName)
+        if (res) {
+            if (m === 'clear' && (res.kind === 'map' || res.kind === 'set')) td.markCleaned(resName)
+            else if (m === 'delete' && (res.kind === 'map' || res.kind === 'set')) td.markCleaned(resName, true)
+            else if (m === 'abort' && (res.kind === 'abort-controller' || res.kind === 'abort-collection')) td.markCleaned(resName)
+            else if (SUBSCRIPTION_CLEANUP_METHODS.has(m) && res.kind === 'subscription') td.markCleaned(resName)
+            else if (m === 'splice' && res.kind === 'disposer-array' && isDrainSpliceCall(node)) td.markCleaned(resName)
+        }
+        else if (td.ctx.pushedMemberCallbacks.has(resName) && DISPOSER_STORE_CLEANUP_METHODS.has(m)) {
+            td.markDrainedDisposer(resName)
+        }
+        return
+    }
+    if (GENERIC_CLEANUP_METHODS.has(m)) {
+        const otherMember = extractAnyOwnedMemberName(obj, td.mode, td.ctx, td.aliases, td.localShadowed)
+        if (otherMember) {
+            td.summary.cleanedAnyOwnedMember = true
+            td.summary.cleanedOtherMembers.add(otherMember)
+        }
+    }
+}
+
+function scanTeardownPropertyCall(
+    node: ts.CallExpression,
+    callee: ts.PropertyAccessExpression,
+    td: TeardownScanContext,
+): void {
+    const m = callee.name.text
+    const obj = unwrapExpr(callee.expression)
+
+    if (td.mode === 'class' && obj.kind === ts.SyntaxKind.SuperKeyword && FULL_TEARDOWN_RE.test(m)) {
+        td.summary.calledSuperTeardown = true
+        td.summary.performedResourceTeardown = true
+    }
+
+    scanTeardownEventOrDomMethod(node, m, obj, td)
+    if (GENERIC_CLEANUP_METHODS.has(m)) td.summary.performedResourceTeardown = true
+    scanTeardownResourceMethod(node, m, obj, td)
+
+    if (td.mode === 'class' && td.hop < MAX_HELPER_HOPS && unwrapExpr(obj).kind === ts.SyntaxKind.ThisKeyword) {
+        const helperMethod = td.ctx.methods.get(m)
+        if (helperMethod) {
+            forwardTeardownHelperArgs(node, helperMethod.node, td)
+            td.recurseTeardown(helperMethod.node, new Set())
+        }
+    }
+}
+
+function scanTeardownIdentifierCall(
+    node: ts.CallExpression,
+    callee: ts.Identifier,
+    td: TeardownScanContext,
+): void {
+    const fnName = callee.text
+    const localHelper = td.mode === 'factory' ? td.ctx.methods.get(fnName) : undefined
+    const lexicalLocalFn = !localHelper && td.hop < MAX_HELPER_HOPS
+        ? findLocalFunctionInEnclosingBlocks(fnName, td.fnNode)
+        : null
+    const localTarget = localHelper && td.hop < MAX_HELPER_HOPS
+        ? localHelper.node
+        : (lexicalLocalFn && td.hop < MAX_HELPER_HOPS ? lexicalLocalFn : null)
+
+    if (localTarget) {
+        forwardTeardownHelperArgs(node, localTarget, td)
+        td.recurseTeardown(localTarget, td.localShadowed)
+        return
+    }
+
+    if (CLEANUP_HELPER_NAME_RE.test(fnName)) {
+        td.summary.performedResourceTeardown = true
+    }
+    const topHelper = td.ctx.topLevelHelpers.get(fnName)
+    if (topHelper) {
+        forwardTeardownHelperArgs(node, topHelper, td)
+        return
+    }
+    if (!CLEANUP_HELPER_NAME_RE.test(fnName)) return
+    for (const arg of node.arguments) {
+        for (const argRes of td.resolveAliasSources(arg)) {
+            const res = td.ctx.resources.get(argRes)
+            if (res) td.markCleaned(argRes)
+            if (res?.kind === 'disposer-array' || td.ctx.pushedMemberCallbacks.has(argRes)) {
+                td.markDrainedDisposer(argRes)
+            }
+        }
+    }
+}
+
+function scanTeardownCallExpr(node: ts.CallExpression, td: TeardownScanContext): void {
+    const callee = unwrapExpr(node.expression)
+    scanTeardownTimerOrExtraCall(node, callee, td)
+
+    const directSub = extractOwnerRef(callee, td.mode, td.knownNames, td.aliases, td.localShadowed)
+    if (directSub && td.ctx.resources.get(directSub)?.kind === 'subscription') {
+        td.markCleaned(directSub)
+    }
+
+    if (ts.isPropertyAccessExpression(callee)) {
+        scanTeardownPropertyCall(node, callee, td)
+    }
+    else if (ts.isIdentifier(callee)) {
+        scanTeardownIdentifierCall(node, callee, td)
+    }
 }
 
 function analyzeTeardownNode(
@@ -1471,8 +1818,6 @@ function analyzeTeardownNode(
         ...ctx.resources.keys(),
         ...ctx.pushedMemberCallbacks.keys(),
     ])
-
-    // Build local alias maps: const t = this.timer / const list = this.disposers.splice(0) / const all = [...this.a, ...this.b]
     const aliases = new Map<string, string>()
     const multiAliases = new Map<string, string[]>()
     const localShadowed = new Set(localShadowedBase)
@@ -1484,12 +1829,9 @@ function analyzeTeardownNode(
 
     const resolveAliasSources = (init: ts.Expression): string[] => {
         const u = unwrapExpr(init)
-        if (ts.isIdentifier(u) && multiAliases.has(u.text)) {
-            return [...multiAliases.get(u.text)!]
-        }
+        if (ts.isIdentifier(u) && multiAliases.has(u.text)) return [...multiAliases.get(u.text)!]
         const direct = extractOwnerRef(u, mode, knownNames, aliases, localShadowed)
         if (direct) return [direct]
-        // this.arr.splice(0).reverse() / this.arr.slice() / this.a.concat(this.b) / this.map.values() / ...
         if (ts.isCallExpression(u)) {
             const callee = unwrapExpr(u.expression)
             if (ts.isPropertyAccessExpression(callee)) {
@@ -1507,13 +1849,11 @@ function analyzeTeardownNode(
                     || m === 'shift' || m === 'get' || m === 'filter' || m === 'flat') {
                     return resolveAliasSources(callee.expression)
                 }
-                // Array.from(this.map.values())
                 if (m === 'from' && ts.isIdentifier(unwrapExpr(callee.expression)) && (unwrapExpr(callee.expression) as ts.Identifier).text === 'Array' && u.arguments[0]) {
                     return resolveAliasSources(u.arguments[0])
                 }
             }
         }
-        // [...this.arr] / [...this.paneCleanups, ...this.cleanups]
         if (ts.isArrayLiteralExpression(u)) {
             const out = new Set<string>()
             for (const el of u.elements) {
@@ -1545,8 +1885,7 @@ function analyzeTeardownNode(
     const markDrainedDisposer = (resName: string): void => {
         summary.drainedDisposers.add(resName)
         summary.performedResourceTeardown = true
-        const res = ctx.resources.get(resName)
-        if (res) {
+        if (ctx.resources.get(resName)) {
             markCleaned(resName)
         }
         else {
@@ -1555,382 +1894,52 @@ function analyzeTeardownNode(
         }
     }
 
-    const checkIterationBodyForCleanup = (body: ts.Node, loopVars: ReadonlySet<string>, resName: string): void => {
-        const res = ctx.resources.get(resName)
-        const hasPushedCbs = ctx.pushedMemberCallbacks.has(resName)
-        if (!res && !hasPushedCbs) return
-        const check = (n: ts.Node): void => {
-            if (ts.isCallExpression(n)) {
-                const callee = unwrapExpr(n.expression)
-                // clearTimeout(loopVar) / clearInterval(loopVar)
-                if (isSimpleCallee(callee, TIMER_CLEAR_NAMES) && n.arguments.some(a => {
-                    const u = unwrapExpr(a)
-                    return ts.isIdentifier(u) && loopVars.has(u.text)
-                })) {
-                    if (res?.kind === 'timer-collection') markCleaned(resName)
-                    else if (res?.kind === 'disposer-array') markDrainedDisposer(resName)
-                }
-                // loopVar() / loopVar?.()
-                if (ts.isIdentifier(callee) && loopVars.has(callee.text)) {
-                    if (res?.kind === 'disposer-array' || hasPushedCbs) markDrainedDisposer(resName)
-                }
-                // loopVar.abort() / loopVar.unsubscribe() / loopVar.dispose() / loopVar.cleanup() / this.map.delete(loopVar)
-                if (ts.isPropertyAccessExpression(callee)) {
-                    const obj = unwrapExpr(callee.expression)
-                    const m = callee.name.text
-                    if (ts.isIdentifier(obj) && loopVars.has(obj.text)) {
-                        if (m === 'abort') {
-                            if (res?.kind === 'abort-collection') markCleaned(resName)
-                            else if (res?.kind === 'disposer-array') markDrainedDisposer(resName)
-                        }
-                        if (SUBSCRIPTION_CLEANUP_METHODS.has(m) && (res?.kind === 'disposer-array' || hasPushedCbs)) {
-                            markDrainedDisposer(resName)
-                        }
-                    }
-                    if (m === 'delete' && res) {
-                        const target = extractOwnerRef(obj, mode, knownNames, aliases, localShadowed)
-                        if (target === resName) markCleaned(resName, true)
-                    }
-                }
-            }
-            ts.forEachChild(n, check)
-        }
-        check(body)
+    const td: TeardownScanContext = {
+        fnNode,
+        ctx,
+        mode,
+        hop,
+        knownNames,
+        aliases,
+        multiAliases,
+        localShadowed,
+        summary,
+        resolveAliasSources,
+        resolveAliasSource,
+        markCleaned,
+        markDrainedDisposer,
+        recurseTeardown: (targetFn, nextShadowed) =>
+            analyzeTeardownNode(targetFn, ctx, hop + 1, visitedFns, summary, nextShadowed),
     }
 
     const visit = (node: ts.Node): void => {
         if (node !== fnNode && ts.isClassLike(node)) return
-        if (mode === 'class' && node !== fnNode && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node))) {
-            return
-        }
+        if (mode === 'class' && node !== fnNode && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node))) return
 
-        // Variable declarations creating local aliases to resources
         if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-            if (node.initializer) {
-                const srcs = resolveAliasSources(node.initializer)
-                if (srcs.length === 1) {
-                    aliases.set(node.name.text, srcs[0]!)
-                }
-                else if (srcs.length > 1) {
-                    multiAliases.set(node.name.text, srcs)
-                }
-                else {
-                    localShadowed.add(node.name.text)
-                }
-            }
-            else {
-                localShadowed.add(node.name.text)
-            }
+            const srcs = node.initializer ? resolveAliasSources(node.initializer) : []
+            if (srcs.length === 1) aliases.set(node.name.text, srcs[0]!)
+            else if (srcs.length > 1) multiAliases.set(node.name.text, srcs)
+            else localShadowed.add(node.name.text)
         }
-
-        // Reassignments: this.map = new Map() / this.map = null / this.map = undefined
-        if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
             const left = unwrapExpr(node.left)
             const right = unwrapExpr(node.right)
             const resName = extractOwnerRef(left, mode, knownNames, undefined, localShadowed)
-            if (resName) {
-                const res = ctx.resources.get(resName)
-                if (res?.kind === 'map' && (isNewExpressionOf(right, 'Map') || isFalsyResetValue(right))) {
-                    markCleaned(resName)
-                }
-                else if (res?.kind === 'set' && (isNewExpressionOf(right, 'Set') || isFalsyResetValue(right))) {
-                    markCleaned(resName)
-                }
+            const res = resName ? ctx.resources.get(resName) : undefined
+            if (resName && ((res?.kind === 'map' && (isNewExpressionOf(right, 'Map') || isFalsyResetValue(right)))
+                || (res?.kind === 'set' && (isNewExpressionOf(right, 'Set') || isFalsyResetValue(right))))) {
+                markCleaned(resName)
             }
         }
-
-        // for (const x of this.disposers) ... / for (const fn of [...this.paneCleanups, ...this.cleanups]) ...
-        if (ts.isForOfStatement(node)) {
-            const sourceResources = resolveAliasSources(node.expression)
-            if (sourceResources.length > 0) {
-                const loopVars = new Set<string>()
-                if (ts.isVariableDeclarationList(node.initializer)) {
-                    for (const d of node.initializer.declarations) {
-                        const ids: string[] = []
-                        collectBindingIdentifiers(d.name, ids)
-                        for (const id of ids) loopVars.add(id)
-                    }
-                }
-                else if (ts.isIdentifier(node.initializer)) {
-                    loopVars.add(node.initializer.text)
-                }
-                if (loopVars.size > 0) {
-                    for (const sourceRes of sourceResources) {
-                        checkIterationBodyForCleanup(node.statement, loopVars, sourceRes)
-                    }
-                }
-            }
+        else if (ts.isForOfStatement(node)) {
+            scanTeardownForOfStmt(node, td)
         }
-
-        // for (let i = 0; i < this.disposers.length; i++) this.disposers[i]()
-        if (ts.isForStatement(node) || ts.isWhileStatement(node)) {
-            // Check while (this.disposers.length) this.disposers.pop()?.() / this._session.pop()?.dispose()
-            const extractIndexedOrPoppedArray = (expr: ts.Expression): string | null => {
-                const u = unwrapExpr(expr)
-                if (ts.isElementAccessExpression(u)) {
-                    return extractOwnerRef(u.expression, mode, knownNames, aliases, localShadowed)
-                }
-                if (ts.isCallExpression(u)) {
-                    const innerCallee = unwrapExpr(u.expression)
-                    if (ts.isPropertyAccessExpression(innerCallee) && (innerCallee.name.text === 'pop' || innerCallee.name.text === 'shift')) {
-                        return extractOwnerRef(innerCallee.expression, mode, knownNames, aliases, localShadowed)
-                    }
-                }
-                return null
-            }
-            const checkLoopBody = (n: ts.Node): void => {
-                if (ts.isCallExpression(n)) {
-                    const callee = unwrapExpr(n.expression)
-                    // this.disposers.pop()?.() / this.disposers[i]()
-                    const directArr = extractIndexedOrPoppedArray(callee)
-                    if (directArr && (ctx.resources.get(directArr)?.kind === 'disposer-array' || ctx.pushedMemberCallbacks.has(directArr))) {
-                        markDrainedDisposer(directArr)
-                    }
-                    // this._session.pop()?.dispose() / this._session[i].dispose()
-                    else if (ts.isPropertyAccessExpression(callee) && SUBSCRIPTION_CLEANUP_METHODS.has(callee.name.text)) {
-                        const methodArr = extractIndexedOrPoppedArray(callee.expression)
-                        if (methodArr && (ctx.resources.get(methodArr)?.kind === 'disposer-array' || ctx.pushedMemberCallbacks.has(methodArr))) {
-                            markDrainedDisposer(methodArr)
-                        }
-                    }
-                }
-                ts.forEachChild(n, checkLoopBody)
-            }
-            checkLoopBody(node.statement)
+        else if (ts.isForStatement(node) || ts.isWhileStatement(node)) {
+            scanTeardownForOrWhileLoop(node, td)
         }
-
-        // Call expressions
-        if (ts.isCallExpression(node)) {
-            const callee = unwrapExpr(node.expression)
-
-            // 1. clearTimeout(x) / clearInterval(x)
-            if (isSimpleCallee(callee, TIMER_CLEAR_NAMES) && node.arguments[0]) {
-                summary.performedResourceTeardown = true
-                const arg0 = unwrapExpr(node.arguments[0])
-                const resName = resolveAliasSource(arg0)
-                const res = resName ? ctx.resources.get(resName) : undefined
-                if (resName && res) {
-                    if (res.kind === 'timer' || res.kind === 'timer-collection') {
-                        markCleaned(resName)
-                    }
-                }
-                else {
-                    const anyMember = extractAnyOwnedMemberName(arg0, mode, ctx, aliases, localShadowed)
-                    if (anyMember) {
-                        summary.cleanedAnyOwnedMember = true
-                        summary.cleanedOtherMembers.add(anyMember)
-                    }
-                }
-            }
-            else if (isSimpleCallee(callee, EXTRA_TEARDOWN_CALL_NAMES)) {
-                summary.performedResourceTeardown = true
-                if (node.arguments[0]) {
-                    const anyMember = extractAnyOwnedMemberName(unwrapExpr(node.arguments[0]), mode, ctx, aliases, localShadowed)
-                    if (anyMember) {
-                        summary.cleanedAnyOwnedMember = true
-                        summary.cleanedOtherMembers.add(anyMember)
-                    }
-                }
-            }
-
-            // 2. Direct call on subscription handle: this.unsub() / unsub() / alias()
-            const directSub = extractOwnerRef(callee, mode, knownNames, aliases, localShadowed)
-            if (directSub && ctx.resources.get(directSub)?.kind === 'subscription') {
-                markCleaned(directSub)
-            }
-
-            // 3. Method calls: obj.method(...)
-            if (ts.isPropertyAccessExpression(callee)) {
-                const m = callee.name.text
-                const obj = unwrapExpr(callee.expression)
-
-                // super.dispose() / super.destroy() in subclasses
-                if (mode === 'class' && obj.kind === ts.SyntaxKind.SuperKeyword && FULL_TEARDOWN_RE.test(m)) {
-                    summary.calledSuperTeardown = true
-                    summary.performedResourceTeardown = true
-                }
-
-                // removeEventListener / removeAllListeners
-                if (m === 'removeEventListener' && node.arguments[0]) {
-                    summary.performedResourceTeardown = true
-                    const targetKey = getTargetKey(obj, mode, ctx, localShadowed)
-                    if (targetKey) {
-                        const evArg = unwrapExpr(node.arguments[0])
-                        if (ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg)) {
-                            summary.cleanedEvents.add(`${targetKey}:${evArg.text}`)
-                        }
-                        else {
-                            summary.cleanedEvents.add(`${targetKey}:*`)
-                        }
-                        summary.cleanedAnyOwnedMember = true
-                        summary.cleanedOtherMembers.add(targetKey)
-                    }
-                }
-                else if (m === 'removeAllListeners') {
-                    summary.performedResourceTeardown = true
-                    const targetKey = getTargetKey(obj, mode, ctx, localShadowed)
-                    if (targetKey) {
-                        summary.cleanedEvents.add(`${targetKey}:*`)
-                        summary.cleanedAnyOwnedMember = true
-                        summary.cleanedOtherMembers.add(targetKey)
-                    }
-                }
-                else if (m === 'remove') {
-                    // Detaching a locally created DOM element (e.g. dom = document.createElement('div'); dom.remove()) releases its listeners
-                    const targetKey = getTargetKey(obj, mode, ctx, localShadowed)
-                    if (targetKey && ctx.createdDomTargets.has(targetKey)) {
-                        summary.cleanedEvents.add(`${targetKey}:*`)
-                        summary.cleanedAnyOwnedMember = true
-                        summary.cleanedOtherMembers.add(targetKey)
-                        summary.performedResourceTeardown = true
-                        summary.detachedDomRoot = true
-                    }
-                    else if (ctx.hasCreatedDomElements && (!targetKey || !isGlobalOrExternalTargetKey(targetKey, ctx))) {
-                        const knownRes = resolveAliasSource(obj)
-                        if (!knownRes || !ctx.resources.has(knownRes)) {
-                            summary.detachedDomRoot = true
-                            summary.performedResourceTeardown = true
-                        }
-                    }
-                }
-                else if (m === 'replaceChildren' || m === 'removeChild') {
-                    summary.detachedDomRoot = true
-                    summary.performedResourceTeardown = true
-                    const targetKey = getTargetKey(obj, mode, ctx, localShadowed)
-                    if (targetKey) {
-                        summary.cleanedAnyOwnedMember = true
-                        summary.cleanedOtherMembers.add(targetKey)
-                    }
-                }
-
-                if (GENERIC_CLEANUP_METHODS.has(m)) {
-                    summary.performedResourceTeardown = true
-                }
-
-                // Direct method calls on known resources / multi-spread / concat iterables
-                const objSources = resolveAliasSources(obj)
-                if (m === 'forEach' && node.arguments[0] && objSources.length > 0) {
-                    const cb = unwrapExpr(node.arguments[0])
-                    if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
-                        const paramIds: string[] = []
-                        for (const p of cb.parameters) collectBindingIdentifiers(p.name, paramIds)
-                        if (paramIds.length > 0) {
-                            const paramSet = new Set(paramIds)
-                            for (const srcRes of objSources) {
-                                checkIterationBodyForCleanup(cb.body, paramSet, srcRes)
-                            }
-                        }
-                    }
-                }
-                else if (objSources.length === 1) {
-                    const resName = objSources[0]!
-                    const res = ctx.resources.get(resName)
-                    if (res) {
-                        if (m === 'clear' && (res.kind === 'map' || res.kind === 'set')) {
-                            markCleaned(resName)
-                        }
-                        else if (m === 'delete' && (res.kind === 'map' || res.kind === 'set')) {
-                            markCleaned(resName, true)
-                        }
-                        else if (m === 'abort' && (res.kind === 'abort-controller' || res.kind === 'abort-collection')) {
-                            markCleaned(resName)
-                        }
-                        else if (SUBSCRIPTION_CLEANUP_METHODS.has(m) && res.kind === 'subscription') {
-                            markCleaned(resName)
-                        }
-                        else if (m === 'splice' && res.kind === 'disposer-array' && isDrainSpliceCall(node)) {
-                            markCleaned(resName)
-                        }
-                    }
-                    else if (ctx.pushedMemberCallbacks.has(resName) && DISPOSER_STORE_CLEANUP_METHODS.has(m)) {
-                        // DisposableStore-style store.dispose() / store.clear()
-                        markDrainedDisposer(resName)
-                    }
-                }
-                else if (GENERIC_CLEANUP_METHODS.has(m)) {
-                    // Check if cleaning another owned member (e.g. this.ws.close(), this.watcher.close())
-                    const otherMember = extractAnyOwnedMemberName(obj, mode, ctx, aliases, localShadowed)
-                    if (otherMember) {
-                        summary.cleanedAnyOwnedMember = true
-                        summary.cleanedOtherMembers.add(otherMember)
-                    }
-                }
-
-                // 4. Class helper delegation: this.helper(...)
-                if (mode === 'class' && hop < MAX_HELPER_HOPS && unwrapExpr(obj).kind === ts.SyntaxKind.ThisKeyword) {
-                    const helperMethod = ctx.methods.get(m)
-                    if (helperMethod) {
-                        // Also check argument forwarding into helperMethod
-                        for (let i = 0; i < node.arguments.length; i++) {
-                            for (const argRes of resolveAliasSources(node.arguments[i]!)) {
-                                const res = ctx.resources.get(argRes)
-                                const resKind: ResourceKind = res?.kind ?? 'disposer-array'
-                                const result = inspectHelperParamCleanup(helperMethod.node, i, resKind, ctx.sf)
-                                if (result.drained) markDrainedDisposer(argRes)
-                                else if (result.cleaned && res) markCleaned(argRes, result.deleted)
-                            }
-                        }
-                        analyzeTeardownNode(helperMethod.node, ctx, hop + 1, visitedFns, summary, new Set())
-                    }
-                }
-            }
-
-            // 5. Factory local helper delegation or same-file / imported cleanup helper
-            if (ts.isIdentifier(callee)) {
-                const fnName = callee.text
-                const localHelper = mode === 'factory' ? ctx.methods.get(fnName) : undefined
-                const lexicalLocalFn = !localHelper && hop < MAX_HELPER_HOPS
-                    ? findLocalFunctionInEnclosingBlocks(fnName, fnNode)
-                    : null
-                if (localHelper && hop < MAX_HELPER_HOPS) {
-                    for (let i = 0; i < node.arguments.length; i++) {
-                        for (const argRes of resolveAliasSources(node.arguments[i]!)) {
-                            const res = ctx.resources.get(argRes)
-                            const resKind: ResourceKind = res?.kind ?? 'disposer-array'
-                            const result = inspectHelperParamCleanup(localHelper.node, i, resKind, ctx.sf)
-                            if (result.drained) markDrainedDisposer(argRes)
-                            else if (result.cleaned && res) markCleaned(argRes, result.deleted)
-                        }
-                    }
-                    analyzeTeardownNode(localHelper.node, ctx, hop + 1, visitedFns, summary, localShadowed)
-                }
-                else if (lexicalLocalFn && hop < MAX_HELPER_HOPS) {
-                    for (let i = 0; i < node.arguments.length; i++) {
-                        for (const argRes of resolveAliasSources(node.arguments[i]!)) {
-                            const res = ctx.resources.get(argRes)
-                            const resKind: ResourceKind = res?.kind ?? 'disposer-array'
-                            const result = inspectHelperParamCleanup(lexicalLocalFn, i, resKind, ctx.sf)
-                            if (result.drained) markDrainedDisposer(argRes)
-                            else if (result.cleaned && res) markCleaned(argRes, result.deleted)
-                        }
-                    }
-                    analyzeTeardownNode(lexicalLocalFn, ctx, hop + 1, visitedFns, summary, localShadowed)
-                }
-                else {
-                    if (CLEANUP_HELPER_NAME_RE.test(fnName)) {
-                        summary.performedResourceTeardown = true
-                    }
-                    const topHelper = ctx.topLevelHelpers.get(fnName)
-                    for (let i = 0; i < node.arguments.length; i++) {
-                        for (const argRes of resolveAliasSources(node.arguments[i]!)) {
-                            const res = ctx.resources.get(argRes)
-                            const resKind: ResourceKind = res?.kind ?? 'disposer-array'
-                            if (topHelper) {
-                                const result = inspectHelperParamCleanup(topHelper, i, resKind, ctx.sf)
-                                if (result.drained) markDrainedDisposer(argRes)
-                                else if (result.cleaned && res) markCleaned(argRes, result.deleted)
-                            }
-                            else if (CLEANUP_HELPER_NAME_RE.test(fnName)) {
-                                // External/imported helper explicitly named clear*/dispose*/cleanup* taking the resource
-                                if (res) markCleaned(argRes)
-                                if (res?.kind === 'disposer-array' || ctx.pushedMemberCallbacks.has(argRes)) {
-                                    markDrainedDisposer(argRes)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        else if (ts.isCallExpression(node)) {
+            scanTeardownCallExpr(node, td)
         }
 
         ts.forEachChild(node, visit)
@@ -1962,102 +1971,80 @@ function formatResourceFix(resource: OwnedResource, ownerKind: 'class' | 'factor
     }
 }
 
-function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFinding[]): void {
+interface ActiveTeardownInfo {
+    effectiveFullTeardowns: OwnerMethod[]
+    activePerKeyTeardowns: OwnerMethod[]
+    activeTeardowns: OwnerMethod[]
+    activeSet: Set<string>
+    perMethodSummaries: Map<string, CleanupSummary>
+}
+
+function collectActiveTeardowns(ctx: OwnerAnalysisContext): ActiveTeardownInfo | null {
     const fullTeardowns: OwnerMethod[] = []
     const perKeyCandidates: OwnerMethod[] = []
-
     for (const m of ctx.methods.values()) {
         if (m.isFullTeardown) fullTeardowns.push(m)
         if (m.isPerKeyCandidate) perKeyCandidates.push(m)
     }
+    if (fullTeardowns.length === 0 && perKeyCandidates.length === 0) return null
 
-    if (fullTeardowns.length === 0 && perKeyCandidates.length === 0) return
-
-    // Analyze every full teardown and per-key candidate
     const perMethodSummaries = new Map<string, CleanupSummary>()
     const allTeardownMethods = new Map<string, OwnerMethod>()
     for (const m of fullTeardowns) allTeardownMethods.set(m.name, m)
     for (const m of perKeyCandidates) allTeardownMethods.set(m.name, m)
-
     for (const m of allTeardownMethods.values()) {
         const sum = createEmptyCleanupSummary()
         analyzeTeardownNode(m.node, ctx, 0, new Set(), sum, new Set())
         perMethodSummaries.set(m.name, sum)
     }
 
-    // UI visibility toggles often name their method `close()` (e.g. `close() { this.open = false }`)
-    // without performing any resource teardown. Only treat `close()` as a lifecycle destructor when
-    // it actually calls a resource teardown API (directly or via helpers). Unambiguous destructors
-    // like `dispose()`/`destroy()`/`teardown()`/`cleanup()` remain active even when empty.
     const effectiveFullTeardowns = fullTeardowns.filter(m =>
-        m.name.toLowerCase() !== 'close'
-        || perMethodSummaries.get(m.name)!.performedResourceTeardown,
+        m.name.toLowerCase() !== 'close' || perMethodSummaries.get(m.name)!.performedResourceTeardown,
     )
+    const activePerKeyTeardowns = perKeyCandidates.filter(m => perMethodSummaries.get(m.name)!.deletedMapSets.size >= 2)
 
-    // Identify qualifying per-key teardowns: takes >= 1 param and deletes >= 2 Map/Set fields
-    const activePerKeyTeardowns: OwnerMethod[] = []
-    for (const m of perKeyCandidates) {
-        const sum = perMethodSummaries.get(m.name)!
-        if (sum.deletedMapSets.size >= 2) {
-            activePerKeyTeardowns.push(m)
-        }
-    }
-
-    // Keep only effective full teardowns + qualifying per-key teardowns
     const activeTeardowns: OwnerMethod[] = []
     const activeSet = new Set<string>()
-    for (const m of effectiveFullTeardowns) {
+    for (const m of [...effectiveFullTeardowns, ...activePerKeyTeardowns]) {
         if (!activeSet.has(m.name)) {
             activeSet.add(m.name)
             activeTeardowns.push(m)
         }
     }
-    for (const m of activePerKeyTeardowns) {
-        if (!activeSet.has(m.name)) {
-            activeSet.add(m.name)
-            activeTeardowns.push(m)
-        }
-    }
+    if (activeTeardowns.length === 0) return null
+    return { effectiveFullTeardowns, activePerKeyTeardowns, activeTeardowns, activeSet, perMethodSummaries }
+}
 
-    if (activeTeardowns.length === 0) return
-
-    // Merge cleanup across all active teardown methods
+function buildUnionCleanupSummary(ctx: OwnerAnalysisContext, info: ActiveTeardownInfo): CleanupSummary {
     const unionSummary = createEmptyCleanupSummary()
-    for (const m of activeTeardowns) {
-        mergeCleanupSummary(unionSummary, perMethodSummaries.get(m.name)!)
+    for (const m of info.activeTeardowns) {
+        mergeCleanupSummary(unionSummary, info.perMethodSummaries.get(m.name)!)
     }
 
-    // If the owner has a full teardown, also trace event-driven exit/close handlers (e.g. child.on('exit', finish), ws.on('close', ...), ws.onclose = ...)
-    if (effectiveFullTeardowns.length > 0 && ctx.exitHandlers.length > 0) {
+    if (info.effectiveFullTeardowns.length > 0 && ctx.exitHandlers.length > 0) {
         const exitVisited = new Set<ts.Node>()
         for (const handler of ctx.exitHandlers) {
             analyzeTeardownNode(handler, ctx, 0, exitVisited, unionSummary, new Set())
         }
     }
 
-    // Also inspect paired lifecycle cleanup methods (onClose, disconnect, reset, cleanup, etc.)
-    // for symmetric removeEventListener calls so paired event cleanup is not flagged as leaked.
-    if (effectiveFullTeardowns.length > 0) {
+    if (info.effectiveFullTeardowns.length > 0) {
         const pairedEventSummary = createEmptyCleanupSummary()
         const pairedVisited = new Set<ts.Node>()
         for (const m of ctx.methods.values()) {
-            if (activeSet.has(m.name)) continue
-            if (PAIRED_CLEANUP_METHOD_RE.test(m.name)) {
+            if (!info.activeSet.has(m.name) && PAIRED_CLEANUP_METHOD_RE.test(m.name)) {
                 analyzeTeardownNode(m.node, ctx, 0, pairedVisited, pairedEventSummary, new Set())
             }
         }
-        for (const ev of pairedEventSummary.cleanedEvents) {
-            unionSummary.cleanedEvents.add(ev)
-        }
+        for (const ev of pairedEventSummary.cleanedEvents) unionSummary.cleanedEvents.add(ev)
     }
 
-    // Also inspect callbacks pushed into DRAINED disposer arrays / stores
-    // (e.g. disposers.push(() => window.removeEventListener(...)), _session.push({ dispose: () => clearTimeout(this._soon) }))
     if (unionSummary.calledSuperTeardown && ctx.superRegisteredCallbacks.length > 0) {
         for (const cb of ctx.superRegisteredCallbacks) {
             analyzeTeardownNode(cb, ctx, 0, new Set(), unionSummary, new Set())
         }
     }
+
     const processedDrainedDisposers = new Set<string>()
     let drainedExpanded = true
     while (drainedExpanded) {
@@ -2068,176 +2055,198 @@ function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFi
             const cbs = ctx.pushedMemberCallbacks.get(arrayName)
             if (!cbs || cbs.length === 0) continue
             drainedExpanded = true
-            for (const cb of cbs) {
-                analyzeTeardownNode(cb, ctx, 0, new Set(), unionSummary, new Set())
-            }
+            for (const cb of cbs) analyzeTeardownNode(cb, ctx, 0, new Set(), unionSummary, new Set())
         }
     }
+    return unionSummary
+}
 
-    const primaryFullTeardown = effectiveFullTeardowns[0]
-    const primaryPerKeyTeardown = activePerKeyTeardowns[0]
-    const explicitEntityTeardown = effectiveFullTeardowns.find(m => EXPLICIT_ENTITY_TEARDOWN_RE.test(m.name))
+function isEventListenerCleaned(res: OwnedResource, ctx: OwnerAnalysisContext, unionSummary: CleanupSummary): boolean {
+    if (res.once) return true
+    if (res.signalController && unionSummary.cleanedResources.has(res.signalController)) return true
+    if (res.targetKey && ctx.hasCreatedDomElements && unionSummary.detachedDomRoot && !isGlobalOrExternalTargetKey(res.targetKey, ctx)) {
+        return true
+    }
+    if (!res.targetKey) return false
+    if (unionSummary.cleanedEvents.has(`${res.targetKey}:*`)) return true
+    if (res.eventName && unionSummary.cleanedEvents.has(`${res.targetKey}:${res.eventName}`)) return true
+    if (!res.eventName) {
+        for (const ev of unionSummary.cleanedEvents) {
+            if (ev.startsWith(`${res.targetKey}:`)) return true
+        }
+    }
+    return false
+}
+
+function reportNonCollectionResourceLeak(
+    res: OwnedResource,
+    ctx: OwnerAnalysisContext,
+    unionSummary: CleanupSummary,
+    primaryFullTeardown: OwnerMethod | undefined,
+    findings: LifecycleLeakFinding[],
+): void {
+    if (!primaryFullTeardown) return
+    let detail: string | null = null
+    if (res.kind === 'event-listener') {
+        if (isEventListenerCleaned(res, ctx, unionSummary)) return
+        detail = `Event listener \`${res.name}\` registered in \`${ctx.ownerName}\` is never removed in \`${primaryFullTeardown.name}()\`.`
+    }
+    else if (res.kind === 'disposer-array') {
+        if (res.pushedCount === 0 || unionSummary.cleanedResources.has(res.name)) return
+        detail = `Disposer array \`${res.name}\` in \`${ctx.ownerName}\` collects cleanup callbacks but is never drained in \`${primaryFullTeardown.name}()\`.`
+    }
+    else if (res.kind === 'timer' || res.kind === 'timer-collection') {
+        if (unionSummary.cleanedResources.has(res.name)) return
+        detail = `Timer handle \`${res.name}\` in \`${ctx.ownerName}\` is never cleared with \`clearTimeout\`/\`clearInterval\` in \`${primaryFullTeardown.name}()\`.`
+    }
+    else if (res.kind === 'abort-controller' || res.kind === 'abort-collection') {
+        if (unionSummary.cleanedResources.has(res.name)) return
+        detail = `AbortController \`${res.name}\` in \`${ctx.ownerName}\` is never aborted in \`${primaryFullTeardown.name}()\`.`
+    }
+    else if (res.kind === 'subscription') {
+        if (unionSummary.cleanedResources.has(res.name)) return
+        detail = `Subscription/listener handle \`${res.name}\` in \`${ctx.ownerName}\` is never unsubscribed in \`${primaryFullTeardown.name}()\`.`
+    }
+    if (!detail) return
+    findings.push({
+        kind: 'uncleaned-resource',
+        severity: 'error',
+        file: ctx.file,
+        line: res.line,
+        owner: ctx.ownerName,
+        resource: res.name,
+        teardownMethod: primaryFullTeardown.name,
+        detail,
+        fix: formatResourceFix(res, ctx.kind, primaryFullTeardown.name),
+    })
+}
+
+function reportMapSetResourceLeak(
+    res: OwnedResource,
+    ctx: OwnerAnalysisContext,
+    unionSummary: CleanupSummary,
+    info: ActiveTeardownInfo,
+    explicitEntityTeardown: OwnerMethod | undefined,
+    defaultTeardownName: string,
+    findings: LifecycleLeakFinding[],
+): void {
+    if (!res.mutated || unionSummary.cleanedResources.has(res.name)) return
+    const primaryPerKeyTeardown = info.activePerKeyTeardowns[0]
+    const hasPerKeySymmetry = primaryPerKeyTeardown !== undefined
+    const hasOtherResourceCleaned = unionSummary.cleanedAnyOwnedMember
+        && (unionSummary.cleanedOtherMembers.size > 1
+            || (unionSummary.cleanedOtherMembers.size === 1 && !unionSummary.cleanedOtherMembers.has(res.name)))
+    const hasExplicitEntityTeardown = explicitEntityTeardown !== undefined && res.hasNonLiteralKey
+    if (!hasPerKeySymmetry && !hasOtherResourceCleaned && !hasExplicitEntityTeardown) return
+
+    const reportedTeardown = hasPerKeySymmetry
+        ? primaryPerKeyTeardown.name
+        : (hasOtherResourceCleaned
+            ? (info.effectiveFullTeardowns.find(m => info.perMethodSummaries.get(m.name)!.cleanedAnyOwnedMember)?.name ?? defaultTeardownName)
+            : explicitEntityTeardown!.name)
+    const kindLabel = res.kind === 'map' ? 'Map' : 'Set'
+    const reason = hasPerKeySymmetry
+        ? `\`${reportedTeardown}()\` deletes from ${info.perMethodSummaries.get(reportedTeardown)!.deletedMapSets.size} other Map/Set fields but misses \`${res.name}\``
+        : hasOtherResourceCleaned
+            ? `\`${reportedTeardown}()\` cleans other resources but does not clear \`${res.name}\``
+            : `\`${reportedTeardown}()\` does not clear per-entity ${kindLabel} \`${res.name}\``
+
+    findings.push({
+        kind: 'uncleaned-resource',
+        severity: 'error',
+        file: ctx.file,
+        line: res.line,
+        owner: ctx.ownerName,
+        resource: res.name,
+        teardownMethod: reportedTeardown,
+        detail: `Mutable ${kindLabel} \`${res.name}\` in \`${ctx.ownerName}\` leaks on teardown: ${reason}.`,
+        fix: formatResourceFix(res, ctx.kind, reportedTeardown),
+    })
+}
+
+function evaluateOwnerLeaks(ctx: OwnerAnalysisContext, findings: LifecycleLeakFinding[]): void {
+    const info = collectActiveTeardowns(ctx)
+    if (!info) return
+    const unionSummary = buildUnionCleanupSummary(ctx, info)
+    const primaryFullTeardown = info.effectiveFullTeardowns[0]
+    const primaryPerKeyTeardown = info.activePerKeyTeardowns[0]
+    const explicitEntityTeardown = info.effectiveFullTeardowns.find(m => EXPLICIT_ENTITY_TEARDOWN_RE.test(m.name))
     const defaultTeardownName = (primaryFullTeardown ?? primaryPerKeyTeardown)!.name
-    const hasFullTeardown = primaryFullTeardown !== undefined
 
     for (const res of ctx.resources.values()) {
         if (!res.acquiredOutsideTeardown) continue
+        if (res.kind === 'map' || res.kind === 'set') {
+            reportMapSetResourceLeak(res, ctx, unionSummary, info, explicitEntityTeardown, defaultTeardownName, findings)
+        }
+        else {
+            reportNonCollectionResourceLeak(res, ctx, unionSummary, primaryFullTeardown, findings)
+        }
+    }
+}
 
-        if (res.kind === 'event-listener') {
-            if (!hasFullTeardown) continue
-            if (res.once) continue
-            // Cleaned if its AbortSignal's controller is aborted in teardown
-            if (res.signalController && unionSummary.cleanedResources.has(res.signalController)) continue
-            // Listeners attached to owned DOM nodes are GC'd when the owner detaches its created DOM root
-            if (res.targetKey
-                && ctx.hasCreatedDomElements
-                && unionSummary.detachedDomRoot
-                && !isGlobalOrExternalTargetKey(res.targetKey, ctx)) {
-                continue
-            }
-            // Cleaned if matching removeEventListener or removeAllListeners called in teardown or paired close handler
-            if (res.targetKey) {
-                if (unionSummary.cleanedEvents.has(`${res.targetKey}:*`)) continue
-                if (res.eventName && unionSummary.cleanedEvents.has(`${res.targetKey}:${res.eventName}`)) continue
-                if (!res.eventName) {
-                    // Any removeEventListener on the same target suppresses dynamic event name
-                    let anyOnTarget = false
-                    for (const ev of unionSummary.cleanedEvents) {
-                        if (ev.startsWith(`${res.targetKey}:`)) {
-                            anyOnTarget = true
-                            break
-                        }
-                    }
-                    if (anyOnTarget) continue
+function collectClassOwnerDeclarations(cls: ts.ClassLikeDeclaration, sf: ts.SourceFile, ctx: OwnerAnalysisContext): void {
+    for (const member of cls.members) {
+        if (hasStaticModifier(member)) continue
+        if (ts.isConstructorDeclaration(member)) {
+            for (const p of member.parameters) {
+                if (ts.isParameterPropertyDeclaration(p, member) && ts.isIdentifier(p.name)) {
+                    ctx.externalTargets.add(`this.${p.name.text}`)
                 }
             }
-            findings.push({
-                kind: 'uncleaned-resource',
-                severity: 'error',
-                file: ctx.file,
-                line: res.line,
-                owner: ctx.ownerName,
-                resource: res.name,
-                teardownMethod: primaryFullTeardown.name,
-                detail: `Event listener \`${res.name}\` registered in \`${ctx.ownerName}\` is never removed in \`${primaryFullTeardown.name}()\`.`,
-                fix: formatResourceFix(res, ctx.kind, primaryFullTeardown.name),
-            })
-            continue
         }
-
-        if (res.kind === 'disposer-array') {
-            if (!hasFullTeardown) continue
-            if (res.pushedCount === 0) continue
-            if (unionSummary.cleanedResources.has(res.name)) continue
-            findings.push({
-                kind: 'uncleaned-resource',
-                severity: 'error',
-                file: ctx.file,
-                line: res.line,
-                owner: ctx.ownerName,
-                resource: res.name,
-                teardownMethod: primaryFullTeardown.name,
-                detail: `Disposer array \`${res.name}\` in \`${ctx.ownerName}\` collects cleanup callbacks but is never drained in \`${primaryFullTeardown.name}()\`.`,
-                fix: formatResourceFix(res, ctx.kind, primaryFullTeardown.name),
-            })
-            continue
-        }
-
-        if (res.kind === 'timer' || res.kind === 'timer-collection') {
-            if (!hasFullTeardown) continue
-            if (unionSummary.cleanedResources.has(res.name)) continue
-            findings.push({
-                kind: 'uncleaned-resource',
-                severity: 'error',
-                file: ctx.file,
-                line: res.line,
-                owner: ctx.ownerName,
-                resource: res.name,
-                teardownMethod: primaryFullTeardown.name,
-                detail: `Timer handle \`${res.name}\` in \`${ctx.ownerName}\` is never cleared with \`clearTimeout\`/\`clearInterval\` in \`${primaryFullTeardown.name}()\`.`,
-                fix: formatResourceFix(res, ctx.kind, primaryFullTeardown.name),
-            })
-            continue
-        }
-
-        if (res.kind === 'abort-controller' || res.kind === 'abort-collection') {
-            if (!hasFullTeardown) continue
-            if (unionSummary.cleanedResources.has(res.name)) continue
-            findings.push({
-                kind: 'uncleaned-resource',
-                severity: 'error',
-                file: ctx.file,
-                line: res.line,
-                owner: ctx.ownerName,
-                resource: res.name,
-                teardownMethod: primaryFullTeardown.name,
-                detail: `AbortController \`${res.name}\` in \`${ctx.ownerName}\` is never aborted in \`${primaryFullTeardown.name}()\`.`,
-                fix: formatResourceFix(res, ctx.kind, primaryFullTeardown.name),
-            })
-            continue
-        }
-
-        if (res.kind === 'subscription') {
-            if (!hasFullTeardown) continue
-            if (unionSummary.cleanedResources.has(res.name)) continue
-            findings.push({
-                kind: 'uncleaned-resource',
-                severity: 'error',
-                file: ctx.file,
-                line: res.line,
-                owner: ctx.ownerName,
-                resource: res.name,
-                teardownMethod: primaryFullTeardown.name,
-                detail: `Subscription/listener handle \`${res.name}\` in \`${ctx.ownerName}\` is never unsubscribed in \`${primaryFullTeardown.name}()\`.`,
-                fix: formatResourceFix(res, ctx.kind, primaryFullTeardown.name),
-            })
-            continue
-        }
-
-        if (res.kind === 'map' || res.kind === 'set') {
-            // Read-only Map/Set (never mutated via .set/.add) -> ignore
-            if (!res.mutated) continue
-            // Cleaned in any teardown (full or per-key) -> ignore
-            if (unionSummary.cleanedResources.has(res.name)) continue
-
-            // False-positive suppression gate:
-            //   1. Per-key teardown deletes from >= 2 other Map/Sets
-            //   2. Full teardown cleans at least one other resource
-            //   3. Explicit onClosed/dispose/destroy/close teardown AND holds per-entity state
-            const hasPerKeySymmetry = primaryPerKeyTeardown !== undefined
-            const hasOtherResourceCleaned = unionSummary.cleanedAnyOwnedMember
-                && (unionSummary.cleanedOtherMembers.size > 1
-                    || (unionSummary.cleanedOtherMembers.size === 1 && !unionSummary.cleanedOtherMembers.has(res.name)))
-            const hasExplicitEntityTeardown = explicitEntityTeardown !== undefined && res.hasNonLiteralKey
-
-            if (!hasPerKeySymmetry && !hasOtherResourceCleaned && !hasExplicitEntityTeardown) {
-                continue
+        else if (ts.isPropertyDeclaration(member)) {
+            const propName = getPropertyNameText(member.name)
+            const init = propName && member.initializer ? unwrapExpr(member.initializer) : undefined
+            if (!propName || !init) continue
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+                const req = countRequiredParams(init.parameters)
+                ctx.methods.set(propName, {
+                    name: propName,
+                    node: init,
+                    params: init.parameters,
+                    requiredParams: req,
+                    isFullTeardown: FULL_TEARDOWN_RE.test(propName) && req === 0,
+                    isPerKeyCandidate: PER_KEY_TEARDOWN_RE.test(propName) && req >= 1,
+                })
             }
-
-            const reportedTeardown = hasPerKeySymmetry
-                ? primaryPerKeyTeardown.name
-                : (hasOtherResourceCleaned
-                    ? (effectiveFullTeardowns.find(m => perMethodSummaries.get(m.name)!.cleanedAnyOwnedMember)?.name ?? defaultTeardownName)
-                    : explicitEntityTeardown!.name)
-
-            const kindLabel = res.kind === 'map' ? 'Map' : 'Set'
-            const reason = hasPerKeySymmetry
-                ? `\`${reportedTeardown}()\` deletes from ${perMethodSummaries.get(reportedTeardown)!.deletedMapSets.size} other Map/Set fields but misses \`${res.name}\``
-                : hasOtherResourceCleaned
-                    ? `\`${reportedTeardown}()\` cleans other resources but does not clear \`${res.name}\``
-                    : `\`${reportedTeardown}()\` does not clear per-entity ${kindLabel} \`${res.name}\``
-
-            findings.push({
-                kind: 'uncleaned-resource',
-                severity: 'error',
-                file: ctx.file,
-                line: res.line,
-                owner: ctx.ownerName,
-                resource: res.name,
-                teardownMethod: reportedTeardown,
-                detail: `Mutable ${kindLabel} \`${res.name}\` in \`${ctx.ownerName}\` leaks on teardown: ${reason}.`,
-                fix: formatResourceFix(res, ctx.kind, reportedTeardown),
+            else {
+                classifyResourceInitExpr(ctx, propName, `this.${propName}`, init, lineOf(sf, member), true, new Set())
+            }
+        }
+        else if (ts.isMethodDeclaration(member)) {
+            const methodName = getPropertyNameText(member.name)
+            if (!methodName || !member.body) continue
+            const req = countRequiredParams(member.parameters)
+            ctx.methods.set(methodName, {
+                name: methodName,
+                node: member,
+                params: member.parameters,
+                requiredParams: req,
+                isFullTeardown: FULL_TEARDOWN_RE.test(methodName) && req === 0,
+                isPerKeyCandidate: PER_KEY_TEARDOWN_RE.test(methodName) && req >= 1,
             })
+        }
+    }
+}
+
+function scanClassOwnerBodies(cls: ts.ClassLikeDeclaration, ctx: OwnerAnalysisContext): void {
+    for (const member of cls.members) {
+        if (hasStaticModifier(member)) continue
+        if (ts.isConstructorDeclaration(member) && member.body) {
+            scanOwnerBodyForResources(member.body, ctx, false, true, collectSameFunctionLocalVars(member), collectParamNames(member))
+        }
+        else if (ts.isMethodDeclaration(member) && member.body) {
+            const mName = getPropertyNameText(member.name)
+            const isTd = mName ? FULL_TEARDOWN_RE.test(mName) : false
+            scanOwnerBodyForResources(member.body, ctx, isTd, true, collectSameFunctionLocalVars(member), collectParamNames(member))
+        }
+        else if (ts.isPropertyDeclaration(member) && member.initializer) {
+            const init = unwrapExpr(member.initializer)
+            if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.body) {
+                const mName = getPropertyNameText(member.name)
+                const isTd = mName ? FULL_TEARDOWN_RE.test(mName) : false
+                scanOwnerBodyForResources(init.body, ctx, isTd, true, collectSameFunctionLocalVars(init), collectParamNames(init))
+            }
         }
     }
 }
@@ -2268,107 +2277,9 @@ function analyzeClassOwner(
         hasSuperclass,
     }
 
-    // Pass 1: collect property declarations & method definitions
-    for (const member of cls.members) {
-        if (hasStaticModifier(member)) continue
-
-        if (ts.isConstructorDeclaration(member)) {
-            for (const p of member.parameters) {
-                if (ts.isParameterPropertyDeclaration(p, member) && ts.isIdentifier(p.name)) {
-                    ctx.externalTargets.add(`this.${p.name.text}`)
-                }
-            }
-        }
-        else if (ts.isPropertyDeclaration(member)) {
-            const propName = getPropertyNameText(member.name)
-            if (!propName) continue
-            const init = member.initializer ? unwrapExpr(member.initializer) : undefined
-            if (init) {
-                const ln = lineOf(sf, member)
-                if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-                    const req = countRequiredParams(init.parameters)
-                    ctx.methods.set(propName, {
-                        name: propName,
-                        node: init,
-                        params: init.parameters,
-                        requiredParams: req,
-                        isFullTeardown: FULL_TEARDOWN_RE.test(propName) && req === 0,
-                        isPerKeyCandidate: PER_KEY_TEARDOWN_RE.test(propName) && req >= 1,
-                    })
-                }
-                else if (isNewExpressionOf(init, 'Map')) {
-                    ensureResource(ctx.resources, propName, 'map', ln, true)
-                }
-                else if (isNewExpressionOf(init, 'Set')) {
-                    ensureResource(ctx.resources, propName, 'set', ln, true)
-                }
-                else if (isNewExpressionOf(init, 'AbortController')) {
-                    ensureResource(ctx.resources, propName, 'abort-controller', ln, true)
-                }
-                else if (isTimerCall(init)) {
-                    ensureResource(ctx.resources, propName, 'timer', ln, true)
-                }
-                else if (isSubscriptionCall(init)) {
-                    ensureResource(ctx.resources, propName, 'subscription', ln, true)
-                }
-                else if (isEmptyArrayLiteral(init) && isDisposerArrayName(propName)) {
-                    ensureResource(ctx.resources, propName, 'disposer-array', ln, true)
-                }
-                else if (isCreateElementCall(init)) {
-                    ctx.hasCreatedDomElements = true
-                    ctx.createdDomTargets.add(`this.${propName}`)
-                }
-                else if (isExternalTargetExpr(init, new Set())) {
-                    ctx.externalTargets.add(`this.${propName}`)
-                }
-            }
-        }
-        else if (ts.isMethodDeclaration(member)) {
-            const methodName = getPropertyNameText(member.name)
-            if (!methodName || !member.body) continue
-            const req = countRequiredParams(member.parameters)
-            ctx.methods.set(methodName, {
-                name: methodName,
-                node: member,
-                params: member.parameters,
-                requiredParams: req,
-                isFullTeardown: FULL_TEARDOWN_RE.test(methodName) && req === 0,
-                isPerKeyCandidate: PER_KEY_TEARDOWN_RE.test(methodName) && req >= 1,
-            })
-        }
-    }
-
-    // Quick exit if class has no teardown methods or per-key candidates
-    let hasCandidate = false
-    for (const m of ctx.methods.values()) {
-        if (m.isFullTeardown || m.isPerKeyCandidate) {
-            hasCandidate = true
-            break
-        }
-    }
-    if (!hasCandidate) return
-
-    // Pass 2: scan constructor and all methods for resource acquisitions & mutations
-    for (const member of cls.members) {
-        if (hasStaticModifier(member)) continue
-        if (ts.isConstructorDeclaration(member) && member.body) {
-            scanOwnerBodyForResources(member.body, ctx, false, true, collectSameFunctionLocalVars(member), collectParamNames(member))
-        }
-        else if (ts.isMethodDeclaration(member) && member.body) {
-            const mName = getPropertyNameText(member.name)
-            const isTd = mName ? FULL_TEARDOWN_RE.test(mName) : false
-            scanOwnerBodyForResources(member.body, ctx, isTd, true, collectSameFunctionLocalVars(member), collectParamNames(member))
-        }
-        else if (ts.isPropertyDeclaration(member) && member.initializer) {
-            const init = unwrapExpr(member.initializer)
-            if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.body) {
-                const mName = getPropertyNameText(member.name)
-                const isTd = mName ? FULL_TEARDOWN_RE.test(mName) : false
-                scanOwnerBodyForResources(init.body, ctx, isTd, true, collectSameFunctionLocalVars(init), collectParamNames(init))
-            }
-        }
-    }
-
+    collectClassOwnerDeclarations(cls, sf, ctx)
+    if (![...ctx.methods.values()].some(m => m.isFullTeardown || m.isPerKeyCandidate)) return
+    scanClassOwnerBodies(cls, ctx)
     evaluateOwnerLeaks(ctx, findings)
 }
 
@@ -2394,21 +2305,15 @@ function findReturnedObjectLiteral(body: ts.Block, localObjectVars: ReadonlyMap<
     return found
 }
 
-function analyzeFactoryOwner(
-    fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction,
-    file: string,
-    sf: ts.SourceFile,
-    topLevelHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
-    findings: LifecycleLeakFinding[],
-): void {
-    if (!fn.body || !ts.isBlock(fn.body)) return
-
-    // Collect top-level statements inside factory body: closure vars, local functions, local object literals
+function collectFactoryTopDecls(body: ts.Block): {
+    closureVars: Set<string>
+    localFns: Map<string, ts.FunctionLikeDeclaration>
+    localObjectVars: Map<string, ts.ObjectLiteralExpression>
+} {
     const closureVars = new Set<string>()
     const localFns = new Map<string, ts.FunctionLikeDeclaration>()
     const localObjectVars = new Map<string, ts.ObjectLiteralExpression>()
-
-    for (const stmt of fn.body.statements) {
+    for (const stmt of body.statements) {
         if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
             localFns.set(stmt.name.text, stmt)
         }
@@ -2417,43 +2322,27 @@ function analyzeFactoryOwner(
                 if (!ts.isIdentifier(decl.name)) continue
                 const varName = decl.name.text
                 closureVars.add(varName)
-                if (decl.initializer) {
-                    const init = unwrapExpr(decl.initializer)
-                    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-                        localFns.set(varName, init)
-                    }
-                    else if (ts.isObjectLiteralExpression(init)) {
-                        localObjectVars.set(varName, init)
-                    }
-                }
+                if (!decl.initializer) continue
+                const init = unwrapExpr(decl.initializer)
+                if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) localFns.set(varName, init)
+                else if (ts.isObjectLiteralExpression(init)) localObjectVars.set(varName, init)
             }
         }
     }
+    return { closureVars, localFns, localObjectVars }
+}
 
-    const returnedObj = findReturnedObjectLiteral(fn.body, localObjectVars)
-    if (!returnedObj) return
-
-    const methods = new Map<string, OwnerMethod>()
-    // Register local helper functions first
-    for (const [fnName, fnNode] of localFns) {
-        methods.set(fnName, {
-            name: fnName,
-            node: fnNode,
-            params: fnNode.parameters,
-            requiredParams: countRequiredParams(fnNode.parameters),
-            isFullTeardown: false,
-            isPerKeyCandidate: false,
-        })
-    }
-
-    // Register returned object properties/methods as public API (marking teardown methods)
+function registerFactoryReturnedMethods(
+    returnedObj: ts.ObjectLiteralExpression,
+    localFns: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    methods: Map<string, OwnerMethod>,
+): { hasTeardownCandidate: boolean, teardownNodes: Set<ts.Node> } {
     let hasTeardownCandidate = false
     const teardownNodes = new Set<ts.Node>()
 
     for (const prop of returnedObj.properties) {
         let propName: string | null = null
         let fnNode: ts.FunctionLikeDeclaration | null = null
-
         if (ts.isMethodDeclaration(prop) && prop.body) {
             propName = getPropertyNameText(prop.name)
             fnNode = prop
@@ -2461,20 +2350,13 @@ function analyzeFactoryOwner(
         else if (ts.isPropertyAssignment(prop)) {
             propName = getPropertyNameText(prop.name)
             const init = unwrapExpr(prop.initializer)
-            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-                fnNode = init
-            }
-            else if (ts.isIdentifier(init) && localFns.has(init.text)) {
-                fnNode = localFns.get(init.text)!
-            }
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) fnNode = init
+            else if (ts.isIdentifier(init) && localFns.has(init.text)) fnNode = localFns.get(init.text)!
         }
         else if (ts.isShorthandPropertyAssignment(prop)) {
             propName = prop.name.text
-            if (localFns.has(propName)) {
-                fnNode = localFns.get(propName)!
-            }
+            if (localFns.has(propName)) fnNode = localFns.get(propName)!
         }
-
         if (!propName || !fnNode) continue
         const req = countRequiredParams(fnNode.parameters)
         const isFull = FULL_TEARDOWN_RE.test(propName) && req === 0
@@ -2492,16 +2374,76 @@ function analyzeFactoryOwner(
             isPerKeyCandidate: isPerKey,
         })
     }
+    return { hasTeardownCandidate, teardownNodes }
+}
 
-    if (!hasTeardownCandidate) return
-
-    const factoryParams = new Set<string>()
-    for (const p of fn.parameters) {
-        const ids: string[] = []
-        collectBindingIdentifiers(p.name, ids)
-        for (const id of ids) factoryParams.add(id)
+function scanFactoryBodyResources(
+    body: ts.Block,
+    returnedObj: ts.ObjectLiteralExpression,
+    teardownNodes: ReadonlySet<ts.Node>,
+    factoryParams: ReadonlySet<string>,
+    ctx: OwnerAnalysisContext,
+): void {
+    for (const stmt of body.statements) {
+        if (!ts.isVariableStatement(stmt)) continue
+        for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
+            const varName = decl.name.text
+            classifyResourceInitExpr(ctx, varName, varName, unwrapExpr(decl.initializer), lineOf(ctx.sf, decl), true, factoryParams)
+        }
     }
 
+    for (const stmt of body.statements) {
+        if (ts.isFunctionDeclaration(stmt) && teardownNodes.has(stmt)) continue
+        if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.every(d => d.initializer && teardownNodes.has(unwrapExpr(d.initializer)))) {
+            continue
+        }
+        if (ts.isReturnStatement(stmt) && stmt.expression && unwrapExpr(stmt.expression) === returnedObj) {
+            for (const prop of returnedObj.properties) {
+                const fnNode = ts.isMethodDeclaration(prop)
+                    ? prop
+                    : (ts.isPropertyAssignment(prop) ? unwrapExpr(prop.initializer) : null)
+                if (fnNode && (ts.isMethodDeclaration(fnNode) || ts.isArrowFunction(fnNode) || ts.isFunctionExpression(fnNode))
+                    && !teardownNodes.has(fnNode) && fnNode.body) {
+                    const extNames = new Set([...factoryParams, ...collectParamNames(fnNode)])
+                    scanOwnerBodyForResources(fnNode.body, ctx, false, false, collectSameFunctionLocalVars(fnNode), extNames)
+                }
+            }
+            continue
+        }
+        scanOwnerBodyForResources(stmt, ctx, false, false, new Set(), factoryParams)
+    }
+}
+
+function analyzeFactoryOwner(
+    fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction,
+    file: string,
+    sf: ts.SourceFile,
+    topLevelHelpers: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    findings: LifecycleLeakFinding[],
+): void {
+    if (!fn.body || !ts.isBlock(fn.body)) return
+
+    const { closureVars, localFns, localObjectVars } = collectFactoryTopDecls(fn.body)
+    const returnedObj = findReturnedObjectLiteral(fn.body, localObjectVars)
+    if (!returnedObj) return
+
+    const methods = new Map<string, OwnerMethod>()
+    for (const [fnName, fnNode] of localFns) {
+        methods.set(fnName, {
+            name: fnName,
+            node: fnNode,
+            params: fnNode.parameters,
+            requiredParams: countRequiredParams(fnNode.parameters),
+            isFullTeardown: false,
+            isPerKeyCandidate: false,
+        })
+    }
+
+    const { hasTeardownCandidate, teardownNodes } = registerFactoryReturnedMethods(returnedObj, localFns, methods)
+    if (!hasTeardownCandidate) return
+
+    const factoryParams = collectParamNames(fn)
     const ctx: OwnerAnalysisContext = {
         kind: 'factory',
         ownerName: inferFunctionName(fn),
@@ -2521,71 +2463,7 @@ function analyzeFactoryOwner(
         factoryParams,
     }
 
-    // Pass 1: inspect top-level variable initializers in factory body
-    for (const stmt of fn.body.statements) {
-        if (!ts.isVariableStatement(stmt)) continue
-        for (const decl of stmt.declarationList.declarations) {
-            if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
-            const varName = decl.name.text
-            const init = unwrapExpr(decl.initializer)
-            const ln = lineOf(sf, decl)
-            if (isNewExpressionOf(init, 'Map')) {
-                ensureResource(ctx.resources, varName, 'map', ln, true)
-            }
-            else if (isNewExpressionOf(init, 'Set')) {
-                ensureResource(ctx.resources, varName, 'set', ln, true)
-            }
-            else if (isNewExpressionOf(init, 'AbortController')) {
-                ensureResource(ctx.resources, varName, 'abort-controller', ln, true)
-            }
-            else if (isTimerCall(init)) {
-                ensureResource(ctx.resources, varName, 'timer', ln, true)
-            }
-            else if (isSubscriptionCall(init)) {
-                ensureResource(ctx.resources, varName, 'subscription', ln, true)
-            }
-            else if (isEmptyArrayLiteral(init) && isDisposerArrayName(varName)) {
-                ensureResource(ctx.resources, varName, 'disposer-array', ln, true)
-            }
-            else if (isCreateElementCall(init)) {
-                ctx.hasCreatedDomElements = true
-                ctx.createdDomTargets.add(varName)
-            }
-            else if (isExternalTargetExpr(init, factoryParams)) {
-                ctx.externalTargets.add(varName)
-            }
-        }
-    }
-
-    // Pass 2: scan factory statements & non-teardown functions for resource acquisitions/mutations
-    for (const stmt of fn.body.statements) {
-        if (ts.isFunctionDeclaration(stmt) && teardownNodes.has(stmt)) continue
-        if (ts.isVariableStatement(stmt)) {
-            const isTdVar = stmt.declarationList.declarations.every(
-                d => d.initializer && teardownNodes.has(unwrapExpr(d.initializer)),
-            )
-            if (isTdVar) continue
-        }
-        if (ts.isReturnStatement(stmt) && stmt.expression && unwrapExpr(stmt.expression) === returnedObj) {
-            // Scan non-teardown methods on the returned object literal
-            for (const prop of returnedObj.properties) {
-                if (ts.isMethodDeclaration(prop) && !teardownNodes.has(prop) && prop.body) {
-                    const extNames = new Set([...factoryParams, ...collectParamNames(prop)])
-                    scanOwnerBodyForResources(prop.body, ctx, false, false, collectSameFunctionLocalVars(prop), extNames)
-                }
-                else if (ts.isPropertyAssignment(prop)) {
-                    const init = unwrapExpr(prop.initializer)
-                    if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && !teardownNodes.has(init) && init.body) {
-                        const extNames = new Set([...factoryParams, ...collectParamNames(init)])
-                        scanOwnerBodyForResources(init.body, ctx, false, false, collectSameFunctionLocalVars(init), extNames)
-                    }
-                }
-            }
-            continue
-        }
-        scanOwnerBodyForResources(stmt, ctx, false, false, new Set(), factoryParams)
-    }
-
+    scanFactoryBodyResources(fn.body, returnedObj, teardownNodes, factoryParams, ctx)
     evaluateOwnerLeaks(ctx, findings)
 }
 
@@ -2742,6 +2620,130 @@ interface GateFlowState {
     poisonedLine: number | null
 }
 
+interface GateFlowCtx {
+    gateKey: string
+    outerMutableVars: ReadonlySet<string>
+    fnLocals: ReadonlySet<string>
+    sf: ts.SourceFile
+    matcher: GateMatcher
+    scanExpr: (expr: ts.Node) => void
+    recurse: (stmts: readonly ts.Statement[], initialState: GateFlowState, continuationResetsGate: boolean) => GateFlowState
+}
+
+function analyzeGateTryStatement(
+    stmt: ts.TryStatement,
+    stmts: readonly ts.Statement[],
+    i: number,
+    state: GateFlowState,
+    continuationResetsGate: boolean,
+    gctx: GateFlowCtx,
+): GateFlowState {
+    const finallyResets = stmt.finallyBlock
+        ? exprContainsResetOfGate(stmt.finallyBlock, gctx.gateKey, gctx.outerMutableVars, gctx.fnLocals, gctx.matcher)
+        : false
+    const catchResets = stmt.catchClause
+        ? exprContainsResetOfGate(stmt.catchClause.block, gctx.gateKey, gctx.outerMutableVars, gctx.fnLocals, gctx.matcher)
+        : false
+    const fallthroughResets = stmtsResetGateBeforeAwait(stmts, i + 1, gctx.gateKey, gctx.outerMutableVars, gctx.fnLocals, gctx.matcher)
+        || continuationResetsGate
+    const catchSwallowsAndFallsThroughToReset = !!stmt.catchClause
+        && !blockHasAbruptExit(stmt.catchClause.block)
+        && fallthroughResets
+
+    if (finallyResets) {
+        if (gctx.matcher.flagExposedBeforeFinally && state.exposedAwait && state.poisonedLine === null) {
+            state.poisonedLine = lineOf(gctx.sf, stmt.finallyBlock!)
+        }
+        state.active = false
+        state.exposedAwait = false
+        return state
+    }
+
+    if (catchResets || catchSwallowsAndFallsThroughToReset) {
+        const afterTry = gctx.recurse(stmt.tryBlock.statements, { active: state.active, exposedAwait: false, poisonedLine: null }, fallthroughResets)
+        if (state.exposedAwait && !afterTry.active && state.poisonedLine === null) {
+            state.poisonedLine = afterTry.poisonedLine ?? lineOf(gctx.sf, stmt)
+        }
+        state.active = afterTry.active
+        if (!state.active) state.exposedAwait = false
+        return state
+    }
+
+    const nextState = gctx.recurse(stmt.tryBlock.statements, state, fallthroughResets)
+    if (stmt.catchClause && gctx.matcher.flagExposedBeforeFinally) {
+        const afterCatch = gctx.recurse(
+            stmt.catchClause.block.statements,
+            { active: nextState.active, exposedAwait: false, poisonedLine: null },
+            fallthroughResets,
+        )
+        if (afterCatch.poisonedLine !== null && nextState.poisonedLine === null) {
+            nextState.poisonedLine = afterCatch.poisonedLine
+        }
+    }
+    return nextState
+}
+
+function stmtExitsAbruptly(stmt: ts.Statement): boolean {
+    return ts.isBlock(stmt)
+        ? blockHasAbruptExit(stmt)
+        : (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt))
+}
+
+function analyzeGateIfStatement(
+    stmt: ts.IfStatement,
+    stmts: readonly ts.Statement[],
+    i: number,
+    state: GateFlowState,
+    continuationResetsGate: boolean,
+    gctx: GateFlowCtx,
+): GateFlowState {
+    gctx.scanExpr(stmt.expression)
+    const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gctx.gateKey, gctx.outerMutableVars, gctx.fnLocals, gctx.matcher)
+        || continuationResetsGate
+    const thenStmts = ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement]
+    const afterThen = gctx.recurse(thenStmts, state, nextCont)
+    const thenExits = stmtExitsAbruptly(stmt.thenStatement)
+
+    let afterElse = state
+    let elseExits = false
+    if (stmt.elseStatement) {
+        const elseStmts = ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement]
+        afterElse = gctx.recurse(elseStmts, state, nextCont)
+        elseExits = stmtExitsAbruptly(stmt.elseStatement)
+    }
+
+    const poisonedLine = state.poisonedLine ?? afterThen.poisonedLine ?? afterElse.poisonedLine
+    if (thenExits && !elseExits) return { ...afterElse, poisonedLine }
+    if (elseExits && !thenExits) return { ...afterThen, poisonedLine }
+    return {
+        active: afterThen.active || afterElse.active,
+        exposedAwait: afterThen.exposedAwait || afterElse.exposedAwait,
+        poisonedLine,
+    }
+}
+
+function analyzeGateLoopStatement(
+    stmt: ts.ForStatement | ts.ForOfStatement | ts.ForInStatement | ts.WhileStatement | ts.DoStatement,
+    stmts: readonly ts.Statement[],
+    i: number,
+    state: GateFlowState,
+    continuationResetsGate: boolean,
+    gctx: GateFlowCtx,
+): GateFlowState {
+    if (ts.isForStatement(stmt)) {
+        if (stmt.initializer) gctx.scanExpr(stmt.initializer)
+        if (stmt.condition) gctx.scanExpr(stmt.condition)
+        if (stmt.incrementor) gctx.scanExpr(stmt.incrementor)
+    }
+    else {
+        gctx.scanExpr(stmt.expression)
+    }
+    const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gctx.gateKey, gctx.outerMutableVars, gctx.fnLocals, gctx.matcher)
+        || continuationResetsGate
+    const bodyStmts = ts.isBlock(stmt.statement) ? stmt.statement.statements : [stmt.statement]
+    return gctx.recurse(bodyStmts, state, nextCont)
+}
+
 function analyzeAsyncGateFlow(
     stmts: readonly ts.Statement[],
     gateKey: string,
@@ -2756,16 +2758,12 @@ function analyzeAsyncGateFlow(
 
     const scanExprForGateAndAwait = (expr: ts.Node): void => {
         if (isFunctionLikeNode(expr) || ts.isClassLike(expr)) return
-
-        // Handle assignment expression: order is RHS evaluated first, then LHS assigned!
         if (ts.isBinaryExpression(expr) && GATE_ASSIGN_OPS.has(expr.operatorToken.kind)) {
             scanExprForGateAndAwait(expr.right)
             const target = matcher.matchTarget(expr.left, outerMutableVars, fnLocals)
             if (target && target.key === gateKey) {
                 if (matcher.isResetValue(expr.right)) {
-                    if (state.exposedAwait && state.poisonedLine === null) {
-                        state.poisonedLine = lineOf(sf, expr)
-                    }
+                    if (state.exposedAwait && state.poisonedLine === null) state.poisonedLine = lineOf(sf, expr)
                     state.active = false
                     state.exposedAwait = false
                 }
@@ -2775,185 +2773,55 @@ function analyzeAsyncGateFlow(
             }
             return
         }
-
         if (ts.isAwaitExpression(expr)) {
             scanExprForGateAndAwait(expr.expression)
-            if (state.active) {
-                state.exposedAwait = true
-            }
+            if (state.active) state.exposedAwait = true
             return
         }
-
         ts.forEachChild(expr, scanExprForGateAndAwait)
+    }
+
+    const gctx: GateFlowCtx = {
+        gateKey,
+        outerMutableVars,
+        fnLocals,
+        sf,
+        matcher,
+        scanExpr: scanExprForGateAndAwait,
+        recurse: (childStmts, childState, childCont) =>
+            analyzeAsyncGateFlow(childStmts, gateKey, outerMutableVars, fnLocals, sf, childState, childCont, matcher),
     }
 
     for (let i = 0; i < stmts.length; i++) {
         const stmt = stmts[i]!
-
         if (ts.isTryStatement(stmt)) {
-            const finallyResets = stmt.finallyBlock
-                ? exprContainsResetOfGate(stmt.finallyBlock, gateKey, outerMutableVars, fnLocals, matcher)
-                : false
-
-            const catchResets = stmt.catchClause
-                ? exprContainsResetOfGate(stmt.catchClause.block, gateKey, outerMutableVars, fnLocals, matcher)
-                : false
-
-            const fallthroughResets = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals, matcher)
-                || continuationResetsGate
-
-            const catchSwallowsAndFallsThroughToReset = !!stmt.catchClause
-                && !blockHasAbruptExit(stmt.catchClause.block)
-                && fallthroughResets
-
-            if (finallyResets) {
-                // Everything inside try/catch is protected by finally!
-                // However, if there was ALREADY an exposedAwait BEFORE entering try, finally won't run if that earlier await threw!
-                if (matcher.flagExposedBeforeFinally && state.exposedAwait && state.poisonedLine === null) {
-                    state.poisonedLine = lineOf(sf, stmt.finallyBlock!)
-                }
-                state.active = false
-                state.exposedAwait = false
-                continue
-            }
-
-            if (catchResets || catchSwallowsAndFallsThroughToReset) {
-                // Any await inside tryBlock is protected by catch!
-                // Still check if tryBlock leaves state active without resetting.
-                const tryInit: GateFlowState = { active: state.active, exposedAwait: false, poisonedLine: null }
-                const afterTry = analyzeAsyncGateFlow(
-                    stmt.tryBlock.statements,
-                    gateKey,
-                    outerMutableVars,
-                    fnLocals,
-                    sf,
-                    tryInit,
-                    fallthroughResets,
-                    matcher,
-                )
-                // Because catch handles errors, try's own awaits aren't poisoned; preserve any earlier exposedAwait
-                if (state.exposedAwait && !afterTry.active && state.poisonedLine === null) {
-                    state.poisonedLine = afterTry.poisonedLine ?? lineOf(sf, stmt)
-                }
-                state.active = afterTry.active
-                if (!state.active) state.exposedAwait = false
-                continue
-            }
-
-            // Unprotected try (no finally reset, and either no catch or catch throws/returns or doesn't reset)
-            const afterTry = analyzeAsyncGateFlow(
-                stmt.tryBlock.statements,
-                gateKey,
-                outerMutableVars,
-                fnLocals,
-                sf,
-                state,
-                fallthroughResets,
-                matcher,
-            )
-            state = afterTry
-            if (stmt.catchClause && matcher.flagExposedBeforeFinally) {
-                const afterCatch = analyzeAsyncGateFlow(
-                    stmt.catchClause.block.statements,
-                    gateKey,
-                    outerMutableVars,
-                    fnLocals,
-                    sf,
-                    { active: state.active, exposedAwait: false, poisonedLine: null },
-                    fallthroughResets,
-                    matcher,
-                )
-                if (afterCatch.poisonedLine !== null && state.poisonedLine === null) {
-                    state.poisonedLine = afterCatch.poisonedLine
-                }
-            }
-            continue
+            state = analyzeGateTryStatement(stmt, stmts, i, state, continuationResetsGate, gctx)
         }
-
-        if (ts.isBlock(stmt)) {
+        else if (ts.isBlock(stmt)) {
             const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals, matcher) || continuationResetsGate
-            state = analyzeAsyncGateFlow(stmt.statements, gateKey, outerMutableVars, fnLocals, sf, state, nextCont, matcher)
-            continue
+            state = gctx.recurse(stmt.statements, state, nextCont)
         }
-
-        if (ts.isIfStatement(stmt)) {
-            scanExprForGateAndAwait(stmt.expression)
-            const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals, matcher) || continuationResetsGate
-            const thenStmts = ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement]
-            const afterThen = analyzeAsyncGateFlow(thenStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont, matcher)
-            const thenExits = ts.isBlock(stmt.thenStatement)
-                ? blockHasAbruptExit(stmt.thenStatement)
-                : (ts.isReturnStatement(stmt.thenStatement) || ts.isThrowStatement(stmt.thenStatement))
-
-            let afterElse = state
-            let elseExits = false
-            if (stmt.elseStatement) {
-                const elseStmts = ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement]
-                afterElse = analyzeAsyncGateFlow(elseStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont, matcher)
-                elseExits = ts.isBlock(stmt.elseStatement)
-                    ? blockHasAbruptExit(stmt.elseStatement)
-                    : (ts.isReturnStatement(stmt.elseStatement) || ts.isThrowStatement(stmt.elseStatement))
-            }
-
-            const poisonedLine = state.poisonedLine ?? afterThen.poisonedLine ?? afterElse.poisonedLine
-            if (thenExits && !elseExits) {
-                state = { ...afterElse, poisonedLine }
-            }
-            else if (elseExits && !thenExits) {
-                state = { ...afterThen, poisonedLine }
-            }
-            else {
-                state = {
-                    active: afterThen.active || afterElse.active,
-                    exposedAwait: afterThen.exposedAwait || afterElse.exposedAwait,
-                    poisonedLine,
-                }
-            }
-            continue
+        else if (ts.isIfStatement(stmt)) {
+            state = analyzeGateIfStatement(stmt, stmts, i, state, continuationResetsGate, gctx)
         }
-
-        if (ts.isForStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt) || ts.isWhileStatement(stmt) || ts.isDoStatement(stmt)) {
-            if (ts.isForStatement(stmt)) {
-                if (stmt.initializer) scanExprForGateAndAwait(stmt.initializer)
-                if (stmt.condition) scanExprForGateAndAwait(stmt.condition)
-                if (stmt.incrementor) scanExprForGateAndAwait(stmt.incrementor)
-            }
-            else if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
-                scanExprForGateAndAwait(stmt.expression)
-            }
-            else {
-                scanExprForGateAndAwait(stmt.expression)
-            }
-            const nextCont = stmtsResetGateBeforeAwait(stmts, i + 1, gateKey, outerMutableVars, fnLocals, matcher) || continuationResetsGate
-            const bodyStmts = ts.isBlock(stmt.statement) ? stmt.statement.statements : [stmt.statement]
-            state = analyzeAsyncGateFlow(bodyStmts, gateKey, outerMutableVars, fnLocals, sf, state, nextCont, matcher)
-            continue
+        else if (ts.isForStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt) || ts.isWhileStatement(stmt) || ts.isDoStatement(stmt)) {
+            state = analyzeGateLoopStatement(stmt, stmts, i, state, continuationResetsGate, gctx)
         }
-
-        // Standard statement (ExpressionStatement, VariableStatement, ReturnStatement, ThrowStatement, SwitchStatement, etc.)
-        scanExprForGateAndAwait(stmt)
+        else {
+            scanExprForGateAndAwait(stmt)
+        }
     }
 
     return state
 }
 
-interface PromiseChainAnalysis {
-    resetsInThenOnly: boolean
-    resetLine: number | null
-    protectedByFinallyOrCatch: boolean
-    chainRoot: ts.Expression
-    firstResettingThenCallback: ts.Expression | null
+interface PromiseChainCall {
+    method: string
+    node: ts.CallExpression
 }
 
-function inspectPromiseChainForGate(
-    rootExpr: ts.Expression,
-    gateKey: string,
-    outerMutableVars: ReadonlySet<string>,
-    fnLocals: ReadonlySet<string>,
-    sf: ts.SourceFile,
-): PromiseChainAnalysis {
-    // Walk the chained calls from outermost down to innermost: a().then(...).catch(...).finally(...)
-    const calls: Array<{ method: string, node: ts.CallExpression }> = []
+function unwrapPromiseChainCalls(rootExpr: ts.Expression): { calls: PromiseChainCall[], root: ts.Expression } {
+    const calls: PromiseChainCall[] = []
     let cur: ts.Expression = unwrapExpr(rootExpr)
     while (ts.isCallExpression(cur)) {
         const callee = unwrapExpr(cur.expression)
@@ -2967,10 +2835,32 @@ function inspectPromiseChainForGate(
             break
         }
     }
-    const chainRoot = cur
-    // Reverse so calls are in execution order: earliest -> latest
     calls.reverse()
+    return { calls, root: cur }
+}
 
+interface PromiseChainAnalysis {
+    resetsInThenOnly: boolean
+    resetLine: number | null
+    protectedByFinallyOrCatch: boolean
+    chainRoot: ts.Expression
+    firstResettingThenCallback: ts.Expression | null
+}
+
+function isSwallowingCatchCallback(arg0: ts.Expression): boolean {
+    const fn = unwrapExpr(arg0)
+    if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false
+    return ts.isBlock(fn.body) ? !blockHasAbruptExit(fn.body) : true
+}
+
+function inspectPromiseChainForGate(
+    rootExpr: ts.Expression,
+    gateKey: string,
+    outerMutableVars: ReadonlySet<string>,
+    fnLocals: ReadonlySet<string>,
+    sf: ts.SourceFile,
+): PromiseChainAnalysis {
+    const { calls, root: chainRoot } = unwrapPromiseChainCalls(rootExpr)
     let resetInThenLine: number | null = null
     let firstResettingThenCallback: ts.Expression | null = null
     let protectedReset = false
@@ -2988,14 +2878,8 @@ function inspectPromiseChainForGate(
             if (arg0 && exprContainsResetOfGate(arg0, gateKey, outerMutableVars, fnLocals)) {
                 protectedReset = true
             }
-            else if (arg0 && (ts.isArrowFunction(unwrapExpr(arg0)) || ts.isFunctionExpression(unwrapExpr(arg0)))) {
-                const fn = unwrapExpr(arg0) as ts.ArrowFunction | ts.FunctionExpression
-                if (ts.isBlock(fn.body)) {
-                    if (!blockHasAbruptExit(fn.body)) precedingSwallowingCatch = true
-                }
-                else {
-                    precedingSwallowingCatch = true
-                }
+            else if (arg0 && isSwallowingCatchCallback(arg0)) {
+                precedingSwallowingCatch = true
             }
         }
         else if (c.method === 'then') {
@@ -3138,31 +3022,54 @@ function extractDeferredPromiseRejectHandles(
     return storedRejectKeys
 }
 
+function collectObjectLiteralFunctions(
+    obj: ts.ObjectLiteralExpression,
+    currentFn: ts.Node,
+    out: ts.FunctionLikeDeclaration[],
+): void {
+    for (const p of obj.properties) {
+        if (ts.isMethodDeclaration(p) && p.body && p !== currentFn) {
+            out.push(p)
+        }
+        else if (ts.isPropertyAssignment(p)) {
+            const pi = unwrapExpr(p.initializer)
+            if ((ts.isArrowFunction(pi) || ts.isFunctionExpression(pi)) && pi !== currentFn) out.push(pi)
+        }
+    }
+}
+
+function collectClassSiblingFunctions(
+    scopeNode: ts.ClassLikeDeclaration,
+    currentFn: ts.Node,
+): ts.FunctionLikeDeclaration[] {
+    const siblings: ts.FunctionLikeDeclaration[] = []
+    for (const member of scopeNode.members) {
+        if (hasStaticModifier(member)) continue
+        if (ts.isMethodDeclaration(member) && member.body && member !== currentFn) {
+            siblings.push(member)
+        }
+        else if (ts.isPropertyDeclaration(member) && member.initializer) {
+            const init = unwrapExpr(member.initializer)
+            if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init !== currentFn) {
+                siblings.push(init)
+            }
+        }
+    }
+    return siblings
+}
+
 function collectSiblingFunctionsInScope(
     scopeNode: ts.ClassLikeDeclaration | ts.Block | ts.SourceFile,
     isThisGate: boolean,
     currentFn: ts.Node,
 ): ts.FunctionLikeDeclaration[] {
-    const siblings: ts.FunctionLikeDeclaration[] = []
     if (isThisGate) {
-        if (!ts.isClassLike(scopeNode)) return siblings
-        for (const member of scopeNode.members) {
-            if (hasStaticModifier(member)) continue
-            if (ts.isMethodDeclaration(member) && member.body && member !== currentFn) {
-                siblings.push(member)
-            }
-            else if (ts.isPropertyDeclaration(member) && member.initializer) {
-                const init = unwrapExpr(member.initializer)
-                if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init !== currentFn) {
-                    siblings.push(init)
-                }
-            }
-        }
-        return siblings
+        return ts.isClassLike(scopeNode) ? collectClassSiblingFunctions(scopeNode, currentFn) : []
     }
 
-    if (ts.isClassLike(scopeNode)) return siblings
-    const visitStmt = (stmt: ts.Statement): void => {
+    if (ts.isClassLike(scopeNode)) return []
+    const siblings: ts.FunctionLikeDeclaration[] = []
+    for (const stmt of scopeNode.statements) {
         if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt !== currentFn) {
             siblings.push(stmt)
         }
@@ -3174,30 +3081,15 @@ function collectSiblingFunctionsInScope(
                     siblings.push(init)
                 }
                 else if (ts.isObjectLiteralExpression(init)) {
-                    for (const p of init.properties) {
-                        if (ts.isMethodDeclaration(p) && p.body && p !== currentFn) siblings.push(p)
-                        else if (ts.isPropertyAssignment(p)) {
-                            const pi = unwrapExpr(p.initializer)
-                            if ((ts.isArrowFunction(pi) || ts.isFunctionExpression(pi)) && pi !== currentFn) siblings.push(pi)
-                        }
-                    }
+                    collectObjectLiteralFunctions(init, currentFn, siblings)
                 }
             }
         }
         else if (ts.isReturnStatement(stmt) && stmt.expression) {
             const ret = unwrapExpr(stmt.expression)
-            if (ts.isObjectLiteralExpression(ret)) {
-                for (const p of ret.properties) {
-                    if (ts.isMethodDeclaration(p) && p.body && p !== currentFn) siblings.push(p)
-                    else if (ts.isPropertyAssignment(p)) {
-                        const pi = unwrapExpr(p.initializer)
-                        if ((ts.isArrowFunction(pi) || ts.isFunctionExpression(pi)) && pi !== currentFn) siblings.push(pi)
-                    }
-                }
-            }
+            if (ts.isObjectLiteralExpression(ret)) collectObjectLiteralFunctions(ret, currentFn, siblings)
         }
     }
-    for (const stmt of scopeNode.statements) visitStmt(stmt)
     return siblings
 }
 
@@ -3593,6 +3485,37 @@ function classifyFanoutCollection(collectionName: string | null): 'callback-coll
     return null
 }
 
+function recordFanoutCallbackAlias(
+    node: ts.VariableDeclaration,
+    loopVars: ReadonlySet<string>,
+    callbackAliases: Set<string>,
+): void {
+    if (!node.initializer) return
+    const init = unwrapExpr(node.initializer)
+    if (ts.isIdentifier(node.name)) {
+        if (ts.isIdentifier(init) && loopVars.has(init.text)) {
+            callbackAliases.add(node.name.text)
+        }
+        else if (ts.isPropertyAccessExpression(init)
+            && FANOUT_CALLBACK_PROPS.has(init.name.text)
+            && ts.isIdentifier(unwrapExpr(init.expression))
+            && loopVars.has((unwrapExpr(init.expression) as ts.Identifier).text)) {
+            callbackAliases.add(node.name.text)
+        }
+        return
+    }
+    if (ts.isObjectBindingPattern(node.name) && ts.isIdentifier(init) && loopVars.has(init.text)) {
+        for (const el of node.name.elements) {
+            const propName = el.propertyName
+                ? getPropertyNameText(el.propertyName)
+                : (ts.isIdentifier(el.name) ? el.name.text : null)
+            if (propName && FANOUT_CALLBACK_PROPS.has(propName) && ts.isIdentifier(el.name)) {
+                callbackAliases.add(el.name.text)
+            }
+        }
+    }
+}
+
 function findUnisolatedFanoutCall(
     body: ts.Node,
     loopVars: ReadonlySet<string>,
@@ -3606,42 +3529,14 @@ function findUnisolatedFanoutCall(
         if (node !== body && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
 
         if (ts.isTryStatement(node)) {
-            if (node.catchClause) {
-                visit(node.tryBlock, true)
-                visit(node.catchClause, insideTryCatch)
-                if (node.finallyBlock) visit(node.finallyBlock, insideTryCatch)
-            }
-            else {
-                // try/finally without catch does NOT isolate throwing listeners
-                visit(node.tryBlock, insideTryCatch)
-                if (node.finallyBlock) visit(node.finallyBlock, insideTryCatch)
-            }
+            visit(node.tryBlock, node.catchClause ? true : insideTryCatch)
+            if (node.catchClause) visit(node.catchClause, insideTryCatch)
+            if (node.finallyBlock) visit(node.finallyBlock, insideTryCatch)
             return
         }
 
-        if (allowCallbackProp && ts.isVariableDeclaration(node) && node.initializer) {
-            const init = unwrapExpr(node.initializer)
-            if (ts.isIdentifier(node.name)) {
-                if (ts.isIdentifier(init) && loopVars.has(init.text)) {
-                    callbackAliases.add(node.name.text)
-                }
-                else if (ts.isPropertyAccessExpression(init)
-                    && FANOUT_CALLBACK_PROPS.has(init.name.text)
-                    && ts.isIdentifier(unwrapExpr(init.expression))
-                    && loopVars.has((unwrapExpr(init.expression) as ts.Identifier).text)) {
-                    callbackAliases.add(node.name.text)
-                }
-            }
-            else if (ts.isObjectBindingPattern(node.name) && ts.isIdentifier(init) && loopVars.has(init.text)) {
-                for (const el of node.name.elements) {
-                    const propName = el.propertyName
-                        ? getPropertyNameText(el.propertyName)
-                        : (ts.isIdentifier(el.name) ? el.name.text : null)
-                    if (propName && FANOUT_CALLBACK_PROPS.has(propName) && ts.isIdentifier(el.name)) {
-                        callbackAliases.add(el.name.text)
-                    }
-                }
-            }
+        if (allowCallbackProp && ts.isVariableDeclaration(node)) {
+            recordFanoutCallbackAlias(node, loopVars, callbackAliases)
         }
 
         if (!insideTryCatch && ts.isCallExpression(node)) {
@@ -4324,6 +4219,26 @@ function thenCallbackCanReject(cbExpr: ts.Expression, scope: PromiseMapScopeCont
     return false
 }
 
+function isClearlyPromiseMethodCall(
+    u: ts.CallExpression,
+    callee: ts.PropertyAccessExpression,
+    scope: PromiseMapScopeContext,
+    mapHintIsPromise: boolean,
+): boolean {
+    const base = unwrapExpr(callee.expression)
+    const method = callee.name.text
+    if (ts.isIdentifier(base) && base.text === 'Promise') {
+        if (method === 'allSettled') return false
+        if (PROMISE_STATIC_REJECTING_METHODS.has(method)) return !isSimpleNonRejectingPromiseResolve(u)
+    }
+    if (method === 'then' || method === 'catch' || method === 'finally') return true
+    if (base.kind === ts.SyntaxKind.ThisKeyword && scope.classAsyncMethods.has(method)) return true
+    if (scope.className && ts.isIdentifier(base) && base.text === scope.className && scope.classAsyncMethods.has(method)) {
+        return true
+    }
+    return mapHintIsPromise && method !== 'get'
+}
+
 function isClearlyPromiseExpr(
     expr: ts.Expression,
     scope: PromiseMapScopeContext,
@@ -4331,63 +4246,75 @@ function isClearlyPromiseExpr(
 ): boolean {
     const u = unwrapExpr(expr)
     if (isNewExpressionOf(u, 'Promise')) return true
+    if (!ts.isCallExpression(u)) return false
+    if (u.expression.kind === ts.SyntaxKind.ImportKeyword) return true
+    if (isSimpleCallee(u.expression, FETCH_CALLEE_NAMES) !== null) return true
 
-    if (ts.isCallExpression(u)) {
-        // Dynamic import(...)
-        if (u.expression.kind === ts.SyntaxKind.ImportKeyword) return true
+    const callee = unwrapExpr(u.expression)
+    if ((ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) && hasAsyncModifier(callee)) return true
+    if (ts.isPropertyAccessExpression(callee)) return isClearlyPromiseMethodCall(u, callee, scope, mapHintIsPromise)
+    if (ts.isIdentifier(callee)) {
+        return scope.localAsyncFns.has(callee.text) || scope.fileCtx.fileAsyncFns.has(callee.text) || mapHintIsPromise
+    }
+    return false
+}
 
-        // fetch(...)
-        if (isSimpleCallee(u.expression, FETCH_CALLEE_NAMES) !== null) return true
-
-        const callee = unwrapExpr(u.expression)
-
-        // Async IIFE: (async () => ...)() or (async function() {})()
-        if ((ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) && hasAsyncModifier(callee)) {
-            return true
-        }
-
-        // Promise.resolve / Promise.all / Promise.race / Promise.any / Promise.reject / Promise.try
-        if (ts.isPropertyAccessExpression(callee)) {
-            const base = unwrapExpr(callee.expression)
-            const method = callee.name.text
-            if (ts.isIdentifier(base) && base.text === 'Promise') {
-                if (method === 'allSettled') return false
-                if (PROMISE_STATIC_REJECTING_METHODS.has(method)) {
-                    return !isSimpleNonRejectingPromiseResolve(u)
-                }
-            }
-
-            // Chained .then / .catch / .finally
-            if (method === 'then' || method === 'catch' || method === 'finally') {
-                return true
-            }
-
-            // Same-class async method: this.asyncMethod(...) or ClassName.asyncMethod(...)
-            if (base.kind === ts.SyntaxKind.ThisKeyword && scope.classAsyncMethods.has(method)) {
-                return true
-            }
-            if (scope.className && ts.isIdentifier(base) && base.text === scope.className && scope.classAsyncMethods.has(method)) {
-                return true
-            }
-
-            // Map value type explicitly says Promise<...>, and this is a non-.get() call
-            if (mapHintIsPromise && method !== 'get') {
-                return true
-            }
-        }
-
-        // Same-file or local async function call
-        if (ts.isIdentifier(callee)) {
-            if (scope.localAsyncFns.has(callee.text) || scope.fileCtx.fileAsyncFns.has(callee.text)) {
-                return true
-            }
-            if (mapHintIsPromise) {
-                return true
-            }
+function isPromiseChainRootSafe(
+    cur: ts.Expression,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+): boolean {
+    if (isNonRejectingPromiseExpr(cur, scope)) return true
+    if (!ts.isCallExpression(cur)) return false
+    const callee = unwrapExpr(cur.expression)
+    if ((ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) && hasAsyncModifier(callee)) {
+        return asyncBodyEvictsOrNeverRejects(callee, mapInfo, scope)
+    }
+    if (ts.isIdentifier(callee)) {
+        const targetFn = scope.localAsyncFns.get(callee.text) ?? scope.fileCtx.fileAsyncFns.get(callee.text)
+        return targetFn ? asyncBodyEvictsOrNeverRejects(targetFn, mapInfo, scope) : false
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+        const base = unwrapExpr(callee.expression)
+        if (base.kind === ts.SyntaxKind.ThisKeyword || (scope.className && ts.isIdentifier(base) && base.text === scope.className)) {
+            const targetFn = scope.classAsyncMethods.get(callee.name.text)
+            return targetFn ? asyncBodyEvictsOrNeverRejects(targetFn, mapInfo, scope) : false
         }
     }
-
     return false
+}
+
+function stepPromiseChainProtection(
+    c: PromiseChainCall,
+    handled: boolean,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+): 'evicted' | boolean {
+    if (c.method === 'finally') {
+        const arg0 = c.node.arguments[0]
+        return arg0 && nodeDeletesFromMap(arg0, mapInfo, scope) ? 'evicted' : handled
+    }
+    if (c.method === 'catch') {
+        const arg0 = c.node.arguments[0]
+        if (!arg0) return handled
+        if (nodeDeletesFromMap(arg0, mapInfo, scope)) return 'evicted'
+        return !callbackRethrowsOrRejects(arg0) ? true : handled
+    }
+    if (c.method === 'then') {
+        const arg0 = c.node.arguments[0]
+        const arg1 = c.node.arguments[1]
+        if (handled && arg0 && !isNullOrUndefinedExpr(arg0) && nodeDeletesFromMap(arg0, mapInfo, scope)) {
+            return 'evicted'
+        }
+        if (arg1 && !isNullOrUndefinedExpr(arg1)) {
+            if (nodeDeletesFromMap(arg1, mapInfo, scope)) return 'evicted'
+            return !callbackRethrowsOrRejects(arg1) ? true : handled
+        }
+        if (arg0 && !isNullOrUndefinedExpr(arg0) && handled && thenCallbackCanReject(arg0, scope)) {
+            return false
+        }
+    }
+    return handled
 }
 
 function isPromiseChainProtectedForMap(
@@ -4395,86 +4322,13 @@ function isPromiseChainProtectedForMap(
     mapInfo: TrackedPromiseMapInfo,
     scope: PromiseMapScopeContext,
 ): boolean {
-    const calls: Array<{ method: string, node: ts.CallExpression }> = []
-    let cur = unwrapExpr(promiseExpr)
-    while (ts.isCallExpression(cur)) {
-        const callee = unwrapExpr(cur.expression)
-        if (!ts.isPropertyAccessExpression(callee)) break
-        const m = callee.name.text
-        if (m === 'then' || m === 'catch' || m === 'finally') {
-            calls.push({ method: m, node: cur })
-            cur = unwrapExpr(callee.expression)
-        }
-        else {
-            break
-        }
-    }
-
-    // Check if the root expression itself is a safe async IIFE, same-file async helper that evicts / never rejects,
-    // or a statically non-rejecting Promise (e.g. `new Promise(resolve => ...)` / `Promise.all([nonRejecting...])`).
-    let rootSafe = isNonRejectingPromiseExpr(cur, scope)
-    if (!rootSafe && ts.isCallExpression(cur)) {
-        const callee = unwrapExpr(cur.expression)
-        if ((ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) && hasAsyncModifier(callee)) {
-            rootSafe = asyncBodyEvictsOrNeverRejects(callee, mapInfo, scope)
-        }
-        else if (ts.isIdentifier(callee)) {
-            const targetFn = scope.localAsyncFns.get(callee.text) ?? scope.fileCtx.fileAsyncFns.get(callee.text)
-            if (targetFn) rootSafe = asyncBodyEvictsOrNeverRejects(targetFn, mapInfo, scope)
-        }
-        else if (ts.isPropertyAccessExpression(callee)) {
-            const base = unwrapExpr(callee.expression)
-            if (base.kind === ts.SyntaxKind.ThisKeyword || (scope.className && ts.isIdentifier(base) && base.text === scope.className)) {
-                const targetFn = scope.classAsyncMethods.get(callee.name.text)
-                if (targetFn) rootSafe = asyncBodyEvictsOrNeverRejects(targetFn, mapInfo, scope)
-            }
-        }
-    }
-
-    // Walk calls in execution order: earliest -> latest
-    calls.reverse()
-    let handled = rootSafe
-
+    const { calls, root } = unwrapPromiseChainCalls(promiseExpr)
+    let handled = isPromiseChainRootSafe(root, mapInfo, scope)
     for (const c of calls) {
-        if (c.method === 'finally') {
-            const arg0 = c.node.arguments[0]
-            if (arg0 && nodeDeletesFromMap(arg0, mapInfo, scope)) {
-                return true
-            }
-        }
-        else if (c.method === 'catch') {
-            const arg0 = c.node.arguments[0]
-            if (!arg0) continue
-            if (nodeDeletesFromMap(arg0, mapInfo, scope)) {
-                return true
-            }
-            if (!callbackRethrowsOrRejects(arg0)) {
-                handled = true
-            }
-        }
-        else if (c.method === 'then') {
-            const arg0 = c.node.arguments[0]
-            const arg1 = c.node.arguments[1]
-            if (handled && arg0 && !isNullOrUndefinedExpr(arg0) && nodeDeletesFromMap(arg0, mapInfo, scope)) {
-                return true
-            }
-            if (arg1 && !isNullOrUndefinedExpr(arg1)) {
-                if (nodeDeletesFromMap(arg1, mapInfo, scope)) {
-                    return true
-                }
-                if (!callbackRethrowsOrRejects(arg1)) {
-                    handled = true
-                }
-            }
-            else if (arg0 && !isNullOrUndefinedExpr(arg0)) {
-                // A 1-arg .then(onFulfilled) can still reject if onFulfilled can throw/reject
-                if (handled && thenCallbackCanReject(arg0, scope)) {
-                    handled = false
-                }
-            }
-        }
+        const step = stepPromiseChainProtection(c, handled, mapInfo, scope)
+        if (step === 'evicted') return true
+        handled = step
     }
-
     return handled
 }
 
@@ -4525,6 +4379,79 @@ function matchesCandidatePromiseRef(
     return false
 }
 
+function stepDetachedEvictionCall(
+    c: PromiseChainCall,
+    rejectionSwallowed: boolean,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+): 'evicted' | boolean {
+    if (c.method === 'finally') {
+        const arg0 = c.node.arguments[0]
+        return arg0 && nodeDeletesFromMap(arg0, mapInfo, scope) ? 'evicted' : rejectionSwallowed
+    }
+    if (c.method === 'catch') {
+        const arg0 = c.node.arguments[0]
+        if (!arg0 || isNullOrUndefinedExpr(arg0) || rejectionSwallowed) return rejectionSwallowed
+        if (nodeDeletesFromMap(arg0, mapInfo, scope)) return 'evicted'
+        return !callbackRethrowsOrRejects(arg0)
+    }
+    if (c.method === 'then') {
+        const arg0 = c.node.arguments[0]
+        const arg1 = c.node.arguments[1]
+        if (rejectionSwallowed) {
+            if (!arg0 || isNullOrUndefinedExpr(arg0)) return rejectionSwallowed
+            if (nodeDeletesFromMap(arg0, mapInfo, scope)) return 'evicted'
+            return thenCallbackCanReject(arg0, scope) ? false : rejectionSwallowed
+        }
+        if (arg1 && !isNullOrUndefinedExpr(arg1)) {
+            if (nodeDeletesFromMap(arg1, mapInfo, scope)) return 'evicted'
+            return !callbackRethrowsOrRejects(arg1)
+        }
+    }
+    return rejectionSwallowed
+}
+
+function isDetachedChainEvicting(
+    node: ts.CallExpression,
+    cand: StoredPromiseCandidate,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+): boolean {
+    const callee = unwrapExpr(node.expression)
+    if (!ts.isPropertyAccessExpression(callee)) return false
+    const m = callee.name.text
+    if (m !== 'catch' && m !== 'finally' && m !== 'then') return false
+    const { calls: chainCalls, root: base } = unwrapPromiseChainCalls(node)
+    if (!matchesCandidatePromiseRef(base, cand, mapInfo, scope.localShadowed)) return false
+    let rejectionSwallowed = false
+    for (const c of chainCalls) {
+        const step = stepDetachedEvictionCall(c, rejectionSwallowed, mapInfo, scope)
+        if (step === 'evicted') return true
+        rejectionSwallowed = step
+    }
+    return false
+}
+
+function tryBlockAwaitsCandidate(
+    tryBlock: ts.Block,
+    cand: StoredPromiseCandidate,
+    mapInfo: TrackedPromiseMapInfo,
+    localShadowed: ReadonlySet<string>,
+): boolean {
+    let awaitsCand = false
+    const findAwait = (n: ts.Node): void => {
+        if (awaitsCand) return
+        if (n !== tryBlock && (isFunctionLikeNode(n) || ts.isClassLike(n))) return
+        if (ts.isAwaitExpression(n) && matchesCandidatePromiseRef(n.expression, cand, mapInfo, localShadowed)) {
+            awaitsCand = true
+            return
+        }
+        ts.forEachChild(n, findAwait)
+    }
+    findAwait(tryBlock)
+    return awaitsCand
+}
+
 function hasDetachedRejectionEviction(
     fnBody: ts.Node,
     cand: StoredPromiseCandidate,
@@ -4532,112 +4459,23 @@ function hasDetachedRejectionEviction(
     scope: PromiseMapScopeContext,
 ): boolean {
     let safe = false
-
     const visit = (node: ts.Node): void => {
         if (safe) return
         if (node !== fnBody && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
-
-        // 1. Detached p.catch(...) / p.finally(...) / p.then(_, err)
-        if (ts.isCallExpression(node)) {
-            const callee = unwrapExpr(node.expression)
-            if (ts.isPropertyAccessExpression(callee)) {
-                const m = callee.name.text
-                if (m === 'catch' || m === 'finally' || m === 'then') {
-                    // Find base of this chain
-                    let base: ts.Expression = callee.expression
-                    const chainCalls: Array<{ method: string, node: ts.CallExpression }> = [{ method: m, node }]
-                    while (ts.isCallExpression(unwrapExpr(base))) {
-                        const bc = unwrapExpr(base) as ts.CallExpression
-                        const bCallee = unwrapExpr(bc.expression)
-                        if (ts.isPropertyAccessExpression(bCallee)
-                            && (bCallee.name.text === 'then' || bCallee.name.text === 'catch' || bCallee.name.text === 'finally')) {
-                            chainCalls.push({ method: bCallee.name.text, node: bc })
-                            base = bCallee.expression
-                        }
-                        else {
-                            break
-                        }
-                    }
-                    if (matchesCandidatePromiseRef(base, cand, mapInfo, scope.localShadowed)) {
-                        chainCalls.reverse()
-                        let rejectionSwallowed = false
-                        for (const c of chainCalls) {
-                            if (c.method === 'finally') {
-                                const arg0 = c.node.arguments[0]
-                                if (arg0 && nodeDeletesFromMap(arg0, mapInfo, scope)) {
-                                    safe = true
-                                    return
-                                }
-                            }
-                            else if (c.method === 'catch') {
-                                const arg0 = c.node.arguments[0]
-                                if (!arg0 || isNullOrUndefinedExpr(arg0)) continue
-                                if (!rejectionSwallowed) {
-                                    if (nodeDeletesFromMap(arg0, mapInfo, scope)) {
-                                        safe = true
-                                        return
-                                    }
-                                    if (!callbackRethrowsOrRejects(arg0)) {
-                                        rejectionSwallowed = true
-                                    }
-                                }
-                            }
-                            else if (c.method === 'then') {
-                                const arg0 = c.node.arguments[0]
-                                const arg1 = c.node.arguments[1]
-                                if (rejectionSwallowed) {
-                                    if (arg0 && !isNullOrUndefinedExpr(arg0)) {
-                                        if (nodeDeletesFromMap(arg0, mapInfo, scope)) {
-                                            safe = true
-                                            return
-                                        }
-                                        if (thenCallbackCanReject(arg0, scope)) {
-                                            rejectionSwallowed = false
-                                        }
-                                    }
-                                }
-                                else if (arg1 && !isNullOrUndefinedExpr(arg1)) {
-                                    if (nodeDeletesFromMap(arg1, mapInfo, scope)) {
-                                        safe = true
-                                        return
-                                    }
-                                    if (!callbackRethrowsOrRejects(arg1)) {
-                                        rejectionSwallowed = true
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if (ts.isCallExpression(node) && isDetachedChainEvicting(node, cand, mapInfo, scope)) {
+            safe = true
+            return
         }
-
-        // 2. try { ... await p ... } catch { map.delete(...) } / finally { map.delete(...) }
         if (ts.isTryStatement(node)) {
             const catchDeletes = !!node.catchClause && nodeDeletesFromMap(node.catchClause.block, mapInfo, scope)
             const finallyDeletes = !!node.finallyBlock && nodeDeletesFromMap(node.finallyBlock, mapInfo, scope)
-            if (catchDeletes || finallyDeletes) {
-                let awaitsCand = false
-                const findAwait = (n: ts.Node): void => {
-                    if (awaitsCand) return
-                    if (n !== node.tryBlock && (isFunctionLikeNode(n) || ts.isClassLike(n))) return
-                    if (ts.isAwaitExpression(n) && matchesCandidatePromiseRef(n.expression, cand, mapInfo, scope.localShadowed)) {
-                        awaitsCand = true
-                        return
-                    }
-                    ts.forEachChild(n, findAwait)
-                }
-                findAwait(node.tryBlock)
-                if (awaitsCand) {
-                    safe = true
-                    return
-                }
+            if ((catchDeletes || finallyDeletes) && tryBlockAwaitsCandidate(node.tryBlock, cand, mapInfo, scope.localShadowed)) {
+                safe = true
+                return
             }
         }
-
         ts.forEachChild(node, visit)
     }
-
     visit(fnBody)
     return safe
 }
@@ -4646,6 +4484,85 @@ interface LocalAssignmentRecord {
     pos: number
     expr: ts.Expression
     line: number
+}
+
+function extractObjectLiteralPromiseCandidates(
+    resolvedVal: ts.ObjectLiteralExpression,
+    valVarName: string | null,
+    setPos: number,
+    sf: ts.SourceFile,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+    resolveLatestLocal: (varName: string, beforePos: number) => LocalAssignmentRecord | null,
+): StoredPromiseCandidate[] {
+    const candidates: StoredPromiseCandidate[] = []
+    for (const prop of resolvedVal.properties) {
+        if (ts.isPropertyAssignment(prop)) {
+            const propName = getPropertyNameText(prop.name)
+            if (!propName) continue
+            const initRaw = unwrapExpr(prop.initializer)
+            let propExpr = initRaw
+            let propVarName: string | null = null
+            let propLine = lineOf(sf, prop)
+            if (ts.isIdentifier(initRaw)) {
+                propVarName = initRaw.text
+                const rec = resolveLatestLocal(initRaw.text, setPos)
+                if (rec) {
+                    propExpr = unwrapExpr(rec.expr)
+                    propLine = rec.line
+                }
+            }
+            if (isClearlyPromiseExpr(propExpr, scope, mapInfo.promisePropTypeNames.has(propName))) {
+                candidates.push({ promiseExpr: propExpr, assignLine: propLine, promiseVarName: propVarName, holderVarName: valVarName, propName })
+            }
+        }
+        else if (ts.isShorthandPropertyAssignment(prop)) {
+            const propName = prop.name.text
+            const rec = resolveLatestLocal(propName, setPos)
+            if (!rec) continue
+            const propExpr = unwrapExpr(rec.expr)
+            if (isClearlyPromiseExpr(propExpr, scope, mapInfo.promisePropTypeNames.has(propName))) {
+                candidates.push({ promiseExpr: propExpr, assignLine: rec.line, promiseVarName: propName, holderVarName: valVarName, propName })
+            }
+        }
+    }
+    return candidates
+}
+
+function resolveSetCallPromiseCandidates(
+    valueExpr: ts.Expression,
+    setPos: number,
+    setLine: number,
+    sf: ts.SourceFile,
+    mapInfo: TrackedPromiseMapInfo,
+    scope: PromiseMapScopeContext,
+    resolveLatestLocal: (varName: string, beforePos: number) => LocalAssignmentRecord | null,
+): StoredPromiseCandidate[] {
+    const rawVal = unwrapExpr(valueExpr)
+    let resolvedVal: ts.Expression = rawVal
+    let valVarName: string | null = null
+    let valAssignLine = setLine
+
+    if (ts.isIdentifier(rawVal)) {
+        valVarName = rawVal.text
+        const rec = resolveLatestLocal(rawVal.text, setPos)
+        if (!rec) return []
+        resolvedVal = unwrapExpr(rec.expr)
+        valAssignLine = rec.line
+    }
+    else if (ts.isBinaryExpression(rawVal) && GATE_ASSIGN_OPS.has(rawVal.operatorToken.kind)) {
+        const left = unwrapExpr(rawVal.left)
+        if (ts.isIdentifier(left)) valVarName = left.text
+        resolvedVal = unwrapExpr(rawVal.right)
+    }
+
+    if (ts.isObjectLiteralExpression(resolvedVal)) {
+        return extractObjectLiteralPromiseCandidates(resolvedVal, valVarName, setPos, sf, mapInfo, scope, resolveLatestLocal)
+    }
+    if (isClearlyPromiseExpr(resolvedVal, scope, mapInfo.hasDirectPromiseType)) {
+        return [{ promiseExpr: resolvedVal, assignLine: valAssignLine, promiseVarName: valVarName, holderVarName: null, propName: null }]
+    }
+    return []
 }
 
 function analyzeBodyForPoisonedPromiseMaps(
@@ -4657,10 +4574,8 @@ function analyzeBodyForPoisonedPromiseMaps(
     const sf = scope.fileCtx.sf
     const file = scope.fileCtx.file
 
-    // Collect local variable assignments (both decl initializers and reassignments) in source order
     const localAssignments = new Map<string, LocalAssignmentRecord[]>()
     const recordAssignment = (name: string, expr: ts.Expression, node: ts.Node): void => {
-        // Ignore `x = map.get(...)` lookup initializers so we don't clobber or confuse with promise creation
         const u = unwrapExpr(expr)
         if (ts.isCallExpression(u)) {
             const callee = unwrapExpr(u.expression)
@@ -4677,29 +4592,22 @@ function analyzeBodyForPoisonedPromiseMaps(
     }
 
     const setCalls: Array<{ callNode: ts.CallExpression, mapInfo: TrackedPromiseMapInfo, valueExpr: ts.Expression }> = []
-
     const collectPass = (node: ts.Node): void => {
         if (node !== body && (isFunctionLikeNode(node) || ts.isClassLike(node))) return
-
         if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
             recordAssignment(node.name.text, node.initializer, node)
         }
         else if (ts.isBinaryExpression(node) && GATE_ASSIGN_OPS.has(node.operatorToken.kind)) {
             const left = unwrapExpr(node.left)
-            if (ts.isIdentifier(left)) {
-                recordAssignment(left.text, node.right, node)
-            }
+            if (ts.isIdentifier(left)) recordAssignment(left.text, node.right, node)
         }
         else if (ts.isCallExpression(node) && node.arguments.length >= 2) {
             const callee = unwrapExpr(node.expression)
             if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'set') {
                 const mapInfo = matchTrackedMapCall(callee.expression, scope)
-                if (mapInfo) {
-                    setCalls.push({ callNode: node, mapInfo, valueExpr: node.arguments[1]! })
-                }
+                if (mapInfo) setCalls.push({ callNode: node, mapInfo, valueExpr: node.arguments[1]! })
             }
         }
-
         ts.forEachChild(node, collectPass)
     }
 
@@ -4720,82 +4628,7 @@ function analyzeBodyForPoisonedPromiseMaps(
     for (const { callNode, mapInfo, valueExpr } of setCalls) {
         const setPos = callNode.getStart(sf)
         const setLine = lineOf(sf, callNode)
-        const rawVal = unwrapExpr(valueExpr)
-
-        let resolvedVal: ts.Expression = rawVal
-        let valVarName: string | null = null
-        let valAssignLine = setLine
-
-        if (ts.isIdentifier(rawVal)) {
-            valVarName = rawVal.text
-            const rec = resolveLatestLocal(rawVal.text, setPos)
-            if (!rec) continue
-            resolvedVal = unwrapExpr(rec.expr)
-            valAssignLine = rec.line
-        }
-        else if (ts.isBinaryExpression(rawVal) && GATE_ASSIGN_OPS.has(rawVal.operatorToken.kind)) {
-            const left = unwrapExpr(rawVal.left)
-            if (ts.isIdentifier(left)) valVarName = left.text
-            resolvedVal = unwrapExpr(rawVal.right)
-        }
-
-        const candidates: StoredPromiseCandidate[] = []
-
-        if (ts.isObjectLiteralExpression(resolvedVal)) {
-            for (const prop of resolvedVal.properties) {
-                if (ts.isPropertyAssignment(prop)) {
-                    const propName = getPropertyNameText(prop.name)
-                    if (!propName) continue
-                    const initRaw = unwrapExpr(prop.initializer)
-                    let propExpr = initRaw
-                    let propVarName: string | null = null
-                    let propLine = lineOf(sf, prop)
-                    if (ts.isIdentifier(initRaw)) {
-                        propVarName = initRaw.text
-                        const rec = resolveLatestLocal(initRaw.text, setPos)
-                        if (rec) {
-                            propExpr = unwrapExpr(rec.expr)
-                            propLine = rec.line
-                        }
-                    }
-                    const propHint = mapInfo.promisePropTypeNames.has(propName)
-                    if (isClearlyPromiseExpr(propExpr, scope, propHint)) {
-                        candidates.push({
-                            promiseExpr: propExpr,
-                            assignLine: propLine,
-                            promiseVarName: propVarName,
-                            holderVarName: valVarName,
-                            propName,
-                        })
-                    }
-                }
-                else if (ts.isShorthandPropertyAssignment(prop)) {
-                    const propName = prop.name.text
-                    const rec = resolveLatestLocal(propName, setPos)
-                    if (!rec) continue
-                    const propExpr = unwrapExpr(rec.expr)
-                    const propHint = mapInfo.promisePropTypeNames.has(propName)
-                    if (isClearlyPromiseExpr(propExpr, scope, propHint)) {
-                        candidates.push({
-                            promiseExpr: propExpr,
-                            assignLine: rec.line,
-                            promiseVarName: propName,
-                            holderVarName: valVarName,
-                            propName,
-                        })
-                    }
-                }
-            }
-        }
-        else if (isClearlyPromiseExpr(resolvedVal, scope, mapInfo.hasDirectPromiseType)) {
-            candidates.push({
-                promiseExpr: resolvedVal,
-                assignLine: valAssignLine,
-                promiseVarName: valVarName,
-                holderVarName: null,
-                propName: null,
-            })
-        }
+        const candidates = resolveSetCallPromiseCandidates(valueExpr, setPos, setLine, sf, mapInfo, scope, resolveLatestLocal)
 
         for (const cand of candidates) {
             if (isSuppressedByArchrayOk(sf, setLine, cand.assignLine)) continue
@@ -5204,6 +5037,7 @@ function analyzeFile(
 export function analyzeLifecycleLeaks(
     fileContents: ReadonlyMap<string, string>,
     config?: LifecycleLeakConfig,
+    _facts?: SemanticFacts,
 ): LifecycleLeakReport {
     if (config?.enabled === false) {
         return {

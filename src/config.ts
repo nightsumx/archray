@@ -19,6 +19,7 @@ import type { IoResilienceConfig } from './ioResilience'
 import type { KeepAliveLeakConfig } from './keepAliveLeak'
 import type { LifecycleLeakConfig } from './lifecycleLeak'
 import type { PlatformHygieneConfig } from './platformHygiene'
+import type { PoiSemanticConfig } from './poiSemantic'
 import type { ReactiveStormConfig } from './reactiveStorm'
 import type { TestHygieneConfig } from './testHygiene'
 
@@ -139,6 +140,10 @@ export interface ArchrayConfig {
     ioResilience?: IoResilienceConfig
     /** Test & CI portability hygiene (rmSync retries, git identity, UTC dates, fixed sleeps). */
     testHygiene?: TestHygieneConfig
+    /** POI-inspired semantic checks (R10/R11/R12 redundant/mirrored/zombie state + R8 masking). */
+    poiSemantic?: PoiSemanticConfig
+    /** Enable optional TypeScript TypeChecker enrichment pass for type-level escape taint. */
+    typed?: boolean
 }
 
 export interface ResolvedArchrayLimits {
@@ -185,6 +190,8 @@ export interface ResolvedArchrayConfig {
     keepAlive?: KeepAliveLeakConfig
     ioResilience?: IoResilienceConfig
     testHygiene?: TestHygieneConfig
+    poiSemantic?: PoiSemanticConfig
+    typed?: boolean
 }
 
 export const DEFAULT_SKIP_DIRS = [
@@ -459,6 +466,8 @@ export function resolveConfig(repoRoot?: string, userConfig?: ArchrayConfig): Re
         ...(cfg.hygiene ? { hygiene: cfg.hygiene } : {}),
         ...(cfg.asyncRace ? { asyncRace: cfg.asyncRace } : {}),
         ...(cfg.keepAlive ? { keepAlive: cfg.keepAlive } : {}),
+        ...(cfg.poiSemantic ? { poiSemantic: cfg.poiSemantic } : {}),
+        ...(cfg.typed !== undefined ? { typed: cfg.typed } : {}),
         ...resolvePresetSubconfigs(preset, rawPresetInputs),
     }
     RAW_PRESET_INPUTS.set(resolved, rawPresetInputs)

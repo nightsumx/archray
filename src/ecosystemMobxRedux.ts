@@ -27,6 +27,8 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { getFileImports, hasExportModifier, lineOfPos, unwrapExpr } from './astUtils'
+import type { SemanticFacts } from './semanticFacts'
 import type { StateIrReport } from './stateIr'
 
 // ── Exported Types ───────────────────────────────────────────────────────────
@@ -34,6 +36,7 @@ import type { StateIrReport } from './stateIr'
 export interface MobxReduxAnalyzeOptions {
     repoRoot?: string
     stateIr?: StateIrReport
+    facts?: SemanticFacts
 }
 
 export type MobxReduxRenderBugKind =
@@ -272,22 +275,8 @@ function isAnalyzableFile(filePath: string): boolean {
     return true
 }
 
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
-}
-
 function makeLineOf(sf: ts.SourceFile): (pos: number) => number {
-    return (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+    return (pos: number) => lineOfPos(sf, pos)
 }
 
 function collectSuppressionInfo(sf: ts.SourceFile): SuppressionInfo {
@@ -304,8 +293,8 @@ function collectSuppressionInfo(sf: ts.SourceFile): SuppressionInfo {
         if (tok === ts.SyntaxKind.SingleLineCommentTrivia || tok === ts.SyntaxKind.MultiLineCommentTrivia) {
             const text = scanner.getTokenText()
             if (!SUPPRESSION_COMMENT_RE.test(text)) continue
-            const startLine = sf.getLineAndCharacterOfPosition(scanner.getTokenPos()).line + 1
-            const endLine = sf.getLineAndCharacterOfPosition(scanner.getTextPos()).line + 1
+            const startLine = lineOfPos(sf, scanner.getTokenPos())
+            const endLine = lineOfPos(sf, scanner.getTextPos())
             for (let ln = startLine; ln <= endLine; ln++) {
                 inlineLines.add(ln)
                 const rawLine = lines[ln - 1] ?? ''
@@ -397,7 +386,7 @@ function createLocalResolver(filesByNorm: ReadonlyMap<string, NormalizedFile>): 
     }
 }
 
-function parseFileImports(sf: ts.SourceFile): FileImports {
+function parseFileImports(file: string, sf: ts.SourceFile, facts?: SemanticFacts): FileImports {
     const named = new Map<string, NamedImportRef>()
     const defaults = new Map<string, string>()
     const namespaces = new Map<string, string>()
@@ -405,30 +394,22 @@ function parseFileImports(sf: ts.SourceFile): FileImports {
     const exportAll: string[] = []
     const sources = new Set<string>()
 
-    for (const stmt of sf.statements) {
-        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            const clause = stmt.importClause
-            if (!clause || clause.isTypeOnly) continue
-            const mod = stmt.moduleSpecifier.text
-            sources.add(mod)
-            if (clause.name) {
-                defaults.set(clause.name.text, mod)
-            }
-            if (clause.namedBindings) {
-                if (ts.isNamespaceImport(clause.namedBindings)) {
-                    namespaces.set(clause.namedBindings.name.text, mod)
-                }
-                else if (ts.isNamedImports(clause.namedBindings)) {
-                    for (const spec of clause.namedBindings.elements) {
-                        if (spec.isTypeOnly) continue
-                        const local = spec.name.text
-                        const imported = spec.propertyName ? spec.propertyName.text : local
-                        named.set(local, { source: mod, imported })
-                    }
-                }
-            }
+    for (const imp of getFileImports(file, sf, facts).values()) {
+        if (imp.isTypeOnly) continue
+        sources.add(imp.source)
+        if (imp.imported === 'default') {
+            defaults.set(imp.localName, imp.source)
         }
-        else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        else if (imp.imported === '*') {
+            namespaces.set(imp.localName, imp.source)
+        }
+        else {
+            named.set(imp.localName, { source: imp.source, imported: imp.imported })
+        }
+    }
+
+    for (const stmt of sf.statements) {
+        if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
             if (stmt.isTypeOnly) continue
             const mod = stmt.moduleSpecifier.text
             sources.add(mod)
@@ -446,12 +427,6 @@ function parseFileImports(sf: ts.SourceFile): FileImports {
         }
     }
     return { named, defaults, namespaces, reExports, exportAll, sources }
-}
-
-function hasExportModifier(node: ts.Node): boolean {
-    if (!ts.canHaveModifiers(node)) return false
-    const mods = ts.getModifiers(node)
-    return mods ? mods.some(m => m.kind === ts.SyntaxKind.ExportKeyword) : false
 }
 
 function hasDefaultModifier(node: ts.Node): boolean {
@@ -561,129 +536,133 @@ function extractExcludeFromOptionsObj(obj: ts.ObjectLiteralExpression): string[]
     return []
 }
 
-function parseAutoObserverConfigText(fileName: string, content: string): MobxAutoObserverConfig | null {
-    if (!content.includes('mobx-react-observer') && !content.includes('observerPlugin')) {
-        return null
-    }
-
-    // JSON config (.babelrc, .babelrc.json, babel.config.json)
-    if (fileName === '.babelrc' || fileName.endsWith('.json')) {
-        try {
-            const parsed = JSON.parse(content) as { plugins?: unknown[] }
-            if (Array.isArray(parsed?.plugins)) {
-                for (const entry of parsed.plugins) {
-                    if (typeof entry === 'string' && entry === MOBX_REACT_OBSERVER_PKG) {
-                        return { enabled: true, excludePatterns: [] }
-                    }
-                    if (Array.isArray(entry) && entry[0] === MOBX_REACT_OBSERVER_PKG) {
-                        const opts = entry[1] as { exclude?: unknown } | undefined
-                        const excludePatterns: string[] = []
-                        if (typeof opts?.exclude === 'string' && opts.exclude) {
-                            excludePatterns.push(opts.exclude)
-                        }
-                        else if (Array.isArray(opts?.exclude)) {
-                            for (const item of opts.exclude) {
-                                if (typeof item === 'string' && item) excludePatterns.push(item)
-                            }
-                        }
-                        return { enabled: true, excludePatterns }
-                    }
+function parseAutoObserverJsonConfig(content: string): MobxAutoObserverConfig | null {
+    try {
+        const parsed = JSON.parse(content) as { plugins?: unknown[] }
+        if (!Array.isArray(parsed?.plugins)) return null
+        for (const entry of parsed.plugins) {
+            if (typeof entry === 'string' && entry === MOBX_REACT_OBSERVER_PKG) {
+                return { enabled: true, excludePatterns: [] }
+            }
+            if (!Array.isArray(entry) || entry[0] !== MOBX_REACT_OBSERVER_PKG) continue
+            const opts = entry[1] as { exclude?: unknown } | undefined
+            const excludePatterns: string[] = []
+            if (typeof opts?.exclude === 'string' && opts.exclude) {
+                excludePatterns.push(opts.exclude)
+            }
+            else if (Array.isArray(opts?.exclude)) {
+                for (const item of opts.exclude) {
+                    if (typeof item === 'string' && item) excludePatterns.push(item)
                 }
             }
+            return { enabled: true, excludePatterns }
         }
-        catch {
-            // Fall through if invalid JSON (e.g. JSON5/comments)
-        }
-        return null
     }
+    catch {
+        // Fall through if invalid JSON (e.g. JSON5/comments)
+    }
+    return null
+}
 
-    // JS/TS config (vite.config.*, babel.config.*, .babelrc.js/.cjs/.mjs)
-    const sf = getParsedSourceFile(fileName, content)
+function collectObserverPluginFactories(
+    sf: ts.SourceFile,
+    initialMentionsPlugin: boolean,
+): { pluginFactoryNames: Set<string>, mentionsObserverBabelPlugin: boolean } {
     const pluginFactoryNames = new Set<string>()
-    let mentionsObserverBabelPlugin = content.includes(MOBX_REACT_OBSERVER_PKG)
+    let mentionsObserverBabelPlugin = initialMentionsPlugin
 
     for (const stmt of sf.statements) {
         if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            if (stmt.moduleSpecifier.text === MOBX_REACT_OBSERVER_PKG) {
-                mentionsObserverBabelPlugin = true
-                const clause = stmt.importClause
-                if (clause?.name) pluginFactoryNames.add(clause.name.text)
-                if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-                    for (const el of clause.namedBindings.elements) {
-                        pluginFactoryNames.add(el.name.text)
-                    }
-                }
+            if (stmt.moduleSpecifier.text !== MOBX_REACT_OBSERVER_PKG) continue
+            mentionsObserverBabelPlugin = true
+            const clause = stmt.importClause
+            if (clause?.name) pluginFactoryNames.add(clause.name.text)
+            if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+                for (const el of clause.namedBindings.elements) pluginFactoryNames.add(el.name.text)
             }
         }
         else if (ts.isVariableStatement(stmt)) {
             for (const decl of stmt.declarationList.declarations) {
-                if (ts.isIdentifier(decl.name) && decl.initializer) {
-                    const init = unwrapExpr(decl.initializer)
-                    if (
-                        ts.isCallExpression(init)
-                        && ts.isIdentifier(unwrapExpr(init.expression))
-                        && (unwrapExpr(init.expression) as ts.Identifier).text === 'require'
-                        && init.arguments[0]
-                    ) {
-                        const arg0 = unwrapExpr(init.arguments[0])
-                        if (ts.isStringLiteral(arg0) && arg0.text === MOBX_REACT_OBSERVER_PKG) {
-                            mentionsObserverBabelPlugin = true
-                            pluginFactoryNames.add(decl.name.text)
-                        }
-                    }
+                if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
+                const init = unwrapExpr(decl.initializer)
+                if (!ts.isCallExpression(init) || !init.arguments[0]) continue
+                const callee = unwrapExpr(init.expression)
+                if (!ts.isIdentifier(callee) || callee.text !== 'require') continue
+                const arg0 = unwrapExpr(init.arguments[0])
+                if (ts.isStringLiteral(arg0) && arg0.text === MOBX_REACT_OBSERVER_PKG) {
+                    mentionsObserverBabelPlugin = true
+                    pluginFactoryNames.add(decl.name.text)
                 }
             }
         }
     }
+    return { pluginFactoryNames, mentionsObserverBabelPlugin }
+}
+
+function appendUniqueExcludes(expr: ts.Expression, excludePatterns: string[]): void {
+    const obj = unwrapExpr(expr)
+    if (!ts.isObjectLiteralExpression(obj)) return
+    for (const p of extractExcludeFromOptionsObj(obj)) {
+        if (!excludePatterns.includes(p)) excludePatterns.push(p)
+    }
+}
+
+function inspectAutoObserverNode(
+    n: ts.Node,
+    pluginFactoryNames: ReadonlySet<string>,
+    mentionsObserverBabelPlugin: boolean,
+    excludePatterns: string[],
+): boolean {
+    if (ts.isCallExpression(n)) {
+        const callee = unwrapExpr(n.expression)
+        const cname = ts.isIdentifier(callee) ? callee.text : null
+        if (!cname || (!pluginFactoryNames.has(cname) && !(cname === 'observerPlugin' && mentionsObserverBabelPlugin))) {
+            return false
+        }
+        if (n.arguments[0]) appendUniqueExcludes(n.arguments[0], excludePatterns)
+        return true
+    }
+
+    if (!ts.isArrayLiteralExpression(n) || n.elements.length === 0) return false
+
+    let enabled = false
+    const first = n.elements[0]
+    if (!ts.isSpreadElement(first)) {
+        const fu = unwrapExpr(first)
+        if (ts.isStringLiteral(fu) && fu.text === MOBX_REACT_OBSERVER_PKG) {
+            enabled = true
+            if (n.elements.length >= 2 && !ts.isSpreadElement(n.elements[1])) {
+                appendUniqueExcludes(n.elements[1], excludePatterns)
+            }
+        }
+    }
+    for (const el of n.elements) {
+        if (ts.isSpreadElement(el)) continue
+        const eu = unwrapExpr(el)
+        if (ts.isStringLiteral(eu) && eu.text === MOBX_REACT_OBSERVER_PKG) enabled = true
+    }
+    return enabled
+}
+
+function parseAutoObserverConfigText(fileName: string, content: string): MobxAutoObserverConfig | null {
+    if (!content.includes('mobx-react-observer') && !content.includes('observerPlugin')) {
+        return null
+    }
+    if (fileName === '.babelrc' || fileName.endsWith('.json')) {
+        return parseAutoObserverJsonConfig(content)
+    }
+
+    const sf = getParsedSourceFile(fileName, content)
+    const { pluginFactoryNames, mentionsObserverBabelPlugin } = collectObserverPluginFactories(
+        sf,
+        content.includes(MOBX_REACT_OBSERVER_PKG),
+    )
 
     let enabled = false
     const excludePatterns: string[] = []
-
     const walk = (n: ts.Node) => {
-        // Case 1: observerPlugin({ exclude: [...] }) or importedAlias(...)
-        if (ts.isCallExpression(n)) {
-            const callee = unwrapExpr(n.expression)
-            const cname = ts.isIdentifier(callee) ? callee.text : null
-            if (
-                cname
-                && (pluginFactoryNames.has(cname) || (cname === 'observerPlugin' && mentionsObserverBabelPlugin))
-            ) {
-                enabled = true
-                if (n.arguments[0]) {
-                    const arg0 = unwrapExpr(n.arguments[0])
-                    if (ts.isObjectLiteralExpression(arg0)) {
-                        for (const p of extractExcludeFromOptionsObj(arg0)) {
-                            if (!excludePatterns.includes(p)) excludePatterns.push(p)
-                        }
-                    }
-                }
-            }
-        }
-        // Case 2: Babel plugins array tuple ['mobx-react-observer/babel-plugin', { exclude: [...] }]
-        else if (ts.isArrayLiteralExpression(n) && n.elements.length >= 1) {
-            const first = n.elements[0]
-            if (!ts.isSpreadElement(first)) {
-                const fu = unwrapExpr(first)
-                if (ts.isStringLiteral(fu) && fu.text === MOBX_REACT_OBSERVER_PKG) {
-                    enabled = true
-                    if (n.elements.length >= 2 && !ts.isSpreadElement(n.elements[1])) {
-                        const opts = unwrapExpr(n.elements[1])
-                        if (ts.isObjectLiteralExpression(opts)) {
-                            for (const p of extractExcludeFromOptionsObj(opts)) {
-                                if (!excludePatterns.includes(p)) excludePatterns.push(p)
-                            }
-                        }
-                    }
-                }
-            }
-            // Case 3: Babel plugins array string element 'mobx-react-observer/babel-plugin'
-            for (const el of n.elements) {
-                if (ts.isSpreadElement(el)) continue
-                const eu = unwrapExpr(el)
-                if (ts.isStringLiteral(eu) && eu.text === MOBX_REACT_OBSERVER_PKG) {
-                    enabled = true
-                }
-            }
+        if (inspectAutoObserverNode(n, pluginFactoryNames, mentionsObserverBabelPlugin, excludePatterns)) {
+            enabled = true
         }
         ts.forEachChild(n, walk)
     }
@@ -1107,6 +1086,200 @@ function isCreateContextOfStore(
     return false
 }
 
+function addTrackedSymbol(
+    name: string,
+    isExported: boolean,
+    isDefault: boolean,
+    exportedViaList: ReadonlySet<string>,
+    defaultName: string | null,
+    localSet: Set<string>,
+    exportedSet: Set<string>,
+): boolean {
+    let changed = false
+    if (!localSet.has(name)) {
+        localSet.add(name)
+        changed = true
+    }
+    if ((isExported || exportedViaList.has(name)) && !exportedSet.has(name)) {
+        exportedSet.add(name)
+        changed = true
+    }
+    if ((isDefault || defaultName === name) && !exportedSet.has('default')) {
+        exportedSet.add('default')
+        changed = true
+    }
+    return changed
+}
+
+function registerMobxClassInfo(
+    name: string,
+    info: MobxClassInfo,
+    isExported: boolean,
+    isDefault: boolean,
+    exportedViaList: ReadonlySet<string>,
+    defaultName: string | null,
+    localMobxClasses: Map<string, MobxClassInfo>,
+    exportedMobxClasses: Set<string>,
+): void {
+    info.name = name
+    localMobxClasses.set(name, info)
+    if (isExported || exportedViaList.has(name)) exportedMobxClasses.add(name)
+    if (isDefault || defaultName === name) exportedMobxClasses.add('default')
+}
+
+function collectLocalMobxClassesInFile(
+    sf: ts.SourceFile,
+    mobxCore: MobxCoreBindings,
+    exportedViaList: ReadonlySet<string>,
+    defaultName: string | null,
+    localMobxClasses: Map<string, MobxClassInfo>,
+    exportedMobxClasses: Set<string>,
+): void {
+    for (const stmt of sf.statements) {
+        if (ts.isClassDeclaration(stmt)) {
+            const info = extractMobxClassInfo(stmt, mobxCore)
+            if (!info) continue
+            if (stmt.name) {
+                registerMobxClassInfo(
+                    stmt.name.text,
+                    info,
+                    hasExportModifier(stmt),
+                    hasDefaultModifier(stmt),
+                    exportedViaList,
+                    defaultName,
+                    localMobxClasses,
+                    exportedMobxClasses,
+                )
+            }
+            else if (hasDefaultModifier(stmt)) {
+                exportedMobxClasses.add('default')
+            }
+            continue
+        }
+        if (!ts.isVariableStatement(stmt)) continue
+        const isExp = hasExportModifier(stmt)
+        for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
+            const init = unwrapExpr(decl.initializer)
+            if (!ts.isClassExpression(init)) continue
+            const info = extractMobxClassInfo(init, mobxCore)
+            if (!info) continue
+            registerMobxClassInfo(
+                decl.name.text,
+                info,
+                isExp,
+                false,
+                exportedViaList,
+                defaultName,
+                localMobxClasses,
+                exportedMobxClasses,
+            )
+        }
+    }
+}
+
+function collectLocalMobxStoresInFile(
+    sf: ts.SourceFile,
+    mobxCore: MobxCoreBindings,
+    localMobxClasses: ReadonlyMap<string, MobxClassInfo>,
+    exportedViaList: ReadonlySet<string>,
+    defaultName: string | null,
+    localStoreNames: Set<string>,
+    exportedStoreNames: Set<string>,
+): void {
+    const isLocalStoreInit = (init: ts.Expression): boolean => {
+        const u = unwrapExpr(init)
+        if (isObservableCreationCall(u, mobxCore)) return true
+        if (ts.isNewExpression(u)) {
+            const ctor = unwrapExpr(u.expression)
+            return ts.isIdentifier(ctor) && localMobxClasses.has(ctor.text)
+        }
+        return false
+    }
+
+    for (const stmt of sf.statements) {
+        if (ts.isVariableStatement(stmt)) {
+            const isExp = hasExportModifier(stmt)
+            for (const decl of stmt.declarationList.declarations) {
+                if (!ts.isIdentifier(decl.name) || !decl.initializer || !isLocalStoreInit(decl.initializer)) continue
+                addTrackedSymbol(decl.name.text, isExp, false, exportedViaList, defaultName, localStoreNames, exportedStoreNames)
+            }
+        }
+        else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && isLocalStoreInit(stmt.expression)) {
+            exportedStoreNames.add('default')
+        }
+    }
+}
+
+function collectStoreContextsInFile(
+    sf: ts.SourceFile,
+    storeNames: ReadonlySet<string>,
+    mobxClassNames: ReadonlySet<string>,
+): Set<string> {
+    const storeContexts = new Set<string>()
+    for (const stmt of sf.statements) {
+        if (!ts.isVariableStatement(stmt)) continue
+        for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name) && decl.initializer
+                && isCreateContextOfStore(decl.initializer, storeNames, mobxClassNames)) {
+                storeContexts.add(decl.name.text)
+            }
+        }
+    }
+    return storeContexts
+}
+
+function collectStoreHooksInFile(
+    sf: ts.SourceFile,
+    storeNames: ReadonlySet<string>,
+    mobxClassNames: ReadonlySet<string>,
+    exportedViaList: ReadonlySet<string>,
+    defaultName: string | null,
+    localStoreHooks: Set<string>,
+    exportedStoreHooks: Set<string>,
+): boolean {
+    const storeContexts = collectStoreContextsInFile(sf, storeNames, mobxClassNames)
+    let changed = false
+
+    for (const stmt of sf.statements) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name && /^use[A-Z]/.test(stmt.name.text)) {
+            if (!isHookReturningStore(stmt, storeNames, storeContexts)) continue
+            if (addTrackedSymbol(
+                stmt.name.text,
+                hasExportModifier(stmt),
+                hasDefaultModifier(stmt),
+                exportedViaList,
+                defaultName,
+                localStoreHooks,
+                exportedStoreHooks,
+            )) {
+                changed = true
+            }
+        }
+        else if (ts.isVariableStatement(stmt)) {
+            const isExp = hasExportModifier(stmt)
+            for (const decl of stmt.declarationList.declarations) {
+                if (!ts.isIdentifier(decl.name) || !/^use[A-Z]/.test(decl.name.text) || !decl.initializer) continue
+                const init = unwrapExpr(decl.initializer)
+                if (!(ts.isArrowFunction(init) || ts.isFunctionExpression(init))) continue
+                if (!isHookReturningStore(init, storeNames, storeContexts)) continue
+                if (addTrackedSymbol(
+                    decl.name.text,
+                    isExp,
+                    false,
+                    exportedViaList,
+                    defaultName,
+                    localStoreHooks,
+                    exportedStoreHooks,
+                )) {
+                    changed = true
+                }
+            }
+        }
+    }
+    return changed
+}
+
 function collectMobxFileFacts(
     file: NormalizedFile,
     sf: ts.SourceFile,
@@ -1121,116 +1294,19 @@ function collectMobxFileFacts(
     const localStoreHooks = new Set<string>()
     const exportedStoreHooks = new Set<string>()
 
-    const { named: exportedViaList, defaultName } = collectExportedLocalNames(sf)
-
     if (mobxCore.hasAny) {
-        // 1. Discover MobX classes in this file
-        for (const stmt of sf.statements) {
-            if (ts.isClassDeclaration(stmt)) {
-                const info = extractMobxClassInfo(stmt, mobxCore)
-                if (info) {
-                    if (stmt.name) {
-                        localMobxClasses.set(stmt.name.text, info)
-                        if (hasExportModifier(stmt) || exportedViaList.has(stmt.name.text)) {
-                            exportedMobxClasses.add(stmt.name.text)
-                        }
-                        if (hasDefaultModifier(stmt) || defaultName === stmt.name.text) {
-                            exportedMobxClasses.add('default')
-                        }
-                    }
-                    else if (hasDefaultModifier(stmt)) {
-                        exportedMobxClasses.add('default')
-                    }
-                }
-            }
-            else if (ts.isVariableStatement(stmt)) {
-                const isExp = hasExportModifier(stmt)
-                for (const decl of stmt.declarationList.declarations) {
-                    if (ts.isIdentifier(decl.name) && decl.initializer) {
-                        const init = unwrapExpr(decl.initializer)
-                        if (ts.isClassExpression(init)) {
-                            const info = extractMobxClassInfo(init, mobxCore)
-                            if (info) {
-                                const name = decl.name.text
-                                info.name = name
-                                localMobxClasses.set(name, info)
-                                if (isExp || exportedViaList.has(name)) exportedMobxClasses.add(name)
-                                if (defaultName === name) exportedMobxClasses.add('default')
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Discover MobX store singletons in this file
-        const isLocalStoreInit = (init: ts.Expression): boolean => {
-            const u = unwrapExpr(init)
-            if (isObservableCreationCall(u, mobxCore)) return true
-            if (ts.isNewExpression(u)) {
-                const ctor = unwrapExpr(u.expression)
-                if (ts.isIdentifier(ctor) && localMobxClasses.has(ctor.text)) return true
-            }
-            return false
-        }
-
-        for (const stmt of sf.statements) {
-            if (ts.isVariableStatement(stmt)) {
-                const isExp = hasExportModifier(stmt)
-                for (const decl of stmt.declarationList.declarations) {
-                    if (ts.isIdentifier(decl.name) && decl.initializer && isLocalStoreInit(decl.initializer)) {
-                        const name = decl.name.text
-                        localStoreNames.add(name)
-                        if (isExp || exportedViaList.has(name)) exportedStoreNames.add(name)
-                        if (defaultName === name) exportedStoreNames.add('default')
-                    }
-                }
-            }
-            else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-                if (isLocalStoreInit(stmt.expression)) {
-                    exportedStoreNames.add('default')
-                }
-            }
-        }
-
-        // 3. Discover store contexts & store hooks in this file
-        const storeContexts = new Set<string>()
-        const mobxClassNames = new Set(localMobxClasses.keys())
-        for (const stmt of sf.statements) {
-            if (ts.isVariableStatement(stmt)) {
-                for (const decl of stmt.declarationList.declarations) {
-                    if (ts.isIdentifier(decl.name) && decl.initializer
-                        && isCreateContextOfStore(decl.initializer, localStoreNames, mobxClassNames)) {
-                        storeContexts.add(decl.name.text)
-                    }
-                }
-            }
-        }
-        for (const stmt of sf.statements) {
-            if (ts.isFunctionDeclaration(stmt) && stmt.name && /^use[A-Z]/.test(stmt.name.text)) {
-                if (isHookReturningStore(stmt, localStoreNames, storeContexts)) {
-                    const name = stmt.name.text
-                    localStoreHooks.add(name)
-                    if (hasExportModifier(stmt) || exportedViaList.has(name)) exportedStoreHooks.add(name)
-                    if (hasDefaultModifier(stmt) || defaultName === name) exportedStoreHooks.add('default')
-                }
-            }
-            else if (ts.isVariableStatement(stmt)) {
-                const isExp = hasExportModifier(stmt)
-                for (const decl of stmt.declarationList.declarations) {
-                    if (ts.isIdentifier(decl.name) && /^use[A-Z]/.test(decl.name.text) && decl.initializer) {
-                        const init = unwrapExpr(decl.initializer)
-                        if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init))
-                            && isHookReturningStore(init, localStoreNames, storeContexts)) {
-                            const name = decl.name.text
-                            localStoreHooks.add(name)
-                            if (isExp || exportedViaList.has(name)) exportedStoreHooks.add(name)
-                            if (defaultName === name) exportedStoreHooks.add('default')
-                        }
-                    }
-                }
-            }
-        }
+        const { named: exportedViaList, defaultName } = collectExportedLocalNames(sf)
+        collectLocalMobxClassesInFile(sf, mobxCore, exportedViaList, defaultName, localMobxClasses, exportedMobxClasses)
+        collectLocalMobxStoresInFile(sf, mobxCore, localMobxClasses, exportedViaList, defaultName, localStoreNames, exportedStoreNames)
+        collectStoreHooksInFile(
+            sf,
+            localStoreNames,
+            new Set(localMobxClasses.keys()),
+            exportedViaList,
+            defaultName,
+            localStoreHooks,
+            exportedStoreHooks,
+        )
     }
 
     return {
@@ -1286,6 +1362,130 @@ function resolveExportedSymbol(
     return false
 }
 
+function collectImportedMobxSymbols(
+    facts: MobxFileFacts,
+    factsByFile: ReadonlyMap<string, MobxFileFacts>,
+    resolveLocal: (from: string, spec: string) => string | null,
+): { classes: Set<string>, stores: Set<string>, hooks: Set<string> } {
+    const classes = new Set<string>()
+    const stores = new Set<string>()
+    const hooks = new Set<string>()
+
+    const recordTarget = (local: string, target: string, exportedName: string) => {
+        if (resolveExportedSymbol(target, exportedName, factsByFile, resolveLocal, f => f.exportedMobxClasses)) {
+            classes.add(local)
+        }
+        if (resolveExportedSymbol(target, exportedName, factsByFile, resolveLocal, f => f.exportedStoreNames)) {
+            stores.add(local)
+        }
+        if (resolveExportedSymbol(target, exportedName, factsByFile, resolveLocal, f => f.exportedStoreHooks)) {
+            hooks.add(local)
+        }
+    }
+
+    for (const [local, ref] of facts.imports.named) {
+        const target = resolveLocal(facts.normKey, ref.source)
+        if (target) recordTarget(local, target, ref.imported)
+    }
+    for (const [local, mod] of facts.imports.defaults) {
+        const target = resolveLocal(facts.normKey, mod)
+        if (target) recordTarget(local, target, 'default')
+    }
+
+    return { classes, stores, hooks }
+}
+
+function propagateInstantiatedStoresInFile(
+    facts: MobxFileFacts,
+    importedClasses: ReadonlySet<string>,
+    importedStores: ReadonlySet<string>,
+    exportedViaList: ReadonlySet<string>,
+    defaultName: string | null,
+    allStoresHere: Set<string>,
+): boolean {
+    let changed = false
+
+    for (const stmt of facts.sf.statements) {
+        if (ts.isVariableStatement(stmt)) {
+            const isExp = hasExportModifier(stmt)
+            for (const decl of stmt.declarationList.declarations) {
+                if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
+                const init = unwrapExpr(decl.initializer)
+                if (!ts.isNewExpression(init)) continue
+                const ctor = unwrapExpr(init.expression)
+                if (!ts.isIdentifier(ctor) || !importedClasses.has(ctor.text)) continue
+                allStoresHere.add(decl.name.text)
+                if (addTrackedSymbol(
+                    decl.name.text,
+                    isExp,
+                    false,
+                    exportedViaList,
+                    defaultName,
+                    facts.localStoreNames,
+                    facts.exportedStoreNames,
+                )) {
+                    changed = true
+                }
+            }
+        }
+        else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && !facts.exportedStoreNames.has('default')) {
+            const expr = unwrapExpr(stmt.expression)
+            const isInstantiatedClass = ts.isNewExpression(expr)
+                && ts.isIdentifier(unwrapExpr(expr.expression))
+                && importedClasses.has((unwrapExpr(expr.expression) as ts.Identifier).text)
+            if (isInstantiatedClass || (ts.isIdentifier(expr) && importedStores.has(expr.text))) {
+                facts.exportedStoreNames.add('default')
+                changed = true
+            }
+        }
+    }
+
+    for (const name of importedStores) {
+        if (exportedViaList.has(name) && !facts.exportedStoreNames.has(name)) {
+            facts.exportedStoreNames.add(name)
+            changed = true
+        }
+    }
+
+    return changed
+}
+
+function propagateMobxFileOnce(
+    facts: MobxFileFacts,
+    factsByFile: ReadonlyMap<string, MobxFileFacts>,
+    resolveLocal: (from: string, spec: string) => string | null,
+): boolean {
+    const { classes: importedClasses, stores: importedStores, hooks: importedHooks } = collectImportedMobxSymbols(
+        facts,
+        factsByFile,
+        resolveLocal,
+    )
+    if (importedClasses.size === 0 && importedStores.size === 0 && importedHooks.size === 0) return false
+
+    const allStoresHere = new Set<string>([...facts.localStoreNames, ...importedStores])
+    const allClassesHere = new Set<string>([...facts.localMobxClasses.keys(), ...importedClasses])
+    const { named: exportedViaList, defaultName } = collectExportedLocalNames(facts.sf)
+
+    const storesChanged = propagateInstantiatedStoresInFile(
+        facts,
+        importedClasses,
+        importedStores,
+        exportedViaList,
+        defaultName,
+        allStoresHere,
+    )
+    const hooksChanged = collectStoreHooksInFile(
+        facts.sf,
+        allStoresHere,
+        allClassesHere,
+        exportedViaList,
+        defaultName,
+        facts.localStoreHooks,
+        facts.exportedStoreHooks,
+    )
+    return storesChanged || hooksChanged
+}
+
 function propagateCrossFileMobxStores(
     factsByFile: Map<string, MobxFileFacts>,
     resolveLocal: (from: string, spec: string) => string | null,
@@ -1294,150 +1494,7 @@ function propagateCrossFileMobxStores(
     for (let iter = 0; iter < 3; iter++) {
         let changed = false
         for (const facts of factsByFile.values()) {
-            const importedClasses = new Set<string>()
-            const importedStores = new Set<string>()
-            const importedHooks = new Set<string>()
-
-            for (const [local, ref] of facts.imports.named) {
-                const target = resolveLocal(facts.normKey, ref.source)
-                if (!target) continue
-                if (resolveExportedSymbol(target, ref.imported, factsByFile, resolveLocal, f => f.exportedMobxClasses)) {
-                    importedClasses.add(local)
-                }
-                if (resolveExportedSymbol(target, ref.imported, factsByFile, resolveLocal, f => f.exportedStoreNames)) {
-                    importedStores.add(local)
-                }
-                if (resolveExportedSymbol(target, ref.imported, factsByFile, resolveLocal, f => f.exportedStoreHooks)) {
-                    importedHooks.add(local)
-                }
-            }
-            for (const [local, mod] of facts.imports.defaults) {
-                const target = resolveLocal(facts.normKey, mod)
-                if (!target) continue
-                if (resolveExportedSymbol(target, 'default', factsByFile, resolveLocal, f => f.exportedMobxClasses)) {
-                    importedClasses.add(local)
-                }
-                if (resolveExportedSymbol(target, 'default', factsByFile, resolveLocal, f => f.exportedStoreNames)) {
-                    importedStores.add(local)
-                }
-                if (resolveExportedSymbol(target, 'default', factsByFile, resolveLocal, f => f.exportedStoreHooks)) {
-                    importedHooks.add(local)
-                }
-            }
-
-            if (importedClasses.size === 0 && importedStores.size === 0 && importedHooks.size === 0) continue
-
-            const allStoresHere = new Set<string>([...facts.localStoreNames, ...importedStores])
-            const allClassesHere = new Set<string>([...facts.localMobxClasses.keys(), ...importedClasses])
-            const { named: exportedViaList, defaultName } = collectExportedLocalNames(facts.sf)
-
-            // Check if this file instantiates an imported MobX class or re-exports an imported store
-            for (const stmt of facts.sf.statements) {
-                if (ts.isVariableStatement(stmt)) {
-                    const isExp = hasExportModifier(stmt)
-                    for (const decl of stmt.declarationList.declarations) {
-                        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
-                        const name = decl.name.text
-                        const init = unwrapExpr(decl.initializer)
-                        if (ts.isNewExpression(init)) {
-                            const ctor = unwrapExpr(init.expression)
-                            if (ts.isIdentifier(ctor) && importedClasses.has(ctor.text)) {
-                                if (!facts.localStoreNames.has(name)) {
-                                    facts.localStoreNames.add(name)
-                                    allStoresHere.add(name)
-                                    changed = true
-                                }
-                                if ((isExp || exportedViaList.has(name)) && !facts.exportedStoreNames.has(name)) {
-                                    facts.exportedStoreNames.add(name)
-                                    changed = true
-                                }
-                                if (defaultName === name && !facts.exportedStoreNames.has('default')) {
-                                    facts.exportedStoreNames.add('default')
-                                    changed = true
-                                }
-                            }
-                        }
-                    }
-                }
-                else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-                    const expr = unwrapExpr(stmt.expression)
-                    if (ts.isNewExpression(expr)) {
-                        const ctor = unwrapExpr(expr.expression)
-                        if (ts.isIdentifier(ctor) && importedClasses.has(ctor.text) && !facts.exportedStoreNames.has('default')) {
-                            facts.exportedStoreNames.add('default')
-                            changed = true
-                        }
-                    }
-                    else if (ts.isIdentifier(expr) && importedStores.has(expr.text) && !facts.exportedStoreNames.has('default')) {
-                        facts.exportedStoreNames.add('default')
-                        changed = true
-                    }
-                }
-            }
-
-            // Re-exporting an imported store via `export { store }`
-            for (const name of importedStores) {
-                if (exportedViaList.has(name) && !facts.exportedStoreNames.has(name)) {
-                    facts.exportedStoreNames.add(name)
-                    changed = true
-                }
-            }
-
-            // Contexts & hooks wrapping imported stores / classes
-            const storeContexts = new Set<string>()
-            for (const stmt of facts.sf.statements) {
-                if (ts.isVariableStatement(stmt)) {
-                    for (const decl of stmt.declarationList.declarations) {
-                        if (ts.isIdentifier(decl.name) && decl.initializer
-                            && isCreateContextOfStore(decl.initializer, allStoresHere, allClassesHere)) {
-                            storeContexts.add(decl.name.text)
-                        }
-                    }
-                }
-            }
-            for (const stmt of facts.sf.statements) {
-                if (ts.isFunctionDeclaration(stmt) && stmt.name && /^use[A-Z]/.test(stmt.name.text)) {
-                    if (isHookReturningStore(stmt, allStoresHere, storeContexts)) {
-                        const name = stmt.name.text
-                        if (!facts.localStoreHooks.has(name)) {
-                            facts.localStoreHooks.add(name)
-                            changed = true
-                        }
-                        if ((hasExportModifier(stmt) || exportedViaList.has(name)) && !facts.exportedStoreHooks.has(name)) {
-                            facts.exportedStoreHooks.add(name)
-                            changed = true
-                        }
-                        if ((hasDefaultModifier(stmt) || defaultName === name) && !facts.exportedStoreHooks.has('default')) {
-                            facts.exportedStoreHooks.add('default')
-                            changed = true
-                        }
-                    }
-                }
-                else if (ts.isVariableStatement(stmt)) {
-                    const isExp = hasExportModifier(stmt)
-                    for (const decl of stmt.declarationList.declarations) {
-                        if (ts.isIdentifier(decl.name) && /^use[A-Z]/.test(decl.name.text) && decl.initializer) {
-                            const init = unwrapExpr(decl.initializer)
-                            if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init))
-                                && isHookReturningStore(init, allStoresHere, storeContexts)) {
-                                const name = decl.name.text
-                                if (!facts.localStoreHooks.has(name)) {
-                                    facts.localStoreHooks.add(name)
-                                    changed = true
-                                }
-                                if ((isExp || exportedViaList.has(name)) && !facts.exportedStoreHooks.has(name)) {
-                                    facts.exportedStoreHooks.add(name)
-                                    changed = true
-                                }
-                                if (defaultName === name && !facts.exportedStoreHooks.has('default')) {
-                                    facts.exportedStoreHooks.add('default')
-                                    changed = true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            if (propagateMobxFileOnce(facts, factsByFile, resolveLocal)) changed = true
         }
         if (!changed) break
     }
@@ -1573,6 +1630,101 @@ function isStoreInitInComponent(
     return false
 }
 
+function extractUseStateMobxStoreName(
+    binding: ts.ArrayBindingPattern,
+    init: ts.Expression,
+    knownMobxClasses: ReadonlySet<string>,
+): string | null {
+    if (binding.elements.length === 0 || !ts.isCallExpression(init) || init.arguments.length === 0) return null
+    const firstEl = binding.elements[0]
+    if (!ts.isBindingElement(firstEl) || !ts.isIdentifier(firstEl.name)) return null
+    const callee = unwrapExpr(init.expression)
+    const cname = ts.isIdentifier(callee)
+        ? callee.text
+        : ts.isPropertyAccessExpression(callee) ? callee.name.text : ''
+    if (cname !== 'useState') return null
+    const arg = unwrapExpr(init.arguments[0])
+    let created: ts.Expression | null = null
+    if (ts.isNewExpression(arg)) created = arg
+    else if ((ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) && !ts.isBlock(arg.body)) {
+        created = unwrapExpr(arg.body)
+    }
+    if (!created || !ts.isNewExpression(created)) return null
+    const ctor = unwrapExpr(created.expression)
+    return ts.isIdentifier(ctor) && knownMobxClasses.has(ctor.text) ? firstEl.name.text : null
+}
+
+function isSyncMobxRenderCallback(fnNode: ts.ArrowFunction | ts.FunctionExpression): boolean {
+    let cur: ts.Node = fnNode
+    while (
+        cur.parent
+        && (ts.isParenthesizedExpression(cur.parent)
+            || ts.isAsExpression(cur.parent)
+            || ts.isSatisfiesExpression(cur.parent))
+    ) {
+        cur = cur.parent
+    }
+    const parent = cur.parent
+    if (!parent || !ts.isCallExpression(parent)) return false
+    if (parent.expression === cur && !hasAsyncModifier(fnNode)) return true
+    if (parent.arguments[0] !== cur) return false
+    const callee = unwrapExpr(parent.expression)
+    if (ts.isPropertyAccessExpression(callee) && SYNC_ITER_METHODS.has(callee.name.text)) return true
+    const cname = ts.isIdentifier(callee)
+        ? callee.text
+        : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(unwrapExpr(callee.expression)) && (unwrapExpr(callee.expression) as ts.Identifier).text === 'React'
+            ? callee.name.text
+            : ''
+    return cname === 'useMemo' && !hasAsyncModifier(fnNode)
+}
+
+function isMobxEventPropHandlerPass(node: ts.Node): boolean {
+    let cur: ts.Node | undefined = node.parent
+    if (cur && ts.isPropertyAccessExpression(cur) && cur.name.text === 'bind' && cur.parent && ts.isCallExpression(cur.parent)) {
+        cur = cur.parent.parent
+    }
+    while (cur && ts.isParenthesizedExpression(cur)) cur = cur.parent
+    if (cur && ts.isJsxExpression(cur) && cur.parent && ts.isJsxAttribute(cur.parent)) {
+        const attrName = ts.isIdentifier(cur.parent.name) ? cur.parent.name.text : ''
+        return EVENT_PROP_RE.test(attrName)
+    }
+    return false
+}
+
+function matchSyncMobxReadNode(
+    n: ts.Node,
+    sf: ts.SourceFile,
+    activeStores: ReadonlySet<string>,
+    shadowed: ReadonlySet<string>,
+    supp: SuppressionInfo,
+    lineOf: (pos: number) => number,
+): { symbol: string, line: number } | null {
+    if (ts.isVariableDeclaration(n) && ts.isObjectBindingPattern(n.name) && n.initializer) {
+        const init = unwrapExpr(n.initializer)
+        if (!ts.isIdentifier(init) || !activeStores.has(init.text) || shadowed.has(init.text)) return null
+        if (isSuppressedAtNode(sf, n, supp, lineOf)) return null
+        const firstProp = n.name.elements[0]
+        const propLabel = firstProp && ts.isIdentifier(firstProp.name)
+            ? `${init.text}.${firstProp.propertyName ? firstProp.propertyName.getText(sf) : firstProp.name.text}`
+            : init.text
+        return { symbol: propLabel, line: lineOf(n.getStart(sf)) }
+    }
+
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+        const recv = unwrapExpr(n.expression)
+        if (!ts.isIdentifier(recv) || !activeStores.has(recv.text) || shadowed.has(recv.text)) return null
+        if (isMobxEventPropHandlerPass(n)) return null
+        if (n.parent && ts.isTypeOfExpression(n.parent)) return null
+        if (isSuppressedAtNode(sf, n, supp, lineOf)) return null
+        const propText = ts.isPropertyAccessExpression(n)
+            ? `.${n.name.text}`
+            : `[${n.argumentExpression.getText(sf)}]`
+        return { symbol: `${recv.text}${propText}`, line: lineOf(n.getStart(sf)) }
+    }
+
+    return null
+}
+
 function findSyncMobxReadInComponent(
     sf: ts.SourceFile,
     fn: ts.FunctionLikeDeclarationBase,
@@ -1585,14 +1737,12 @@ function findSyncMobxReadInComponent(
 ): { symbol: string, line: number } | null {
     if (!fn.body) return null
 
-    // Track stores visible in component scope (exclude shadowed parameter names)
     const paramNames = collectParamNames(fn)
     const activeStores = new Set<string>()
     for (const s of fileStores) {
         if (!paramNames.has(s)) activeStores.add(s)
     }
 
-    // Collect component-local store bindings: `const store = useUserStore()`, `const [store] = useState(() => new UserStore())`, `useLocalObservable(...)`
     const shadowedLocals = new Set<string>()
     if (ts.isBlock(fn.body)) {
         const scanLocalDecls = (n: ts.Node) => {
@@ -1610,29 +1760,9 @@ function findSyncMobxReadInComponent(
                         shadowedLocals.add(n.name.text)
                     }
                 }
-                else if (ts.isArrayBindingPattern(n.name) && n.name.elements.length >= 1) {
-                    // const [store] = useState(() => new UserStore())
-                    const firstEl = n.name.elements[0]
-                    if (ts.isBindingElement(firstEl) && ts.isIdentifier(firstEl.name) && ts.isCallExpression(init)) {
-                        const callee = unwrapExpr(init.expression)
-                        const cname = ts.isIdentifier(callee)
-                            ? callee.text
-                            : ts.isPropertyAccessExpression(callee) ? callee.name.text : ''
-                        if (cname === 'useState' && init.arguments.length >= 1) {
-                            const arg = unwrapExpr(init.arguments[0])
-                            let created: ts.Expression | null = null
-                            if (ts.isNewExpression(arg)) created = arg
-                            else if ((ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) && !ts.isBlock(arg.body)) {
-                                created = unwrapExpr(arg.body)
-                            }
-                            if (created && ts.isNewExpression(created)) {
-                                const ctor = unwrapExpr(created.expression)
-                                if (ts.isIdentifier(ctor) && knownMobxClasses.has(ctor.text)) {
-                                    activeStores.add(firstEl.name.text)
-                                }
-                            }
-                        }
-                    }
+                else if (ts.isArrayBindingPattern(n.name)) {
+                    const stateStore = extractUseStateMobxStoreName(n.name, init, knownMobxClasses)
+                    if (stateStore) activeStores.add(stateStore)
                 }
             }
             ts.forEachChild(n, scanLocalDecls)
@@ -1645,72 +1775,12 @@ function findSyncMobxReadInComponent(
 
     let hit: { symbol: string, line: number } | null = null
 
-    const isSyncRenderCallback = (fnNode: ts.ArrowFunction | ts.FunctionExpression): boolean => {
-        // Walk up through parens/type assertions to find the call site
-        let cur: ts.Node = fnNode
-        while (
-            cur.parent
-            && (ts.isParenthesizedExpression(cur.parent)
-                || ts.isAsExpression(cur.parent)
-                || ts.isSatisfiesExpression(cur.parent))
-        ) {
-            cur = cur.parent
-        }
-        const parent = cur.parent
-        if (!parent || !ts.isCallExpression(parent)) return false
-        // Synchronous IIFE: `(() => store.x)()`
-        if (parent.expression === cur && !hasAsyncModifier(fnNode)) {
-            return true
-        }
-        if (parent.arguments[0] !== cur) return false
-        const callee = unwrapExpr(parent.expression)
-        // Synchronous array iteration callbacks: `items.map(...)`, `items.filter(...)`, etc.
-        if (ts.isPropertyAccessExpression(callee) && SYNC_ITER_METHODS.has(callee.name.text)) {
-            return true
-        }
-        // React `useMemo(() => ..., deps)` / `React.useMemo(() => ..., deps)` runs synchronously during render!
-        const cname = ts.isIdentifier(callee)
-            ? callee.text
-            : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(unwrapExpr(callee.expression)) && (unwrapExpr(callee.expression) as ts.Identifier).text === 'React'
-                ? callee.name.text
-                : ''
-        if (cname === 'useMemo' && !hasAsyncModifier(fnNode)) {
-            return true
-        }
-        return false
-    }
-
-    const isEventPropHandlerPass = (node: ts.Node): boolean => {
-        let cur: ts.Node | undefined = node.parent
-        // Allow `store.handleClick.bind(store)` inside `onClick={...}`
-        if (cur && ts.isPropertyAccessExpression(cur) && cur.name.text === 'bind' && cur.parent && ts.isCallExpression(cur.parent)) {
-            cur = cur.parent.parent
-        }
-        while (cur && ts.isParenthesizedExpression(cur)) cur = cur.parent
-        if (cur && ts.isJsxExpression(cur) && cur.parent && ts.isJsxAttribute(cur.parent)) {
-            const attrName = ts.isIdentifier(cur.parent.name) ? cur.parent.name.text : ''
-            if (EVENT_PROP_RE.test(attrName)) return true
-        }
-        return false
-    }
-
     const walk = (n: ts.Node, shadowed: ReadonlySet<string>) => {
-        if (hit) return
-
-        // Skip type positions completely
-        if (ts.isTypeNode(n)) return
-
-        // Skip `<Observer>{() => ...}</Observer>` subtrees
+        if (hit || ts.isTypeNode(n) || ts.isClassLike(n)) return
         if (ts.isJsxElement(n) && isObserverJsxElement(n, mobxReact)) return
 
-        // Skip nested classes
-        if (ts.isClassLike(n)) return
-
-        // Handle nested functions: descend into synchronous render callbacks
-        // (`items.map(...)`, `useMemo(() => ...)`, synchronous IIFEs).
-        // Skip event handlers, useEffect, useCallback, helper functions, etc.
         if (n !== fn && ts.isFunctionLike(n)) {
-            if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && isSyncRenderCallback(n)) {
+            if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && isSyncMobxRenderCallback(n)) {
                 const nextShadowed = new Set(shadowed)
                 for (const p of collectParamNames(n)) nextShadowed.add(p)
                 if (n.body) walk(n.body, nextShadowed)
@@ -1718,40 +1788,10 @@ function findSyncMobxReadInComponent(
             return
         }
 
-        // Check destructuring directly from a known store: `const { name } = userStore`
-        if (ts.isVariableDeclaration(n) && ts.isObjectBindingPattern(n.name) && n.initializer) {
-            const init = unwrapExpr(n.initializer)
-            if (ts.isIdentifier(init) && activeStores.has(init.text) && !shadowed.has(init.text)) {
-                const firstProp = n.name.elements[0]
-                const propLabel = firstProp && ts.isIdentifier(firstProp.name)
-                    ? `${init.text}.${firstProp.propertyName ? firstProp.propertyName.getText(sf) : firstProp.name.text}`
-                    : init.text
-                if (!isSuppressedAtNode(sf, n, supp, lineOf)) {
-                    hit = { symbol: propLabel, line: lineOf(n.getStart(sf)) }
-                    return
-                }
-            }
-        }
-
-        // Check property/element access on a known store: `userStore.name` or `userStore[key]`
-        if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
-            const recv = unwrapExpr(n.expression)
-            if (ts.isIdentifier(recv) && activeStores.has(recv.text) && !shadowed.has(recv.text)) {
-                // Skip `onClick={userStore.increment}` handler references
-                if (isEventPropHandlerPass(n)) return
-                // Skip `typeof userStore.x`
-                if (n.parent && ts.isTypeOfExpression(n.parent)) return
-                if (!isSuppressedAtNode(sf, n, supp, lineOf)) {
-                    const propText = ts.isPropertyAccessExpression(n)
-                        ? `.${n.name.text}`
-                        : `[${n.argumentExpression.getText(sf)}]`
-                    hit = {
-                        symbol: `${recv.text}${propText}`,
-                        line: lineOf(n.getStart(sf)),
-                    }
-                    return
-                }
-            }
+        const matched = matchSyncMobxReadNode(n, sf, activeStores, shadowed, supp, lineOf)
+        if (matched) {
+            hit = matched
+            return
         }
 
         ts.forEachChild(n, ch => walk(ch, shadowed))
@@ -1759,6 +1799,21 @@ function findSyncMobxReadInComponent(
 
     walk(fn.body, new Set())
     return hit
+}
+
+function unwrapReactWrapperFn(expr: ts.Expression): ts.ArrowFunction | ts.FunctionExpression | null {
+    const u = unwrapExpr(expr)
+    if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) return u
+    if (ts.isCallExpression(u) && u.arguments.length >= 1) {
+        const callee = unwrapExpr(u.expression)
+        const cname = ts.isIdentifier(callee)
+            ? callee.text
+            : ts.isPropertyAccessExpression(callee) ? callee.name.text : ''
+        if (cname === 'memo' || cname === 'forwardRef') {
+            return unwrapReactWrapperFn(u.arguments[0])
+        }
+    }
+    return null
 }
 
 function analyzeMobxMissingObserver(
@@ -1769,37 +1824,10 @@ function analyzeMobxMissingObserver(
     lineOf: (pos: number) => number,
     out: MobxReduxRenderBug[],
 ): void {
-    // Collect all MobX stores, hooks, and classes visible in this file
-    const fileStores = new Set<string>(facts.localStoreNames)
-    const knownStoreHooks = new Set<string>(facts.localStoreHooks)
-    const knownMobxClasses = new Set<string>(facts.localMobxClasses.keys())
-
-    for (const [local, ref] of facts.imports.named) {
-        const target = resolveLocal(facts.normKey, ref.source)
-        if (!target) continue
-        if (resolveExportedSymbol(target, ref.imported, factsByFile, resolveLocal, f => f.exportedStoreNames)) {
-            fileStores.add(local)
-        }
-        if (resolveExportedSymbol(target, ref.imported, factsByFile, resolveLocal, f => f.exportedStoreHooks)) {
-            knownStoreHooks.add(local)
-        }
-        if (resolveExportedSymbol(target, ref.imported, factsByFile, resolveLocal, f => f.exportedMobxClasses)) {
-            knownMobxClasses.add(local)
-        }
-    }
-    for (const [local, mod] of facts.imports.defaults) {
-        const target = resolveLocal(facts.normKey, mod)
-        if (!target) continue
-        if (resolveExportedSymbol(target, 'default', factsByFile, resolveLocal, f => f.exportedStoreNames)) {
-            fileStores.add(local)
-        }
-        if (resolveExportedSymbol(target, 'default', factsByFile, resolveLocal, f => f.exportedStoreHooks)) {
-            knownStoreHooks.add(local)
-        }
-        if (resolveExportedSymbol(target, 'default', factsByFile, resolveLocal, f => f.exportedMobxClasses)) {
-            knownMobxClasses.add(local)
-        }
-    }
+    const imported = collectImportedMobxSymbols(facts, factsByFile, resolveLocal)
+    const fileStores = new Set<string>([...facts.localStoreNames, ...imported.stores])
+    const knownStoreHooks = new Set<string>([...facts.localStoreHooks, ...imported.hooks])
+    const knownMobxClasses = new Set<string>([...facts.localMobxClasses.keys(), ...imported.classes])
 
     if (fileStores.size === 0 && knownStoreHooks.size === 0 && knownMobxClasses.size === 0 && !facts.mobxReact.useLocalObservable.size) {
         return
@@ -1835,21 +1863,6 @@ function analyzeMobxMissingObserver(
         })
     }
 
-    const unwrapReactWrapperFn = (expr: ts.Expression): ts.ArrowFunction | ts.FunctionExpression | null => {
-        const u = unwrapExpr(expr)
-        if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) return u
-        if (ts.isCallExpression(u) && u.arguments.length >= 1) {
-            const callee = unwrapExpr(u.expression)
-            const cname = ts.isIdentifier(callee)
-                ? callee.text
-                : ts.isPropertyAccessExpression(callee) ? callee.name.text : ''
-            if (cname === 'memo' || cname === 'forwardRef') {
-                return unwrapReactWrapperFn(u.arguments[0])
-            }
-        }
-        return null
-    }
-
     for (const stmt of facts.sf.statements) {
         if (ts.isFunctionDeclaration(stmt)) {
             const compName = stmt.name?.text ?? (hasDefaultModifier(stmt) ? 'default' : null)
@@ -1859,12 +1872,9 @@ function analyzeMobxMissingObserver(
         }
         else if (ts.isVariableStatement(stmt)) {
             for (const decl of stmt.declarationList.declarations) {
-                if (ts.isIdentifier(decl.name) && PASCAL_CASE_RE.test(decl.name.text) && decl.initializer) {
-                    const fn = unwrapReactWrapperFn(decl.initializer)
-                    if (fn) {
-                        checkComponent(decl.name.text, fn, stmt)
-                    }
-                }
+                if (!ts.isIdentifier(decl.name) || !PASCAL_CASE_RE.test(decl.name.text) || !decl.initializer) continue
+                const fn = unwrapReactWrapperFn(decl.initializer)
+                if (fn) checkComponent(decl.name.text, fn, stmt)
             }
         }
         else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
@@ -2084,6 +2094,91 @@ function isInsideLeakProneReactionScope(
     return false
 }
 
+function matchDisposableMobxReactionCall(
+    n: ts.CallExpression,
+    mobxCore: MobxCoreBindings,
+): 'autorun' | 'reaction' | 'when' | null {
+    if (matchesMobxCoreCall(n.expression, mobxCore.autorun, 'autorun', mobxCore.namespaces)) return 'autorun'
+    if (matchesMobxCoreCall(n.expression, mobxCore.reaction, 'reaction', mobxCore.namespaces)) return 'reaction'
+    if (!matchesMobxCoreCall(n.expression, mobxCore.when, 'when', mobxCore.namespaces)) return null
+
+    // Zero-FP: 1-arg Promise form `when(() => cond)` or `when(() => cond, { timeout })`
+    if (n.arguments.length < 2) return null
+    const secondArg = unwrapExpr(n.arguments[1])
+    if (ts.isObjectLiteralExpression(secondArg)) return null
+
+    let p: ts.Node | undefined = n.parent
+    while (p && ts.isParenthesizedExpression(p)) p = p.parent
+    const isPromiseUse = Boolean(
+        p && (
+            ts.isAwaitExpression(p)
+            || (ts.isPropertyAccessExpression(p) && (p.name.text === 'then' || p.name.text === 'catch' || p.name.text === 'finally'))
+        ),
+    )
+    return isPromiseUse ? null : 'when'
+}
+
+function checkMobxReactionCallLeak(
+    n: ts.CallExpression,
+    apiName: 'autorun' | 'reaction' | 'when',
+    owner: string,
+    facts: MobxFileFacts,
+    wrappedFnNodes: ReadonlySet<ts.Node>,
+    wrappedCompNames: ReadonlySet<string>,
+    supp: SuppressionInfo,
+    lineOf: (pos: number) => number,
+    out: MobxReduxEffectHazard[],
+): void {
+    const { sf } = facts
+    if (isSuppressedAtNode(sf, n, supp, lineOf)) return
+
+    let parent: ts.Node | undefined = n.parent
+    while (parent && (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent))) {
+        parent = parent.parent
+    }
+    const isBareStatement = Boolean(parent && (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)))
+    const effectCtx = getEnclosingEffectCallback(n)
+
+    if (isBareStatement) {
+        if (!effectCtx && !isInsideLeakProneReactionScope(n, wrappedFnNodes, wrappedCompNames)) return
+        out.push({
+            kind: 'mobx-reaction-leak',
+            file: facts.originalFile,
+            component: owner,
+            symbol: apiName,
+            line: lineOf(n.getStart(sf)),
+            detail: effectCtx
+                ? `\`${apiName}(...)\` inside \`${effectCtx.effectName}\` discards its disposer; the MobX reaction stays subscribed across re-renders and unmount, leaking memory and running stale effects.`
+                : `\`${apiName}(...)\` discards its returned disposer; the MobX reaction can never be cleaned up and will leak subscriptions.`,
+            fix: effectCtx
+                ? `Return the disposer from \`${effectCtx.effectName}\` (\`return ${apiName}(...)\`) or invoke it inside the cleanup function.`
+                : `Capture the disposer (\`const dispose = ${apiName}(...)\`) and call \`dispose()\` during teardown/unmount.`,
+        })
+        return
+    }
+
+    if (
+        effectCtx
+        && parent
+        && ts.isVariableDeclaration(parent)
+        && ts.isIdentifier(parent.name)
+        && effectCtx.callback.body
+        && ts.isBlock(effectCtx.callback.body)
+        && !isDisposerCleanedUpInEffect(parent.name.text, effectCtx.callback.body)
+    ) {
+        const varName = parent.name.text
+        out.push({
+            kind: 'mobx-reaction-leak',
+            file: facts.originalFile,
+            component: owner,
+            symbol: apiName,
+            line: lineOf(n.getStart(sf)),
+            detail: `\`${apiName}(...)\` disposer \`${varName}\` inside \`${effectCtx.effectName}\` is never invoked or returned in a cleanup function.`,
+            fix: `Return \`${varName}\` (or \`() => { ${varName}() }\`) from \`${effectCtx.effectName}\` to dispose the reaction on unmount.`,
+        })
+    }
+}
+
 function analyzeMobxReactionLeaks(
     facts: MobxFileFacts,
     supp: SuppressionInfo,
@@ -2103,85 +2198,9 @@ function analyzeMobxReactionLeaks(
     const walk = (n: ts.Node, owner: string) => {
         const nextOwner = getNamedOwnerForFn(n) ?? owner
         if (ts.isCallExpression(n)) {
-            let apiName: 'autorun' | 'reaction' | 'when' | null = null
-            if (matchesMobxCoreCall(n.expression, mobxCore.autorun, 'autorun', mobxCore.namespaces)) {
-                apiName = 'autorun'
-            }
-            else if (matchesMobxCoreCall(n.expression, mobxCore.reaction, 'reaction', mobxCore.namespaces)) {
-                apiName = 'reaction'
-            }
-            else if (matchesMobxCoreCall(n.expression, mobxCore.when, 'when', mobxCore.namespaces)) {
-                // Zero-FP: 1-arg Promise form `when(() => cond)` or `when(() => cond, { timeout })`
-                // does NOT return a disposer that leaks as a reaction — NEVER flag it!
-                if (n.arguments.length >= 2) {
-                    const secondArg = unwrapExpr(n.arguments[1])
-                    if (!ts.isObjectLiteralExpression(secondArg)) {
-                        // Also guard against `await when(...)` or `when(...).then(...)`
-                        let p: ts.Node | undefined = n.parent
-                        while (p && ts.isParenthesizedExpression(p)) p = p.parent
-                        const isPromiseUse = Boolean(
-                            p && (
-                                ts.isAwaitExpression(p)
-                                || (ts.isPropertyAccessExpression(p) && (p.name.text === 'then' || p.name.text === 'catch' || p.name.text === 'finally'))
-                            ),
-                        )
-                        if (!isPromiseUse) apiName = 'when'
-                    }
-                }
-            }
-
-            if (apiName && !isSuppressedAtNode(sf, n, supp, lineOf)) {
-                // Check how the return value of `autorun`/`reaction`/`when` is used
-                let parent: ts.Node | undefined = n.parent
-                while (parent && (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent))) {
-                    parent = parent.parent
-                }
-                const isBareStatement = Boolean(
-                    parent && (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)),
-                )
-                const effectCtx = getEnclosingEffectCallback(n)
-
-                if (isBareStatement) {
-                    // Only flag discarded disposers inside leak-prone lifecycle scopes
-                    // (React component, custom hook `use*`, `useEffect`/`useLayoutEffect`, class method/constructor,
-                    // or nested event handler/callback inside one of those). Module top-level & store factories are app-lifetime singletons.
-                    if (effectCtx || isInsideLeakProneReactionScope(n, wrappedFnNodes, wrappedCompNames)) {
-                        out.push({
-                            kind: 'mobx-reaction-leak',
-                            file: facts.originalFile,
-                            component: nextOwner,
-                            symbol: apiName,
-                            line: lineOf(n.getStart(sf)),
-                            detail: effectCtx
-                                ? `\`${apiName}(...)\` inside \`${effectCtx.effectName}\` discards its disposer; the MobX reaction stays subscribed across re-renders and unmount, leaking memory and running stale effects.`
-                                : `\`${apiName}(...)\` discards its returned disposer; the MobX reaction can never be cleaned up and will leak subscriptions.`,
-                            fix: effectCtx
-                                ? `Return the disposer from \`${effectCtx.effectName}\` (\`return ${apiName}(...)\`) or invoke it inside the cleanup function.`
-                                : `Capture the disposer (\`const dispose = ${apiName}(...)\`) and call \`dispose()\` during teardown/unmount.`,
-                        })
-                    }
-                }
-                else if (
-                    effectCtx
-                    && parent
-                    && ts.isVariableDeclaration(parent)
-                    && ts.isIdentifier(parent.name)
-                    && effectCtx.callback.body
-                    && ts.isBlock(effectCtx.callback.body)
-                ) {
-                    const varName = parent.name.text
-                    if (!isDisposerCleanedUpInEffect(varName, effectCtx.callback.body)) {
-                        out.push({
-                            kind: 'mobx-reaction-leak',
-                            file: facts.originalFile,
-                            component: nextOwner,
-                            symbol: apiName,
-                            line: lineOf(n.getStart(sf)),
-                            detail: `\`${apiName}(...)\` disposer \`${varName}\` inside \`${effectCtx.effectName}\` is never invoked or returned in a cleanup function.`,
-                            fix: `Return \`${varName}\` (or \`() => { ${varName}() }\`) from \`${effectCtx.effectName}\` to dispose the reaction on unmount.`,
-                        })
-                    }
-                }
+            const apiName = matchDisposableMobxReactionCall(n, mobxCore)
+            if (apiName) {
+                checkMobxReactionCallLeak(n, apiName, nextOwner, facts, wrappedFnNodes, wrappedCompNames, supp, lineOf, out)
             }
         }
         ts.forEachChild(n, ch => walk(ch, nextOwner))
@@ -2410,6 +2429,26 @@ function findPostAwaitMobxMutation(
     return hit
 }
 
+function extractAsyncMobxMemberFn(
+    member: ts.ClassElement,
+    mobxCore: MobxCoreBindings,
+): { fn: ts.FunctionLikeDeclarationBase, name: string } | null {
+    if (ts.isMethodDeclaration(member)) {
+        if (member.asteriskToken || !hasAsyncModifier(member)) return null
+        return { fn: member, name: getPropertyKeyName(member.name) ?? '<method>' }
+    }
+    if (ts.isPropertyDeclaration(member) && member.initializer) {
+        const init = unwrapExpr(member.initializer)
+        if (ts.isCallExpression(init) && matchesMobxCoreCall(init.expression, mobxCore.flow, 'flow', mobxCore.namespaces)) {
+            return null
+        }
+        if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && hasAsyncModifier(init) && !init.asteriskToken) {
+            return { fn: init, name: getPropertyKeyName(member.name) ?? '<method>' }
+        }
+    }
+    return null
+}
+
 function analyzeMobxAsyncMutations(
     facts: MobxFileFacts,
     factsByFile: ReadonlyMap<string, MobxFileFacts>,
@@ -2421,52 +2460,18 @@ function analyzeMobxAsyncMutations(
     const { mobxCore, sf } = facts
     if (!mobxCore.hasAny) return
 
-    // Gather known MobX stores in scope for standalone `action(async () => ...)`
-    const storesInScope = new Set<string>(facts.localStoreNames)
-    for (const [local, ref] of facts.imports.named) {
-        const target = resolveLocal(facts.normKey, ref.source)
-        if (target && resolveExportedSymbol(target, ref.imported, factsByFile, resolveLocal, f => f.exportedStoreNames)) {
-            storesInScope.add(local)
-        }
-    }
-    for (const [local, mod] of facts.imports.defaults) {
-        const target = resolveLocal(facts.normKey, mod)
-        if (target && resolveExportedSymbol(target, 'default', factsByFile, resolveLocal, f => f.exportedStoreNames)) {
-            storesInScope.add(local)
-        }
-    }
+    const imported = collectImportedMobxSymbols(facts, factsByFile, resolveLocal)
+    const storesInScope = new Set<string>([...facts.localStoreNames, ...imported.stores])
 
     // 1. Async methods and async arrow properties on MobX classes
     for (const clsInfo of facts.localMobxClasses.values()) {
         for (const member of clsInfo.node.members) {
-            let asyncFn: ts.FunctionLikeDeclarationBase | null = null
-            let memberName = '<method>'
-
-            if (ts.isMethodDeclaration(member)) {
-                // Never flag generator methods (used with `flow`)
-                if (member.asteriskToken) continue
-                if (!hasAsyncModifier(member)) continue
-                asyncFn = member
-                memberName = getPropertyKeyName(member.name) ?? '<method>'
-            }
-            else if (ts.isPropertyDeclaration(member) && member.initializer) {
-                const init = unwrapExpr(member.initializer)
-                // Never flag `flow(...)` wrapped properties
-                if (ts.isCallExpression(init) && matchesMobxCoreCall(init.expression, mobxCore.flow, 'flow', mobxCore.namespaces)) {
-                    continue
-                }
-                if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && hasAsyncModifier(init) && !init.asteriskToken) {
-                    asyncFn = init
-                    memberName = getPropertyKeyName(member.name) ?? '<method>'
-                }
-            }
-
-            if (!asyncFn) continue
-            if (isSuppressedAtNode(sf, member, supp, lineOf)) continue
+            const asyncMember = extractAsyncMobxMemberFn(member, mobxCore)
+            if (!asyncMember || isSuppressedAtNode(sf, member, supp, lineOf)) continue
 
             const hit = findPostAwaitMobxMutation(
                 sf,
-                asyncFn,
+                asyncMember.fn,
                 mobxCore,
                 true,
                 clsInfo.nonObservableFields,
@@ -2474,17 +2479,16 @@ function analyzeMobxAsyncMutations(
                 supp,
                 lineOf,
             )
-            if (hit) {
-                out.push({
-                    kind: 'mobx-async-mutation-no-action',
-                    file: facts.originalFile,
-                    component: clsInfo.name,
-                    symbol: hit.symbol,
-                    line: hit.line,
-                    detail: `Async MobX method \`${clsInfo.name}.${memberName}\` mutates observable \`${hit.symbol}\` after an \`await\` without \`runInAction\`; MobX actions only cover the synchronous tick before the first \`await\`.`,
-                    fix: `Wrap post-\`await\` observable mutations in \`runInAction(() => { ... })\`, or convert the method to a MobX \`flow\` generator.`,
-                })
-            }
+            if (!hit) continue
+            out.push({
+                kind: 'mobx-async-mutation-no-action',
+                file: facts.originalFile,
+                component: clsInfo.name,
+                symbol: hit.symbol,
+                line: hit.line,
+                detail: `Async MobX method \`${clsInfo.name}.${asyncMember.name}\` mutates observable \`${hit.symbol}\` after an \`await\` without \`runInAction\`; MobX actions only cover the synchronous tick before the first \`await\`.`,
+                fix: `Wrap post-\`await\` observable mutations in \`runInAction(() => { ... })\`, or convert the method to a MobX \`flow\` generator.`,
+            })
         }
     }
 
@@ -2713,6 +2717,42 @@ function collectSelectorLocalBindings(body: ts.Block): Map<string, ts.Expression
     return bindings
 }
 
+function findFreshCallReturnReason(
+    call: ts.CallExpression,
+    visited: Set<string>,
+    findExprReason: (expr: ts.Expression) => string | null,
+    resolveNamedSelector?: (name: string) => ReduxSelectorDef | null,
+): string | null {
+    const callee = unwrapExpr(call.expression)
+    if (ts.isPropertyAccessExpression(callee)) {
+        const recv = unwrapExpr(callee.expression)
+        const method = callee.name.text
+        if (ts.isIdentifier(recv) && recv.text === 'Object'
+            && (method === 'keys' || method === 'values' || method === 'entries')) {
+            return `Object.${method}(...)`
+        }
+        if (ts.isIdentifier(recv) && recv.text === 'Array' && method === 'from') {
+            return 'Array.from(...)'
+        }
+        if (FRESH_ARRAY_METHODS.has(method)) {
+            if ((method === 'slice' || method === 'concat') && isDefinitelyStringExpr(recv)) return null
+            return `.${method}(...)`
+        }
+        if (IN_PLACE_SORT_REVERSE.has(method)) {
+            const inner = findExprReason(recv)
+            if (inner) return `${inner}.${method}(...)`
+        }
+        return null
+    }
+    if (ts.isIdentifier(callee) && resolveNamedSelector && !visited.has(`call:${callee.text}`)) {
+        visited.add(`call:${callee.text}`)
+        const def = resolveNamedSelector(callee.text)
+        visited.delete(`call:${callee.text}`)
+        if (def) return `${def.name}(...) returning ${def.reason}`
+    }
+    return null
+}
+
 function findFreshReturnReason(
     expr: ts.Expression,
     localBindings: ReadonlyMap<string, ts.Expression>,
@@ -2741,41 +2781,15 @@ function findFreshReturnReason(
     if (ts.isObjectLiteralExpression(u)) return 'fresh object literal ({...})'
     if (ts.isNewExpression(u)) {
         const ctor = unwrapExpr(u.expression)
-        if (ts.isIdentifier(ctor) && (ctor.text === 'Set' || ctor.text === 'Map')) {
-            return `new ${ctor.text}(...)`
-        }
-        return null
+        return ts.isIdentifier(ctor) && (ctor.text === 'Set' || ctor.text === 'Map') ? `new ${ctor.text}(...)` : null
     }
     if (ts.isCallExpression(u)) {
-        const callee = unwrapExpr(u.expression)
-        if (ts.isPropertyAccessExpression(callee)) {
-            const recv = unwrapExpr(callee.expression)
-            const method = callee.name.text
-            if (ts.isIdentifier(recv) && recv.text === 'Object'
-                && (method === 'keys' || method === 'values' || method === 'entries')) {
-                return `Object.${method}(...)`
-            }
-            if (ts.isIdentifier(recv) && recv.text === 'Array' && method === 'from') {
-                return 'Array.from(...)'
-            }
-            if (FRESH_ARRAY_METHODS.has(method)) {
-                if ((method === 'slice' || method === 'concat') && isDefinitelyStringExpr(recv)) {
-                    return null
-                }
-                return `.${method}(...)`
-            }
-            if (IN_PLACE_SORT_REVERSE.has(method)) {
-                const inner = findFreshReturnReason(recv, localBindings, visited, resolveNamedSelector)
-                if (inner) return `${inner}.${method}(...)`
-            }
-        }
-        else if (ts.isIdentifier(callee) && resolveNamedSelector && !visited.has(`call:${callee.text}`)) {
-            visited.add(`call:${callee.text}`)
-            const def = resolveNamedSelector(callee.text)
-            visited.delete(`call:${callee.text}`)
-            if (def) return `${def.name}(...) returning ${def.reason}`
-        }
-        return null
+        return findFreshCallReturnReason(
+            u,
+            visited,
+            inner => findFreshReturnReason(inner, localBindings, visited, resolveNamedSelector),
+            resolveNamedSelector,
+        )
     }
     if (ts.isIdentifier(u) && localBindings.has(u.text) && !visited.has(u.text)) {
         visited.add(u.text)
@@ -2809,6 +2823,26 @@ function inspectReduxSelectorFn(
     return reason
 }
 
+function recordPlainSelectorIfUnstable(
+    name: string,
+    fn: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration,
+    originalFile: string,
+    isExported: boolean,
+    isDefault: boolean,
+    exportedViaList: ReadonlySet<string>,
+    defaultName: string | null,
+    local: Map<string, ReduxSelectorDef>,
+    exported: Map<string, ReduxSelectorDef>,
+    resolveLocalDef: (name: string) => ReduxSelectorDef | null,
+): void {
+    const reason = inspectReduxSelectorFn(fn, resolveLocalDef)
+    if (!reason) return
+    const def: ReduxSelectorDef = { file: originalFile, name, reason }
+    local.set(name, def)
+    if (isExported || exportedViaList.has(name)) exported.set(name, def)
+    if (isDefault || defaultName === name) exported.set('default', def)
+}
+
 function extractPlainSelectorsFromFile(
     sf: ts.SourceFile,
     originalFile: string,
@@ -2823,40 +2857,44 @@ function extractPlainSelectorsFromFile(
 
     for (const stmt of sf.statements) {
         if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-            const reason = inspectReduxSelectorFn(stmt, resolveLocalDef)
-            if (reason) {
-                const def: ReduxSelectorDef = { file: originalFile, name: stmt.name.text, reason }
-                local.set(stmt.name.text, def)
-                if (hasExportModifier(stmt) || exportedViaList.has(stmt.name.text)) exported.set(stmt.name.text, def)
-                if (hasDefaultModifier(stmt) || defaultName === stmt.name.text) exported.set('default', def)
-            }
+            recordPlainSelectorIfUnstable(
+                stmt.name.text,
+                stmt,
+                originalFile,
+                hasExportModifier(stmt),
+                hasDefaultModifier(stmt),
+                exportedViaList,
+                defaultName,
+                local,
+                exported,
+                resolveLocalDef,
+            )
         }
         else if (ts.isVariableStatement(stmt)) {
             const isExp = hasExportModifier(stmt)
             for (const decl of stmt.declarationList.declarations) {
                 if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
                 const init = unwrapExpr(decl.initializer)
-                // Only plain ArrowFunction / FunctionExpression!
-                // Any call expression like `createSelector(...)` or `createDraftSafeSelector(...)` is skipped (Zero-FP!).
-                if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-                    const reason = inspectReduxSelectorFn(init, resolveLocalDef)
-                    if (reason) {
-                        const def: ReduxSelectorDef = { file: originalFile, name: decl.name.text, reason }
-                        local.set(decl.name.text, def)
-                        if (isExp || exportedViaList.has(decl.name.text)) exported.set(decl.name.text, def)
-                        if (defaultName === decl.name.text) exported.set('default', def)
-                    }
-                }
+                if (!(ts.isArrowFunction(init) || ts.isFunctionExpression(init))) continue
+                recordPlainSelectorIfUnstable(
+                    decl.name.text,
+                    init,
+                    originalFile,
+                    isExp,
+                    false,
+                    exportedViaList,
+                    defaultName,
+                    local,
+                    exported,
+                    resolveLocalDef,
+                )
             }
         }
         else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
             const expr = unwrapExpr(stmt.expression)
-            if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
-                const reason = inspectReduxSelectorFn(expr, resolveLocalDef)
-                if (reason) {
-                    exported.set('default', { file: originalFile, name: 'default', reason })
-                }
-            }
+            if (!(ts.isArrowFunction(expr) || ts.isFunctionExpression(expr))) continue
+            const reason = inspectReduxSelectorFn(expr, resolveLocalDef)
+            if (reason) exported.set('default', { file: originalFile, name: 'default', reason })
         }
     }
 
@@ -2913,6 +2951,100 @@ function collectBoundNamesFromPattern(pattern: ts.BindingName, out: Set<string>)
             if (ts.isBindingElement(el)) {
                 collectBoundNamesFromPattern(el.name, out)
             }
+        }
+    }
+}
+
+function isFunctionBoundaryForMutationWalk(n: ts.Node): n is ts.FunctionLikeDeclarationBase {
+    return (
+        ts.isArrowFunction(n)
+        || ts.isFunctionExpression(n)
+        || ts.isFunctionDeclaration(n)
+        || ts.isMethodDeclaration(n)
+        || ts.isGetAccessorDeclaration(n)
+        || ts.isSetAccessorDeclaration(n)
+    )
+}
+
+function collectShadowedBlockSelectorNames(
+    block: ts.Block,
+    selectorVars: ReadonlySet<string>,
+    shadowed: ReadonlySet<string>,
+): Set<string> {
+    const nextShadowed = new Set(shadowed)
+    for (const st of block.statements) {
+        if (!ts.isVariableStatement(st)) continue
+        for (const d of st.declarationList.declarations) {
+            const names = new Set<string>()
+            collectBoundNamesFromPattern(d.name, names)
+            for (const nm of names) {
+                if (selectorVars.has(nm)) nextShadowed.add(nm)
+            }
+        }
+    }
+    return nextShadowed
+}
+
+type ReduxMutationReporter = (node: ts.Node, symbol: string, rootVar: string) => void
+
+function checkReduxDirectMutationNode(
+    n: ts.Node,
+    selectorVars: ReadonlySet<string>,
+    shadowed: ReadonlySet<string>,
+    reportMutation: ReduxMutationReporter,
+): void {
+    let targetExpr: ts.Expression | null = null
+    let prefix = ''
+    if (ts.isBinaryExpression(n) && ASSIGNMENT_OPS.has(n.operatorToken.kind)) {
+        targetExpr = n.left
+    }
+    else if ((ts.isPostfixUnaryExpression(n) || ts.isPrefixUnaryExpression(n))
+        && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) {
+        targetExpr = n.operand
+    }
+    else if (ts.isDeleteExpression(n)) {
+        targetExpr = n.expression
+        prefix = 'delete '
+    }
+    if (!targetExpr) return
+
+    const chain = getRootThisOrIdChain(targetExpr)
+    if (chain && chain.root !== 'this' && chain.hasProp && selectorVars.has(chain.root) && !shadowed.has(chain.root)) {
+        reportMutation(n, `${prefix}${formatChain(chain.root, chain.parts)}`, chain.root)
+    }
+}
+
+function checkReduxCallMutationNode(
+    n: ts.CallExpression,
+    selectorVars: ReadonlySet<string>,
+    shadowed: ReadonlySet<string>,
+    getUseSelectorCallName: (call: ts.CallExpression) => string | null,
+    reportMutation: ReduxMutationReporter,
+): void {
+    const callee = unwrapExpr(n.expression)
+    if (!ts.isPropertyAccessExpression(callee)) return
+    const method = callee.name.text
+
+    if (ARRAY_IN_PLACE_MUTATORS.has(method)) {
+        const recvExpr = unwrapExpr(callee.expression)
+        if (ts.isCallExpression(recvExpr)) {
+            const directHook = getUseSelectorCallName(recvExpr)
+            if (directHook) reportMutation(n, `${directHook}(...).${method}()`, directHook)
+            return
+        }
+        const recvChain = getRootThisOrIdChain(recvExpr)
+        if (recvChain && recvChain.root !== 'this' && selectorVars.has(recvChain.root) && !shadowed.has(recvChain.root)) {
+            reportMutation(n, `${formatChain(recvChain.root, recvChain.parts)}.${method}()`, recvChain.root)
+        }
+        return
+    }
+
+    if (method === 'assign' && n.arguments.length >= 2) {
+        const recv = unwrapExpr(callee.expression)
+        if (!ts.isIdentifier(recv) || recv.text !== 'Object') return
+        const targetChain = getRootThisOrIdChain(n.arguments[0])
+        if (targetChain && targetChain.root !== 'this' && selectorVars.has(targetChain.root) && !shadowed.has(targetChain.root)) {
+            reportMutation(n, `Object.assign(${formatChain(targetChain.root, targetChain.parts)}, ...)`, targetChain.root)
         }
     }
 }
@@ -3120,107 +3252,22 @@ function analyzeReduxFile(
         const walkMutations = (n: ts.Node, shadowed: ReadonlySet<string>) => {
             if (ts.isTypeNode(n)) return
 
-            if (n !== fn && (
-                ts.isArrowFunction(n)
-                || ts.isFunctionExpression(n)
-                || ts.isFunctionDeclaration(n)
-                || ts.isMethodDeclaration(n)
-                || ts.isGetAccessorDeclaration(n)
-                || ts.isSetAccessorDeclaration(n)
-            )) {
+            if (n !== fn && isFunctionBoundaryForMutationWalk(n)) {
                 const nextShadowed = new Set(shadowed)
                 for (const p of collectParamNames(n)) nextShadowed.add(p)
                 if (n.body) walkMutations(n.body, nextShadowed)
                 return
             }
 
-            // Respect block-scoped shadowing (`const selected = ...` inside a nested block)
             if (ts.isBlock(n) && n !== fn.body) {
-                const nextShadowed = new Set(shadowed)
-                for (const st of n.statements) {
-                    if (ts.isVariableStatement(st)) {
-                        for (const d of st.declarationList.declarations) {
-                            const names = new Set<string>()
-                            collectBoundNamesFromPattern(d.name, names)
-                            for (const nm of names) {
-                                if (selectorVars.has(nm)) nextShadowed.add(nm)
-                            }
-                        }
-                    }
-                }
+                const nextShadowed = collectShadowedBlockSelectorNames(n, selectorVars, shadowed)
                 for (const st of n.statements) walkMutations(st, nextShadowed)
                 return
             }
 
-            // 1. Property/element assignment: `selected.x = 1`, `selected[0].y = 2`, `selected.count += 1`
-            if (ts.isBinaryExpression(n) && ASSIGNMENT_OPS.has(n.operatorToken.kind)) {
-                const chain = getRootThisOrIdChain(n.left)
-                if (chain && chain.root !== 'this' && chain.hasProp
-                    && selectorVars.has(chain.root) && !shadowed.has(chain.root)) {
-                    reportMutation(n, formatChain(chain.root, chain.parts), chain.root)
-                }
-            }
-
-            // 2. Increment/decrement: `selected.count++`, `++selected.count`
-            if ((ts.isPostfixUnaryExpression(n) || ts.isPrefixUnaryExpression(n))
-                && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) {
-                const chain = getRootThisOrIdChain(n.operand)
-                if (chain && chain.root !== 'this' && chain.hasProp
-                    && selectorVars.has(chain.root) && !shadowed.has(chain.root)) {
-                    reportMutation(n, formatChain(chain.root, chain.parts), chain.root)
-                }
-            }
-
-            // 3. `delete selected.x`
-            if (ts.isDeleteExpression(n)) {
-                const chain = getRootThisOrIdChain(n.expression)
-                if (chain && chain.root !== 'this' && chain.hasProp
-                    && selectorVars.has(chain.root) && !shadowed.has(chain.root)) {
-                    reportMutation(n, `delete ${formatChain(chain.root, chain.parts)}`, chain.root)
-                }
-            }
-
-            // 4. In-place array mutating methods: `selected.sort()`, `selected.push(...)`, `selected.items.splice(...)`
-            //    and `Object.assign(selected, ...)`
+            checkReduxDirectMutationNode(n, selectorVars, shadowed, reportMutation)
             if (ts.isCallExpression(n)) {
-                const callee = unwrapExpr(n.expression)
-                if (ts.isPropertyAccessExpression(callee)) {
-                    const method = callee.name.text
-                    if (ARRAY_IN_PLACE_MUTATORS.has(method)) {
-                        const recvExpr = unwrapExpr(callee.expression)
-                        if (ts.isCallExpression(recvExpr)) {
-                            const directHook = getUseSelectorCallName(recvExpr)
-                            if (directHook) {
-                                reportMutation(n, `${directHook}(...).${method}()`, directHook)
-                            }
-                        }
-                        else {
-                            const recvChain = getRootThisOrIdChain(recvExpr)
-                            if (recvChain && recvChain.root !== 'this'
-                                && selectorVars.has(recvChain.root) && !shadowed.has(recvChain.root)) {
-                                reportMutation(
-                                    n,
-                                    `${formatChain(recvChain.root, recvChain.parts)}.${method}()`,
-                                    recvChain.root,
-                                )
-                            }
-                        }
-                    }
-                    else if (method === 'assign') {
-                        const recv = unwrapExpr(callee.expression)
-                        if (ts.isIdentifier(recv) && recv.text === 'Object' && n.arguments.length >= 2) {
-                            const targetChain = getRootThisOrIdChain(n.arguments[0])
-                            if (targetChain && targetChain.root !== 'this'
-                                && selectorVars.has(targetChain.root) && !shadowed.has(targetChain.root)) {
-                                reportMutation(
-                                    n,
-                                    `Object.assign(${formatChain(targetChain.root, targetChain.parts)}, ...)`,
-                                    targetChain.root,
-                                )
-                            }
-                        }
-                    }
-                }
+                checkReduxCallMutationNode(n, selectorVars, shadowed, getUseSelectorCallName, reportMutation)
             }
 
             ts.forEachChild(n, ch => walkMutations(ch, shadowed))
@@ -3241,6 +3288,213 @@ function analyzeReduxFile(
 
 // ── Main Entrypoint ──────────────────────────────────────────────────────────
 
+interface FileAnalysisCaches {
+    getSf: (file: NormalizedFile) => ts.SourceFile
+    getImports: (file: NormalizedFile) => FileImports
+    getSupp: (file: NormalizedFile) => SuppressionInfo
+}
+
+function runMobxAnalysisPipeline(
+    sources: ReadonlyMap<string, string>,
+    filesByNorm: ReadonlyMap<string, NormalizedFile>,
+    stateIrMobxEntities: readonly { file: string, name: string, exported?: boolean }[],
+    repoRoot: string | undefined,
+    resolveLocal: (from: string, spec: string) => string | null,
+    caches: FileAnalysisCaches,
+    renderBugs: MobxReduxRenderBug[],
+    effectHazards: MobxReduxEffectHazard[],
+): void {
+    const mobxFactsByFile = new Map<string, MobxFileFacts>()
+    let anyConfirmedMobx = stateIrMobxEntities.length > 0
+
+    for (const file of filesByNorm.values()) {
+        const sf = caches.getSf(file)
+        const imports = caches.getImports(file)
+        const facts = collectMobxFileFacts(file, sf, imports)
+        if (facts.mobxCore.hasAny || facts.mobxReact.hasAny) anyConfirmedMobx = true
+        mobxFactsByFile.set(file.normKey, facts)
+    }
+
+    for (const entity of stateIrMobxEntities) {
+        const facts = mobxFactsByFile.get(normalizeFileKey(entity.file))
+        if (!facts || facts.localMobxClasses.has(entity.name)) continue
+        facts.localStoreNames.add(entity.name)
+        if (entity.exported) {
+            facts.exportedStoreNames.add(entity.name)
+            const { defaultName } = collectExportedLocalNames(facts.sf)
+            if (defaultName === entity.name) facts.exportedStoreNames.add('default')
+        }
+    }
+
+    if (!anyConfirmedMobx) return
+
+    propagateCrossFileMobxStores(mobxFactsByFile, resolveLocal)
+
+    const autoObserverCfg = detectMobxReactObserverConfig(sources, repoRoot)
+    const shouldCheckMissingObserver = (normKey: string): boolean => {
+        if (!autoObserverCfg.enabled) return true
+        if (autoObserverCfg.excludePatterns.length === 0) return false
+        return autoObserverCfg.excludePatterns.some(pat => matchesSimpleGlob(normKey, pat))
+    }
+
+    for (const facts of mobxFactsByFile.values()) {
+        const file = filesByNorm.get(facts.normKey)!
+        const supp = caches.getSupp(file)
+        const lineOf = makeLineOf(facts.sf)
+
+        if (shouldCheckMissingObserver(facts.normKey)) {
+            analyzeMobxMissingObserver(facts, mobxFactsByFile, resolveLocal, supp, lineOf, renderBugs)
+        }
+        if (facts.mobxCore.hasAny) {
+            analyzeMobxReactionLeaks(facts, supp, lineOf, effectHazards)
+            analyzeMobxAsyncMutations(facts, mobxFactsByFile, resolveLocal, supp, lineOf, renderBugs)
+            analyzeMobxComputedSideEffects(facts, mobxFactsByFile, resolveLocal, supp, lineOf, renderBugs)
+        }
+    }
+}
+
+function collectFileReduxSelectorAliases(
+    file: NormalizedFile,
+    caches: FileAnalysisCaches,
+): { directHooks: Set<string>, namespaces: Set<string>, exportedAliases: Set<string> } | null {
+    if (!file.source.includes(REACT_REDUX_PKG)) return null
+    const imports = caches.getImports(file)
+    const directHooks = new Set<string>()
+    const namespaces = new Set<string>()
+    for (const [local, ref] of imports.named) {
+        if (ref.source === REACT_REDUX_PKG && ref.imported === 'useSelector') directHooks.add(local)
+    }
+    for (const [local, mod] of imports.namespaces) {
+        if (mod === REACT_REDUX_PKG) namespaces.add(local)
+    }
+    if (directHooks.size === 0 && namespaces.size === 0) return null
+
+    const sf = caches.getSf(file)
+    const { named: exportedViaList, defaultName } = collectExportedLocalNames(sf)
+    const exportedAliases = new Set<string>()
+
+    for (const stmt of sf.statements) {
+        if (!ts.isVariableStatement(stmt)) continue
+        const isExp = hasExportModifier(stmt)
+        for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
+            if (!isUseSelectorAliasInit(decl.initializer, directHooks, namespaces)) continue
+            addTrackedSymbol(decl.name.text, isExp, false, exportedViaList, defaultName, directHooks, exportedAliases)
+        }
+    }
+    return { directHooks, namespaces, exportedAliases }
+}
+
+function collectReduxSelectorAliases(
+    filesByNorm: ReadonlyMap<string, NormalizedFile>,
+    caches: FileAnalysisCaches,
+): {
+    directSelectorFiles: Map<string, { directHooks: Set<string>, namespaces: Set<string> }>
+    exportedHookAliases: Map<string, Set<string>>
+} {
+    const directSelectorFiles = new Map<string, { directHooks: Set<string>, namespaces: Set<string> }>()
+    const exportedHookAliases = new Map<string, Set<string>>()
+
+    for (const file of filesByNorm.values()) {
+        const res = collectFileReduxSelectorAliases(file, caches)
+        if (!res) continue
+        directSelectorFiles.set(file.normKey, { directHooks: res.directHooks, namespaces: res.namespaces })
+        if (res.exportedAliases.size > 0) exportedHookAliases.set(file.normKey, res.exportedAliases)
+    }
+
+    return { directSelectorFiles, exportedHookAliases }
+}
+
+function runReduxAnalysisPipeline(
+    filesByNorm: ReadonlyMap<string, NormalizedFile>,
+    resolveLocal: (from: string, spec: string) => string | null,
+    caches: FileAnalysisCaches,
+    memoLeaks: MobxReduxMemoLeak[],
+    renderBugs: MobxReduxRenderBug[],
+): void {
+    const { directSelectorFiles, exportedHookAliases } = collectReduxSelectorAliases(filesByNorm, caches)
+
+    const selectorExportsCache = new Map<string, { exported: Map<string, ReduxSelectorDef>, imports: FileImports } | null>()
+    const getSelectorExports = (normKey: string) => {
+        if (selectorExportsCache.has(normKey)) return selectorExportsCache.get(normKey)!
+        const f = filesByNorm.get(normKey)
+        if (!f) {
+            selectorExportsCache.set(normKey, null)
+            return null
+        }
+        const entry = {
+            exported: extractPlainSelectorsFromFile(caches.getSf(f), f.originalFile).exported,
+            imports: caches.getImports(f),
+        }
+        selectorExportsCache.set(normKey, entry)
+        return entry
+    }
+
+    const isExportedHookAlias = (
+        targetKey: string,
+        exportedName: string,
+        visited = new Set<string>(),
+    ): boolean => {
+        const vkey = `${targetKey}\0${exportedName}`
+        if (visited.has(vkey)) return false
+        visited.add(vkey)
+        if (exportedHookAliases.get(targetKey)?.has(exportedName)) return true
+        const targetFile = filesByNorm.get(targetKey)
+        if (!targetFile) return false
+        const imp = caches.getImports(targetFile)
+        const reExp = imp.reExports.get(exportedName)
+        if (reExp) {
+            const nextTarget = resolveLocal(targetKey, reExp.source)
+            if (nextTarget && isExportedHookAlias(nextTarget, reExp.imported, visited)) return true
+        }
+        if (exportedName !== 'default') {
+            for (const mod of imp.exportAll) {
+                const nextTarget = resolveLocal(targetKey, mod)
+                if (nextTarget && isExportedHookAlias(nextTarget, exportedName, visited)) return true
+            }
+        }
+        return false
+    }
+
+    const hasAnyAliases = exportedHookAliases.size > 0
+    for (const file of filesByNorm.values()) {
+        const directInfo = directSelectorFiles.get(file.normKey)
+        if (!directInfo && !hasAnyAliases) continue
+
+        const useSelectorHooksInFile = new Set<string>(directInfo?.directHooks ?? [])
+        const reactReduxNamespaces = new Set<string>(directInfo?.namespaces ?? [])
+
+        if (hasAnyAliases) {
+            const imp = caches.getImports(file)
+            for (const [local, ref] of imp.named) {
+                const target = resolveLocal(file.normKey, ref.source)
+                if (target && isExportedHookAlias(target, ref.imported)) useSelectorHooksInFile.add(local)
+            }
+            for (const [local, mod] of imp.defaults) {
+                const target = resolveLocal(file.normKey, mod)
+                if (target && isExportedHookAlias(target, 'default')) useSelectorHooksInFile.add(local)
+            }
+        }
+
+        if (useSelectorHooksInFile.size === 0 && reactReduxNamespaces.size === 0) continue
+
+        const sf = caches.getSf(file)
+        analyzeReduxFile(
+            file,
+            sf,
+            caches.getImports(file),
+            useSelectorHooksInFile,
+            reactReduxNamespaces,
+            resolveLocal,
+            getSelectorExports,
+            caches.getSupp(file),
+            makeLineOf(sf),
+            memoLeaks,
+            renderBugs,
+        )
+    }
+}
+
 export function analyzeMobxReduxEcosystem(
     sources: ReadonlyMap<string, string>,
     options?: MobxReduxAnalyzeOptions,
@@ -3252,7 +3506,6 @@ export function analyzeMobxReduxEcosystem(
 
     const stateIrMobxEntities = options?.stateIr?.entities.filter(e => e.library === 'mobx') ?? []
 
-    // Collect analyzable non-test files & perform fast-path repo-level import gating
     const filesByNorm = new Map<string, NormalizedFile>()
     let hasMobxRepo = stateIrMobxEntities.length > 0
     let hasReduxRepo = false
@@ -3271,7 +3524,6 @@ export function analyzeMobxReduxEcosystem(
 
     const resolveLocal = createLocalResolver(filesByNorm)
 
-    // Lazy AST + import + suppression caches per file
     const sfCache = new Map<string, ts.SourceFile>()
     const importsCache = new Map<string, FileImports>()
     const suppCache = new Map<string, SuppressionInfo>()
@@ -3284,222 +3536,43 @@ export function analyzeMobxReduxEcosystem(
         }
         return sf
     }
-    const getImports = (file: NormalizedFile): FileImports => {
-        let imp = importsCache.get(file.normKey)
-        if (!imp) {
-            imp = parseFileImports(getSf(file))
-            importsCache.set(file.normKey, imp)
-        }
-        return imp
-    }
-    const getSupp = (file: NormalizedFile): SuppressionInfo => {
-        let supp = suppCache.get(file.normKey)
-        if (!supp) {
-            supp = collectSuppressionInfo(getSf(file))
-            suppCache.set(file.normKey, supp)
-        }
-        return supp
+    const caches: FileAnalysisCaches = {
+        getSf,
+        getImports: (file: NormalizedFile): FileImports => {
+            let imp = importsCache.get(file.normKey)
+            if (!imp) {
+                imp = parseFileImports(file.originalFile, getSf(file), options?.facts)
+                importsCache.set(file.normKey, imp)
+            }
+            return imp
+        },
+        getSupp: (file: NormalizedFile): SuppressionInfo => {
+            let supp = suppCache.get(file.normKey)
+            if (!supp) {
+                supp = collectSuppressionInfo(getSf(file))
+                suppCache.set(file.normKey, supp)
+            }
+            return supp
+        },
     }
 
-    // ── MobX Pipeline ────────────────────────────────────────────────────────
     if (hasMobxRepo) {
-        const mobxFactsByFile = new Map<string, MobxFileFacts>()
-
-        // Parse files into MobX facts; confirm actual AST import from mobx packages (or State IR MobX entities)
-        let anyConfirmedMobx = stateIrMobxEntities.length > 0
-        for (const file of filesByNorm.values()) {
-            const sf = getSf(file)
-            const imports = getImports(file)
-            const facts = collectMobxFileFacts(file, sf, imports)
-            if (facts.mobxCore.hasAny || facts.mobxReact.hasAny) {
-                anyConfirmedMobx = true
-            }
-            mobxFactsByFile.set(file.normKey, facts)
-        }
-
-        // Seed MobX stores discovered by Unified State IR (including 1-hop factory wrappers & facades)
-        for (const entity of stateIrMobxEntities) {
-            const normKey = normalizeFileKey(entity.file)
-            const facts = mobxFactsByFile.get(normKey)
-            if (!facts) continue
-            // MobX classes are tracked in localMobxClasses/exportedMobxClasses, not as store instances themselves
-            if (facts.localMobxClasses.has(entity.name)) continue
-            facts.localStoreNames.add(entity.name)
-            if (entity.exported) {
-                facts.exportedStoreNames.add(entity.name)
-                const { defaultName } = collectExportedLocalNames(facts.sf)
-                if (defaultName === entity.name) {
-                    facts.exportedStoreNames.add('default')
-                }
-            }
-        }
-
-        if (anyConfirmedMobx) {
-            propagateCrossFileMobxStores(mobxFactsByFile, resolveLocal)
-
-            const autoObserverCfg = detectMobxReactObserverConfig(sources, options?.repoRoot)
-            const shouldCheckMissingObserver = (normKey: string): boolean => {
-                if (!autoObserverCfg.enabled) return true
-                if (autoObserverCfg.excludePatterns.length === 0) return false
-                return autoObserverCfg.excludePatterns.some(pat => matchesSimpleGlob(normKey, pat))
-            }
-
-            for (const facts of mobxFactsByFile.values()) {
-                const file = filesByNorm.get(facts.normKey)!
-                const supp = getSupp(file)
-                const lineOf = makeLineOf(facts.sf)
-
-                if (shouldCheckMissingObserver(facts.normKey)) {
-                    analyzeMobxMissingObserver(facts, mobxFactsByFile, resolveLocal, supp, lineOf, renderBugs)
-                }
-                if (facts.mobxCore.hasAny) {
-                    analyzeMobxReactionLeaks(facts, supp, lineOf, effectHazards)
-                    analyzeMobxAsyncMutations(facts, mobxFactsByFile, resolveLocal, supp, lineOf, renderBugs)
-                    analyzeMobxComputedSideEffects(facts, mobxFactsByFile, resolveLocal, supp, lineOf, renderBugs)
-                }
-            }
-        }
+        runMobxAnalysisPipeline(
+            sources,
+            filesByNorm,
+            stateIrMobxEntities,
+            options?.repoRoot,
+            resolveLocal,
+            caches,
+            renderBugs,
+            effectHazards,
+        )
     }
 
-    // ── Redux / RTK Pipeline ─────────────────────────────────────────────────
     if (hasReduxRepo) {
-        // Step 1: Discover `useSelector` imports and exported typed aliases (`useAppSelector`)
-        const directSelectorFiles = new Map<string, { directHooks: Set<string>, namespaces: Set<string> }>()
-        const exportedHookAliases = new Map<string, Set<string>>() // fileKey -> exported hook names (incl. 'default')
-
-        for (const file of filesByNorm.values()) {
-            if (!file.source.includes(REACT_REDUX_PKG)) continue
-            const imports = getImports(file)
-            const directHooks = new Set<string>()
-            const namespaces = new Set<string>()
-            for (const [local, ref] of imports.named) {
-                if (ref.source === REACT_REDUX_PKG && ref.imported === 'useSelector') {
-                    directHooks.add(local)
-                }
-            }
-            for (const [local, mod] of imports.namespaces) {
-                if (mod === REACT_REDUX_PKG) namespaces.add(local)
-            }
-            if (directHooks.size === 0 && namespaces.size === 0) continue
-
-            const sf = getSf(file)
-            const { named: exportedViaList, defaultName } = collectExportedLocalNames(sf)
-            const exportedAliases = new Set<string>()
-
-            for (const stmt of sf.statements) {
-                if (ts.isVariableStatement(stmt)) {
-                    const isExp = hasExportModifier(stmt)
-                    for (const decl of stmt.declarationList.declarations) {
-                        if (ts.isIdentifier(decl.name) && decl.initializer
-                            && isUseSelectorAliasInit(decl.initializer, directHooks, namespaces)) {
-                            const aliasName = decl.name.text
-                            directHooks.add(aliasName)
-                            if (isExp || exportedViaList.has(aliasName)) exportedAliases.add(aliasName)
-                            if (defaultName === aliasName) exportedAliases.add('default')
-                        }
-                    }
-                }
-            }
-
-            directSelectorFiles.set(file.normKey, { directHooks, namespaces })
-            if (exportedAliases.size > 0) {
-                exportedHookAliases.set(file.normKey, exportedAliases)
-            }
-        }
-
-        // Lazy cache of exported plain selectors per file (only parsed on-demand when imported)
-        const selectorExportsCache = new Map<string, { exported: Map<string, ReduxSelectorDef>, imports: FileImports } | null>()
-        const getSelectorExports = (normKey: string) => {
-            if (selectorExportsCache.has(normKey)) return selectorExportsCache.get(normKey)!
-            const f = filesByNorm.get(normKey)
-            if (!f) {
-                selectorExportsCache.set(normKey, null)
-                return null
-            }
-            const sf = getSf(f)
-            const imp = getImports(f)
-            const { exported } = extractPlainSelectorsFromFile(sf, f.originalFile)
-            const entry = { exported, imports: imp }
-            selectorExportsCache.set(normKey, entry)
-            return entry
-        }
-
-        // Helper to resolve whether an imported name is an exported `useAppSelector` alias
-        const isExportedHookAlias = (
-            targetKey: string,
-            exportedName: string,
-            visited = new Set<string>(),
-        ): boolean => {
-            const vkey = `${targetKey}\0${exportedName}`
-            if (visited.has(vkey)) return false
-            visited.add(vkey)
-            if (exportedHookAliases.get(targetKey)?.has(exportedName)) return true
-            const targetFile = filesByNorm.get(targetKey)
-            if (!targetFile) return false
-            const imp = getImports(targetFile)
-            const reExp = imp.reExports.get(exportedName)
-            if (reExp) {
-                const nextTarget = resolveLocal(targetKey, reExp.source)
-                if (nextTarget && isExportedHookAlias(nextTarget, reExp.imported, visited)) return true
-            }
-            if (exportedName !== 'default') {
-                for (const mod of imp.exportAll) {
-                    const nextTarget = resolveLocal(targetKey, mod)
-                    if (nextTarget && isExportedHookAlias(nextTarget, exportedName, visited)) return true
-                }
-            }
-            return false
-        }
-
-        // Step 2: Analyze every file that uses `useSelector` directly or via a typed `useAppSelector` alias
-        const hasAnyAliases = exportedHookAliases.size > 0
-        for (const file of filesByNorm.values()) {
-            const directInfo = directSelectorFiles.get(file.normKey)
-            if (!directInfo && !hasAnyAliases) continue
-
-            const useSelectorHooksInFile = new Set<string>(directInfo?.directHooks ?? [])
-            const reactReduxNamespaces = new Set<string>(directInfo?.namespaces ?? [])
-
-            if (hasAnyAliases) {
-                const imp = getImports(file)
-                for (const [local, ref] of imp.named) {
-                    const target = resolveLocal(file.normKey, ref.source)
-                    if (target && isExportedHookAlias(target, ref.imported)) {
-                        useSelectorHooksInFile.add(local)
-                    }
-                }
-                for (const [local, mod] of imp.defaults) {
-                    const target = resolveLocal(file.normKey, mod)
-                    if (target && isExportedHookAlias(target, 'default')) {
-                        useSelectorHooksInFile.add(local)
-                    }
-                }
-            }
-
-            if (useSelectorHooksInFile.size === 0 && reactReduxNamespaces.size === 0) continue
-
-            const sf = getSf(file)
-            const imports = getImports(file)
-            const supp = getSupp(file)
-            const lineOf = makeLineOf(sf)
-
-            analyzeReduxFile(
-                file,
-                sf,
-                imports,
-                useSelectorHooksInFile,
-                reactReduxNamespaces,
-                resolveLocal,
-                getSelectorExports,
-                supp,
-                lineOf,
-                memoLeaks,
-                renderBugs,
-            )
-        }
+        runReduxAnalysisPipeline(filesByNorm, resolveLocal, caches, memoLeaks, renderBugs)
     }
 
-    // Deterministic ordering
     const cmp = (a: { file: string, line: number, symbol: string, kind: string }, b: { file: string, line: number, symbol: string, kind: string }) =>
         a.file.localeCompare(b.file) || a.line - b.line || a.symbol.localeCompare(b.symbol) || a.kind.localeCompare(b.kind)
 

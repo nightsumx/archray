@@ -234,6 +234,9 @@ export const RULE_FILTERS = [
     'keepAliveLeak',
     'ioResilience',
     'testHygiene',
+    'poiSemantic',
+    'scars',
+    'gates',
     'stateIr',
     'expanded',
     'dupes',
@@ -308,6 +311,18 @@ const RULE_ALIASES: Record<string, RuleFilter> = {
     vendorleak: 'bootLeak',
     'vendor-leak': 'bootLeak',
     lazybarrel: 'bootLeak',
+    poi: 'poiSemantic',
+    poisemantic: 'poiSemantic',
+    'poi-semantic': 'poiSemantic',
+    redundantstate: 'poiSemantic',
+    'redundant-state': 'poiSemantic',
+    zombiestate: 'poiSemantic',
+    'zombie-state': 'poiSemantic',
+    scar: 'scars',
+    scars: 'scars',
+    ignores: 'scars',
+    gate: 'gates',
+    gates: 'gates',
     'lazy-barrel': 'bootLeak',
     waterfall: 'bootLeak',
     startup: 'bootLeak',
@@ -568,18 +583,8 @@ function scoreMetrics(m: NodeMetrics): number {
     )
 }
 
-export function computeFileMetricsMap(report: ArchReport): Map<string, NodeMetrics> {
-    const map = new Map<string, NodeMetrics>()
-    const get = (f: string): NodeMetrics => {
-        let m = map.get(f)
-        if (!m) {
-            m = emptyMetrics()
-            map.set(f, m)
-        }
-        return m
-    }
-
-    for (const v of report.violations) {
+function accumulateViolationMetrics(violations: readonly Violation[], get: (f: string) => NodeMetrics) {
+    for (const v of violations) {
         if (v.rule === 'boundaryViolation') {
             get(v.from).boundary++
         }
@@ -595,7 +600,9 @@ export function computeFileMetricsMap(report: ArchReport): Map<string, NodeMetri
             get(v.from).reexp++
         }
     }
+}
 
+function accumulateCycleAndGraphMetrics(report: ArchReport, get: (f: string) => NodeMetrics) {
     for (const c of [...report.staticFileCycles, ...report.dynamicFileCycles]) {
         for (const f of c) get(f).cycle++
     }
@@ -610,6 +617,9 @@ export function computeFileMetricsMap(report: ArchReport): Map<string, NodeMetri
     for (const se of report.splitExports) get(se.file).esplit++
     for (const fo of report.fanOut) get(fo.file).fanOut++
     for (const fn of report.hotFunctions) get(fn.file).cog++
+}
+
+function accumulateFrontendMetrics(report: ArchReport, get: (f: string) => NodeMetrics) {
     for (const rc of report.reactGraph.componentSplits) get(rc.file).reactSplit++
     for (const rm of report.reactGraph.stateMultiWriters) get(rm.file).reactMw++
     for (const ec of report.reactGraph.effectCycles) get(ec.file).reactEff++
@@ -619,6 +629,22 @@ export function computeFileMetricsMap(report: ArchReport): Map<string, NodeMetri
     for (const ml of report.frontend.memoLeaks) get(ml.file).feMemo++
     for (const eh of report.frontend.effectHazards) get(eh.file).feEff++
     for (const pb of report.frontend.perfBugs) get(pb.file).fePerf++
+}
+
+export function computeFileMetricsMap(report: ArchReport): Map<string, NodeMetrics> {
+    const map = new Map<string, NodeMetrics>()
+    const get = (f: string): NodeMetrics => {
+        let m = map.get(f)
+        if (!m) {
+            m = emptyMetrics()
+            map.set(f, m)
+        }
+        return m
+    }
+
+    accumulateViolationMetrics(report.violations, get)
+    accumulateCycleAndGraphMetrics(report, get)
+    accumulateFrontendMetrics(report, get)
 
     for (const [f, count] of Object.entries(report.dead.perFile)) {
         if (count > 0 && f !== 'package.json') get(f).dead += count
@@ -952,165 +978,180 @@ export function computeInternalSccMinCut(report: ArchReport, cycle: SymbolCycleI
     return candidates[0]
 }
 
-export function inspectSymbol(
+interface ResolvedSymbolMatch {
+    symNode?: SymbolNode
+    memberSpan?: MemberSpan
+    resolvedBy: SymbolInspection['resolvedBy']
+}
+
+function resolveSymbolByName(
     report: ArchReport,
-    target: { file: string, query: string, line?: number, symbolName?: string },
-): SymbolInspection | null {
-    const { file, query, line, symbolName } = target
-    const fileSymbols = [...report.graph.symbols.values()]
-        .filter(s => s.file === file)
-        .sort((a, b) => a.line - b.line)
-    const fileMembers = (report.graph.memberSpans.get(file) ?? [])
-        .slice()
-        .sort((a, b) => a.line - b.line)
+    file: string,
+    symbolName: string,
+    fileSymbols: readonly SymbolNode[],
+    fileMembers: readonly MemberSpan[],
+): ResolvedSymbolMatch {
+    const exact = report.graph.symbols.get(`${file}::${symbolName}`)
+    if (exact) return { symNode: exact, resolvedBy: 'exact-symbol' }
 
-    let symNode: SymbolNode | undefined
-    let memberSpan: MemberSpan | undefined
-    let resolvedBy: SymbolInspection['resolvedBy'] = 'exact-symbol'
-
-    if (symbolName) {
-        symNode = report.graph.symbols.get(`${file}::${symbolName}`)
-        if (!symNode) {
-            memberSpan = fileMembers.find(m => m.name === symbolName || m.name.endsWith(`.${symbolName}`))
-            if (memberSpan) {
-                resolvedBy = 'member-span'
-                symNode = report.graph.symbols.get(`${file}::${memberSpan.container}`)
-            }
-            else {
-                // Case-insensitive fallback on symbol name
-                const lower = symbolName.toLowerCase()
-                symNode = fileSymbols.find(s => s.name.toLowerCase() === lower)
-            }
-        }
-    }
-    else if (line !== undefined) {
-        // Prefer innermost enclosing class member span if line falls inside one
-        const hitMembers = fileMembers
-            .filter(m => line >= m.line && line <= m.endLine)
-            .sort((a, b) => (a.endLine - a.line) - (b.endLine - b.line))
-        const hitSyms = fileSymbols
-            .filter(s => line >= s.line && line <= s.endLine)
-            .sort((a, b) => (a.endLine - a.line) - (b.endLine - b.line))
-
-        if (hitMembers.length > 0) {
-            memberSpan = hitMembers[0]
-            symNode = hitSyms[0] ?? report.graph.symbols.get(`${file}::${memberSpan.container}`)
-            resolvedBy = 'member-span'
-        }
-        else if (hitSyms.length > 0) {
-            symNode = hitSyms[0]
-            resolvedBy = 'enclosing-line'
-        }
-        else if (fileSymbols.length > 0) {
-            // Nearest symbol by line distance
-            symNode = fileSymbols.reduce((best, cur) =>
-                Math.abs(cur.line - line) < Math.abs(best.line - line) ? cur : best,
-            )
-            resolvedBy = 'nearest-line'
+    const memberSpan = fileMembers.find(m => m.name === symbolName || m.name.endsWith(`.${symbolName}`))
+    if (memberSpan) {
+        return {
+            memberSpan,
+            symNode: report.graph.symbols.get(`${file}::${memberSpan.container}`),
+            resolvedBy: 'member-span',
         }
     }
 
-    if (!symNode && !memberSpan) return null
+    const lower = symbolName.toLowerCase()
+    const symNode = fileSymbols.find(s => s.name.toLowerCase() === lower)
+    return { symNode, resolvedBy: 'exact-symbol' }
+}
 
-    const displayName = memberSpan ? memberSpan.name : symNode!.name
-    const displayKind = memberSpan ? memberSpan.kind : symNode!.kind
-    const displayLine = memberSpan ? memberSpan.line : symNode!.line
-    const displayEndLine = memberSpan ? memberSpan.endLine : symNode!.endLine
-    const symId = symNode?.id
+function resolveSymbolByLine(
+    report: ArchReport,
+    file: string,
+    line: number,
+    fileSymbols: readonly SymbolNode[],
+    fileMembers: readonly MemberSpan[],
+): ResolvedSymbolMatch {
+    const hitMembers = fileMembers
+        .filter(m => line >= m.line && line <= m.endLine)
+        .sort((a, b) => (a.endLine - a.line) - (b.endLine - b.line))
+    const hitSyms = fileSymbols
+        .filter(s => line >= s.line && line <= s.endLine)
+        .sort((a, b) => (a.endLine - a.line) - (b.endLine - b.line))
 
-    // Callers & callees with exact reference line numbers
-    const callers: SymbolEdgeRef[] = []
-    const callees: SymbolEdgeRef[] = []
-    if (memberSpan && memberSpan.kind !== 'field') {
-        const key = `${file}::${memberSpan.name}`
-        const sites = report.graph.methodCallSites.get(key) ?? []
-        const grouped = new Map<string, { file: string, caller: string, via: 'this' | 'import' | 'prop', lines: Set<number> }>()
-        for (const s of sites) {
-            const gk = `${s.file}::${s.caller}::${s.via}`
-            let g = grouped.get(gk)
-            if (!g) {
-                g = { file: s.file, caller: s.caller, via: s.via, lines: new Set() }
-                grouped.set(gk, g)
-            }
-            g.lines.add(s.line)
+    if (hitMembers.length > 0) {
+        const memberSpan = hitMembers[0]
+        return {
+            memberSpan,
+            symNode: hitSyms[0] ?? report.graph.symbols.get(`${file}::${memberSpan.container}`),
+            resolvedBy: 'member-span',
         }
-        for (const g of grouped.values()) {
-            const sortedLines = [...g.lines].sort((a, b) => a - b)
-            callers.push({
-                id: `${g.file}::${g.caller}`,
-                file: g.file,
-                name: g.caller,
-                kind: 'method-call',
-                mutable: false,
-                targetLine: sortedLines[0] ?? 0,
-                callLines: sortedLines,
-                via: g.via,
-            })
-        }
-        const viaRank = (v?: 'this' | 'import' | 'prop') => (v === 'this' ? 0 : v === 'import' ? 1 : 2)
-        callers.sort((a, b) =>
-            viaRank(a.via) - viaRank(b.via)
-            || a.file.localeCompare(b.file)
-            || (a.callLines[0] ?? 0) - (b.callLines[0] ?? 0),
+    }
+    if (hitSyms.length > 0) {
+        return { symNode: hitSyms[0], resolvedBy: 'enclosing-line' }
+    }
+    if (fileSymbols.length > 0) {
+        const nearest = fileSymbols.reduce((best, cur) =>
+            Math.abs(cur.line - line) < Math.abs(best.line - line) ? cur : best,
         )
+        return { symNode: nearest, resolvedBy: 'nearest-line' }
     }
-    if (symId) {
-        if (!memberSpan) {
-            for (const fromId of report.graph.symIn.get(symId) ?? []) {
-                const fromMeta = report.graph.symbols.get(fromId)
-                if (!fromMeta) continue
-                const callLines = report.graph.symCallSites.get(fromId)?.get(symId) ?? []
-                callers.push({
-                    id: fromId,
-                    file: fromMeta.file,
-                    name: fromMeta.name,
-                    kind: fromMeta.kind,
-                    mutable: fromMeta.mutable,
-                    targetLine: fromMeta.line,
-                    callLines,
-                })
-            }
+    return { resolvedBy: 'exact-symbol' }
+}
+
+function collectMethodCallers(report: ArchReport, file: string, memberSpan: MemberSpan): SymbolEdgeRef[] {
+    const sites = report.graph.methodCallSites.get(`${file}::${memberSpan.name}`) ?? []
+    const grouped = new Map<string, { file: string, caller: string, via: 'this' | 'import' | 'prop', lines: Set<number> }>()
+    for (const s of sites) {
+        const gk = `${s.file}::${s.caller}::${s.via}`
+        let g = grouped.get(gk)
+        if (!g) {
+            g = { file: s.file, caller: s.caller, via: s.via, lines: new Set() }
+            grouped.set(gk, g)
         }
-        for (const toId of report.graph.symAdj.get(symId) ?? []) {
-            const toMeta = report.graph.symbols.get(toId)
-            if (!toMeta) continue
-            const rawLines = report.graph.symCallSites.get(symId)?.get(toId) ?? []
-            const callLines = memberSpan
-                ? rawLines.filter(l => l >= memberSpan!.line && l <= memberSpan!.endLine)
-                : rawLines
-            if (memberSpan && callLines.length === 0) continue
-            callees.push({
-                id: toId,
-                file: toMeta.file,
-                name: toMeta.name,
-                kind: toMeta.kind,
-                mutable: toMeta.mutable,
-                targetLine: toMeta.line,
+        g.lines.add(s.line)
+    }
+    const callers: SymbolEdgeRef[] = []
+    for (const g of grouped.values()) {
+        const sortedLines = [...g.lines].sort((a, b) => a - b)
+        callers.push({
+            id: `${g.file}::${g.caller}`,
+            file: g.file,
+            name: g.caller,
+            kind: 'method-call',
+            mutable: false,
+            targetLine: sortedLines[0] ?? 0,
+            callLines: sortedLines,
+            via: g.via,
+        })
+    }
+    const viaRank = (v?: 'this' | 'import' | 'prop') => (v === 'this' ? 0 : v === 'import' ? 1 : 2)
+    return callers.sort((a, b) =>
+        viaRank(a.via) - viaRank(b.via)
+        || a.file.localeCompare(b.file)
+        || (a.callLines[0] ?? 0) - (b.callLines[0] ?? 0),
+    )
+}
+
+function collectSymbolCallersAndCallees(
+    report: ArchReport,
+    file: string,
+    symId: string | undefined,
+    memberSpan: MemberSpan | undefined,
+): { callers: SymbolEdgeRef[], callees: SymbolEdgeRef[] } {
+    const callers: SymbolEdgeRef[] = memberSpan && memberSpan.kind !== 'field'
+        ? collectMethodCallers(report, file, memberSpan)
+        : []
+    const callees: SymbolEdgeRef[] = []
+    if (!symId) return { callers, callees }
+
+    if (!memberSpan) {
+        for (const fromId of report.graph.symIn.get(symId) ?? []) {
+            const fromMeta = report.graph.symbols.get(fromId)
+            if (!fromMeta) continue
+            const callLines = report.graph.symCallSites.get(fromId)?.get(symId) ?? []
+            callers.push({
+                id: fromId,
+                file: fromMeta.file,
+                name: fromMeta.name,
+                kind: fromMeta.kind,
+                mutable: fromMeta.mutable,
+                targetLine: fromMeta.line,
                 callLines,
             })
         }
-        const sortRefs = (a: SymbolEdgeRef, b: SymbolEdgeRef) =>
-            Number(a.file !== file) - Number(b.file !== file)
-            || a.file.localeCompare(b.file)
-            || (a.callLines[0] ?? a.targetLine) - (b.callLines[0] ?? b.targetLine)
-        if (!memberSpan) callers.sort(sortRefs)
-        callees.sort(sortRefs)
     }
 
-    // State writers & readers (module state OR container field)
+    for (const toId of report.graph.symAdj.get(symId) ?? []) {
+        const toMeta = report.graph.symbols.get(toId)
+        if (!toMeta) continue
+        const rawLines = report.graph.symCallSites.get(symId)?.get(toId) ?? []
+        const callLines = memberSpan
+            ? rawLines.filter(l => l >= memberSpan.line && l <= memberSpan.endLine)
+            : rawLines
+        if (memberSpan && callLines.length === 0) continue
+        callees.push({
+            id: toId,
+            file: toMeta.file,
+            name: toMeta.name,
+            kind: toMeta.kind,
+            mutable: toMeta.mutable,
+            targetLine: toMeta.line,
+            callLines,
+        })
+    }
+
+    const sortRefs = (a: SymbolEdgeRef, b: SymbolEdgeRef) =>
+        Number(a.file !== file) - Number(b.file !== file)
+        || a.file.localeCompare(b.file)
+        || (a.callLines[0] ?? a.targetLine) - (b.callLines[0] ?? b.targetLine)
+    if (!memberSpan) callers.sort(sortRefs)
+    callees.sort(sortRefs)
+    return { callers, callees }
+}
+
+function resolveSymbolStateAccess(
+    report: ArchReport,
+    file: string,
+    symId: string | undefined,
+    memberSpan: MemberSpan | undefined,
+): { writers: AccessSite[], readers: AccessSite[], fieldWrites: AccessSite[], fieldReads: AccessSite[] } {
     let writers: AccessSite[] = []
     let readers: AccessSite[] = []
     if (memberSpan && memberSpan.kind === 'field') {
         const shortField = memberSpan.name.slice(memberSpan.container.length + 1)
         const mw = report.graph.sharedStateWriters.find(
-            w => w.file === file && w.container === memberSpan!.container && w.stateName === shortField,
+            w => w.file === file && w.container === memberSpan.container && w.stateName === shortField,
         )
         if (mw) {
             writers = mw.writerSites ?? mw.writers.map(w => ({ name: w, lines: [] }))
             readers = mw.readers ?? []
         }
         else {
-            const insight = report.graph.storeInsights.find(i => i.file === file && i.name === memberSpan!.container)
+            const insight = report.graph.storeInsights.find(i => i.file === file && i.name === memberSpan.container)
             const hf = insight?.hotFields.find(f => f.field === shortField)
             if (hf) {
                 writers = hf.writers
@@ -1124,7 +1165,6 @@ export function inspectSymbol(
         readers = acc.readers
     }
 
-    // Class/store fields written/read by this method (`this.<field>`, incl. plainStore virtual fields)
     let fieldWrites: AccessSite[] = []
     let fieldReads: AccessSite[] = []
     if (memberSpan && memberSpan.kind !== 'field') {
@@ -1134,8 +1174,17 @@ export function inspectSymbol(
             fieldReads = fa.reads
         }
     }
+    return { writers, readers, fieldWrites, fieldReads }
+}
 
-    // Span-based complexity matching (works for HOC-wrapped components & nested hooks too)
+function resolveSymbolComplexity(
+    report: ArchReport,
+    file: string,
+    line: number | undefined,
+    displayName: string,
+    displayLine: number,
+    displayEndLine: number,
+): { complexity?: FunctionComplexity, innerHotFunctions: FunctionComplexity[] } {
     const fileComplexities = report.graph.functionComplexities.filter(fn => fn.file === file)
     let complexity: FunctionComplexity | undefined
     if (line !== undefined) {
@@ -1158,34 +1207,76 @@ export function inspectSymbol(
             && fn.endLine <= displayEndLine,
         )
         .sort((a, b) => b.cognitive - a.cognitive || a.line - b.line)
+    return { complexity, innerHotFunctions }
+}
 
-    // Internal & cross-file cycle membership
-    let internalCycle: SymbolInspection['internalCycle']
-    if (symNode) {
-        const ic = report.internalSymbolCycles.find(c => c.file === file && c.symbols.includes(symNode!.name))
-        if (ic) {
-            const anatomy = extractInternalCycleAnatomy(report, ic)
-            const self = anatomy.find(a => a.name === symNode!.name)
-            internalCycle = {
-                file,
-                size: ic.symbols.length,
-                peers: ic.symbols.filter(s => s !== symNode!.name),
-                inCount: self?.inCount ?? 0,
-                outCount: self?.outCount ?? 0,
-            }
-        }
+function resolveInternalCycleInfo(
+    report: ArchReport,
+    file: string,
+    symNode: SymbolNode | undefined,
+): SymbolInspection['internalCycle'] {
+    if (!symNode) return undefined
+    const ic = report.internalSymbolCycles.find(c => c.file === file && c.symbols.includes(symNode.name))
+    if (!ic) return undefined
+    const anatomy = extractInternalCycleAnatomy(report, ic)
+    const self = anatomy.find(a => a.name === symNode.name)
+    return {
+        file,
+        size: ic.symbols.length,
+        peers: ic.symbols.filter(s => s !== symNode.name),
+        inCount: self?.inCount ?? 0,
+        outCount: self?.outCount ?? 0,
     }
-    const crossFileCycles = symId
-        ? report.crossFileSymbolCycles.filter(c => c.symbols.includes(symId))
-        : []
+}
 
-    // Dead status
+function collectSymbolDeadStatus(
+    report: ArchReport,
+    file: string,
+    displayName: string,
+): SymbolInspection['deadStatus'] {
     const deadStatus: SymbolInspection['deadStatus'] = []
     if (report.dead.unusedExports.some(e => e.file === file && e.name === displayName)) deadStatus.push('unused-export')
     if (report.dead.unusedTypes.some(e => e.file === file && e.name === displayName)) deadStatus.push('unused-type')
     if (report.dead.duplicateExports.some(e => e.file === file && e.names.includes(displayName))) deadStatus.push('duplicate-export')
+    return deadStatus
+}
 
-    // Related cross-file violations touching callers or callees of this symbol
+export function inspectSymbol(
+    report: ArchReport,
+    target: { file: string, query: string, line?: number, symbolName?: string },
+): SymbolInspection | null {
+    const { file, query, line, symbolName } = target
+    const fileSymbols = [...report.graph.symbols.values()]
+        .filter(s => s.file === file)
+        .sort((a, b) => a.line - b.line)
+    const fileMembers = (report.graph.memberSpans.get(file) ?? [])
+        .slice()
+        .sort((a, b) => a.line - b.line)
+
+    const resolved: ResolvedSymbolMatch = symbolName
+        ? resolveSymbolByName(report, file, symbolName, fileSymbols, fileMembers)
+        : line !== undefined
+            ? resolveSymbolByLine(report, file, line, fileSymbols, fileMembers)
+            : { resolvedBy: 'exact-symbol' }
+
+    const { symNode, memberSpan, resolvedBy } = resolved
+    if (!symNode && !memberSpan) return null
+
+    const displayName = memberSpan ? memberSpan.name : symNode!.name
+    const displayKind = memberSpan ? memberSpan.kind : symNode!.kind
+    const displayLine = memberSpan ? memberSpan.line : symNode!.line
+    const displayEndLine = memberSpan ? memberSpan.endLine : symNode!.endLine
+    const symId = symNode?.id
+
+    const { callers, callees } = collectSymbolCallersAndCallees(report, file, symId, memberSpan)
+    const { writers, readers, fieldWrites, fieldReads } = resolveSymbolStateAccess(report, file, symId, memberSpan)
+    const { complexity, innerHotFunctions } = resolveSymbolComplexity(report, file, line, displayName, displayLine, displayEndLine)
+    const internalCycle = resolveInternalCycleInfo(report, file, symNode)
+    const crossFileCycles = symId
+        ? report.crossFileSymbolCycles.filter(c => c.symbols.includes(symId))
+        : []
+    const deadStatus = collectSymbolDeadStatus(report, file, displayName)
+
     const peerFiles = new Set<string>([
         ...callers.map(c => c.file),
         ...callees.map(c => c.file),
@@ -1193,7 +1284,6 @@ export function inspectSymbol(
     const relatedViolations = report.violations.filter(
         v => (v.from === file && peerFiles.has(v.to)) || (v.to === file && peerFiles.has(v.from)),
     )
-
     const clones = report.dupes.groups.filter(g =>
         g.instances.some(inst =>
             inst.file === file

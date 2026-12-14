@@ -390,6 +390,281 @@ function detectClearedComplexityForFile(
     return out
 }
 
+interface TestAuditContext {
+    resolve: (fromRel: string, spec: string) => string | null
+    deletedProdFiles: ReadonlySet<string>
+    modifiedProdFiles: ReadonlySet<string>
+    deletedExportsByFile: ReadonlyMap<string, Set<string>>
+    testSources?: ReadonlyMap<string, string>
+}
+
+interface TestFileAuditResult {
+    finding?: WeakenedTestFinding
+    exempt?: boolean
+}
+
+interface TestDiffMetrics {
+    focusSkipLines: number[]
+    casesDelta: number
+    expectsDelta: number
+    addedParamTests: number
+    addedHelperAsserts: number
+}
+
+function scanTestDiffMetrics(df: ParsedDiffFile): TestDiffMetrics {
+    const focusSkipLines: number[] = []
+    let addedCases = 0
+    let removedCases = 0
+    let addedExpects = 0
+    let removedExpects = 0
+    let addedParamTests = 0
+    let addedHelperAsserts = 0
+
+    for (const a of df.addedLines) {
+        if (isCommentLine(a.text)) continue
+        const code = stripLineComment(stripQuotedStrings(a.text))
+        if (FOCUS_SKIP_RE.test(code)) focusSkipLines.push(a.line)
+        addedCases += countMatches(TEST_CASE_RE, code)
+        addedExpects += countMatches(EXPECT_RE, code)
+        if (PARAM_TEST_RE.test(code)) addedParamTests++
+        if (HELPER_ASSERT_RE.test(code)) addedHelperAsserts++
+    }
+    for (const r of df.removedLines) {
+        if (isCommentLine(r.text)) continue
+        const code = stripLineComment(stripQuotedStrings(r.text))
+        removedCases += countMatches(TEST_CASE_RE, code)
+        removedExpects += countMatches(EXPECT_RE, code)
+    }
+
+    return {
+        focusSkipLines,
+        casesDelta: addedCases - removedCases,
+        expectsDelta: addedExpects - removedExpects,
+        addedParamTests,
+        addedHelperAsserts,
+    }
+}
+
+function auditDeletedTestFile(df: ParsedDiffFile, ctx: TestAuditContext): TestFileAuditResult {
+    // Whole test file deleted: exempt if any imported prod file was co-deleted, else ignore unless imported prod was modified
+    const imported = resolveTestImportedProdFiles(df.file, ctx.testSources?.get(df.file), df, ctx.resolve)
+    const hasDeletedImport = imported.some(f => ctx.deletedProdFiles.has(f) || ctx.deletedExportsByFile.has(f))
+    if (hasDeletedImport) {
+        return { exempt: true }
+    }
+    const modImps = imported.filter(f => ctx.modifiedProdFiles.has(f))
+    if (modImps.length === 0) return {}
+
+    const removedCases = df.removedLines.reduce((s, l) => s + (isCommentLine(l.text) ? 0 : countMatches(TEST_CASE_RE, l.text)), 0)
+    const removedExpects = df.removedLines.reduce((s, l) => s + (isCommentLine(l.text) ? 0 : countMatches(EXPECT_RE, l.text)), 0)
+    if (removedCases === 0 && removedExpects === 0) return {}
+
+    return {
+        finding: {
+            file: df.file,
+            severity: 'advisory',
+            kind: 'reduced-assertions',
+            lines: [],
+            casesDelta: -removedCases,
+            expectsDelta: -removedExpects,
+            modifiedImports: modImps,
+            fact: `${df.file} deleted (-${removedCases} test case(s), -${removedExpects} expect()) while imported ${modImps.join(', ')} changed (0 deleted exports)`,
+        },
+    }
+}
+
+function auditModifiedTestFile(df: ParsedDiffFile, ctx: TestAuditContext): TestFileAuditResult {
+    const { focusSkipLines, casesDelta, expectsDelta, addedParamTests, addedHelperAsserts } = scanTestDiffMetrics(df)
+
+    // High-confidence #1: newly added skip/focus modifier
+    if (focusSkipLines.length > 0) {
+        return {
+            finding: {
+                file: df.file,
+                severity: 'high',
+                kind: 'focus-or-skip',
+                lines: focusSkipLines,
+                casesDelta,
+                expectsDelta,
+                modifiedImports: [],
+                fact: `${df.file}:${focusSkipLines.slice(0, 4).join(',')} added skip/focus modifier (${focusSkipLines.length} site(s))`,
+            },
+        }
+    }
+
+    const imported = resolveTestImportedProdFiles(df.file, ctx.testSources?.get(df.file), df, ctx.resolve)
+    const coDeletedImport = imported.some(f => ctx.deletedProdFiles.has(f) || ctx.deletedExportsByFile.has(f))
+    const isParameterizedRefactor = casesDelta < 0 && addedParamTests > 0
+
+    if (coDeletedImport || isParameterizedRefactor) {
+        return casesDelta < 0 || expectsDelta < 0 ? { exempt: true } : {}
+    }
+
+    // High-confidence #2: hollow assertions (expect() stripped while keeping same or more test cases)
+    if (expectsDelta < 0 && casesDelta >= 0 && addedHelperAsserts === 0) {
+        const modImps = imported.filter(f => ctx.modifiedProdFiles.has(f))
+        const sampleLines = df.changedRanges.slice(0, 4).map(r => r.start)
+        return {
+            finding: {
+                file: df.file,
+                severity: 'high',
+                kind: 'hollow-assertions',
+                lines: sampleLines,
+                casesDelta,
+                expectsDelta,
+                modifiedImports: modImps,
+                fact: `${df.file}: ${expectsDelta} expect() with ${casesDelta >= 0 ? `+${casesDelta}` : casesDelta} test case(s)`,
+            },
+        }
+    }
+
+    // Advisory: reduced test cases or assertions while an imported prod file was modified without deleted exports
+    if (casesDelta >= 0 && expectsDelta >= 0) return {}
+    const modImps = imported.filter(f => ctx.modifiedProdFiles.has(f))
+    if (modImps.length === 0) return {}
+
+    const sampleLines = df.changedRanges.slice(0, 4).map(r => r.start)
+    const parts: string[] = []
+    if (casesDelta < 0) parts.push(`${casesDelta} test case(s)`)
+    if (expectsDelta < 0) parts.push(`${expectsDelta} expect()`)
+    return {
+        finding: {
+            file: df.file,
+            severity: 'advisory',
+            kind: 'reduced-assertions',
+            lines: sampleLines,
+            casesDelta,
+            expectsDelta,
+            modifiedImports: modImps,
+            fact: `${df.file}: ${parts.join(', ')} while imported ${modImps.join(', ')} changed (0 deleted exports)`,
+        },
+    }
+}
+
+function collectAddedSuppressions(diffFiles: readonly ParsedDiffFile[]): AddedSuppressionFinding[] {
+    const addedSuppressions: AddedSuppressionFinding[] = []
+    for (const df of diffFiles) {
+        // Production code suppressions (skip scripts/arch/ checker files themselves to avoid self-matching patterns)
+        if (isTestFile(df.file) || df.status === 'deleted' || !isCodeFile(df.file) || df.file.startsWith('scripts/arch')) {
+            continue
+        }
+        for (const a of df.addedLines) {
+            const kind = detectSuppressionInLine(a.text)
+            if (kind) {
+                addedSuppressions.push({
+                    file: df.file,
+                    line: a.line,
+                    kind,
+                    snippet: a.text.trim().slice(0, 80),
+                })
+            }
+        }
+    }
+    return addedSuppressions.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+}
+
+function collectIntroducedLowSignalTests(
+    diffFiles: readonly ParsedDiffFile[],
+    testSources: ReadonlyMap<string, string> | undefined,
+): LowSignalTestFinding[] {
+    const out: LowSignalTestFinding[] = []
+    for (const df of diffFiles) {
+        if (!isTestFile(df.file) || df.status === 'deleted') continue
+        const testText = testSources?.get(df.file)
+        if (!testText) continue
+        const allInFile = analyzeTestFileLowSignal(df.file, testText)
+        for (const f of allInFile) {
+            if (df.status === 'added' || overlapsAnyRange(f.line, f.line, df.changedRanges)) {
+                out.push(f)
+            }
+        }
+    }
+    return out
+}
+
+function collectClearedComplexity(
+    baseSources: ReadonlyMap<string, string> | undefined,
+    functionComplexities: readonly FunctionComplexity[],
+): ClearedComplexityFinding[] {
+    if (!baseSources || baseSources.size === 0) return []
+    const curComplexitiesByFile = new Map<string, FunctionComplexity[]>()
+    for (const fn of functionComplexities) {
+        const list = curComplexitiesByFile.get(fn.file) ?? []
+        list.push(fn)
+        curComplexitiesByFile.set(fn.file, list)
+    }
+    const clearedComplexity: ClearedComplexityFinding[] = []
+    for (const [file, baseText] of baseSources) {
+        const curFns = curComplexitiesByFile.get(file) ?? []
+        for (const item of detectClearedComplexityForFile(file, baseText, curFns)) {
+            clearedComplexity.push(item)
+        }
+    }
+    return clearedComplexity.sort((a, b) => b.curExpanded - a.curExpanded || a.file.localeCompare(b.file) || a.line - b.line)
+}
+
+function collectDivergedClones(
+    groups: ArchReport['dupes']['groups'],
+    diffByFile: ReadonlyMap<string, ParsedDiffFile>,
+): DivergedCloneFinding[] {
+    const divergedClones: DivergedCloneFinding[] = []
+    for (const g of groups) {
+        const touched: CloneInstance[] = []
+        const untouched: CloneInstance[] = []
+        for (const inst of g.instances) {
+            const df = diffByFile.get(inst.file)
+            if (df && overlapsAnyRange(inst.startLine, inst.endLine, df.changedRanges)) {
+                touched.push(inst)
+            }
+            else {
+                untouched.push(inst)
+            }
+        }
+        if (touched.length > 0 && untouched.length > 0) {
+            divergedClones.push({
+                lines: g.lines,
+                tokens: g.tokens,
+                crossFile: g.crossFile,
+                touched,
+                untouched,
+            })
+        }
+    }
+    return divergedClones.sort((a, b) => b.lines - a.lines || b.untouched.length - a.untouched.length)
+}
+
+function collectCoChangeGaps(
+    hiddenCoChanges: ArchReport['git']['hiddenCoChanges'],
+    modifiedProdFiles: ReadonlySet<string>,
+): CoChangeGapFinding[] {
+    const coChangeGaps: CoChangeGapFinding[] = []
+    const seenGap = new Set<string>()
+    for (const pair of hiddenCoChanges) {
+        if (pair.degree < COCHANGE_GAP_MIN_DEGREE) continue
+        const aChanged = modifiedProdFiles.has(pair.fileA)
+        const bChanged = modifiedProdFiles.has(pair.fileB)
+        if (aChanged === bChanged) continue
+        const modifiedFile = aChanged ? pair.fileA : pair.fileB
+        const untouchedPartner = aChanged ? pair.fileB : pair.fileA
+        const key = `${modifiedFile}=>${untouchedPartner}`
+        if (seenGap.has(key)) continue
+        seenGap.add(key)
+        coChangeGaps.push({
+            modifiedFile,
+            untouchedPartner,
+            degree: pair.degree,
+            sharedRevisions: pair.sharedRevisions,
+            revisionsModified: aChanged ? pair.revisionsA : pair.revisionsB,
+            revisionsPartner: aChanged ? pair.revisionsB : pair.revisionsA,
+        })
+    }
+    return coChangeGaps.sort((a, b) =>
+        b.degree - a.degree
+        || b.sharedRevisions - a.sharedRevisions
+        || a.modifiedFile.localeCompare(b.modifiedFile),
+    )
+}
+
 export function auditDiff(
     diffFiles: readonly ParsedDiffFile[],
     report: ArchReport,
@@ -417,240 +692,36 @@ export function auditDiff(
     }
     const deletedExportsByFile = extractDeletedExportsByFile(diffFiles)
 
+    const testCtx: TestAuditContext = {
+        resolve,
+        deletedProdFiles,
+        modifiedProdFiles,
+        deletedExportsByFile,
+        testSources: opts.testSources,
+    }
+
+    // 1. Weakened tests
     const weakenedTests: WeakenedTestFinding[] = []
-    const introducedLowSignalTests: LowSignalTestFinding[] = []
-    const addedSuppressions: AddedSuppressionFinding[] = []
-    const clearedComplexity: ClearedComplexityFinding[] = []
     const exemptTestFiles: string[] = []
-
-    // 1. Weakened tests + Added suppressions
     for (const df of diffFiles) {
-        if (isTestFile(df.file)) {
-            if (df.status === 'deleted') {
-                // Whole test file deleted: exempt if any imported prod file was co-deleted, else ignore unless imported prod was modified
-                const imported = resolveTestImportedProdFiles(df.file, opts.testSources?.get(df.file), df, resolve)
-                const hasDeletedImport = imported.some(f => deletedProdFiles.has(f) || deletedExportsByFile.has(f))
-                if (hasDeletedImport) {
-                    exemptTestFiles.push(df.file)
-                }
-                else {
-                    const modImps = imported.filter(f => modifiedProdFiles.has(f))
-                    if (modImps.length > 0) {
-                        const removedCases = df.removedLines.reduce((s, l) => s + (isCommentLine(l.text) ? 0 : countMatches(TEST_CASE_RE, l.text)), 0)
-                        const removedExpects = df.removedLines.reduce((s, l) => s + (isCommentLine(l.text) ? 0 : countMatches(EXPECT_RE, l.text)), 0)
-                        if (removedCases > 0 || removedExpects > 0) {
-                            weakenedTests.push({
-                                file: df.file,
-                                severity: 'advisory',
-                                kind: 'reduced-assertions',
-                                lines: [],
-                                casesDelta: -removedCases,
-                                expectsDelta: -removedExpects,
-                                modifiedImports: modImps,
-                                fact: `${df.file} deleted (-${removedCases} test case(s), -${removedExpects} expect()) while imported ${modImps.join(', ')} changed (0 deleted exports)`,
-                            })
-                        }
-                    }
-                }
-                continue
-            }
-
-            const focusSkipLines: number[] = []
-            let addedCases = 0
-            let removedCases = 0
-            let addedExpects = 0
-            let removedExpects = 0
-            let addedParamTests = 0
-            let addedHelperAsserts = 0
-
-            for (const a of df.addedLines) {
-                if (isCommentLine(a.text)) continue
-                const code = stripLineComment(stripQuotedStrings(a.text))
-                if (FOCUS_SKIP_RE.test(code)) focusSkipLines.push(a.line)
-                addedCases += countMatches(TEST_CASE_RE, code)
-                addedExpects += countMatches(EXPECT_RE, code)
-                if (PARAM_TEST_RE.test(code)) addedParamTests++
-                if (HELPER_ASSERT_RE.test(code)) addedHelperAsserts++
-            }
-            for (const r of df.removedLines) {
-                if (isCommentLine(r.text)) continue
-                const code = stripLineComment(stripQuotedStrings(r.text))
-                removedCases += countMatches(TEST_CASE_RE, code)
-                removedExpects += countMatches(EXPECT_RE, code)
-            }
-
-            const casesDelta = addedCases - removedCases
-            const expectsDelta = addedExpects - removedExpects
-
-            // High-confidence #1: newly added skip/focus modifier
-            if (focusSkipLines.length > 0) {
-                weakenedTests.push({
-                    file: df.file,
-                    severity: 'high',
-                    kind: 'focus-or-skip',
-                    lines: focusSkipLines,
-                    casesDelta,
-                    expectsDelta,
-                    modifiedImports: [],
-                    fact: `${df.file}:${focusSkipLines.slice(0, 4).join(',')} added skip/focus modifier (${focusSkipLines.length} site(s))`,
-                })
-                continue
-            }
-
-            const imported = resolveTestImportedProdFiles(df.file, opts.testSources?.get(df.file), df, resolve)
-            const coDeletedImport = imported.some(f => deletedProdFiles.has(f) || deletedExportsByFile.has(f))
-            const isParameterizedRefactor = casesDelta < 0 && addedParamTests > 0
-
-            if (coDeletedImport || isParameterizedRefactor) {
-                if (casesDelta < 0 || expectsDelta < 0) exemptTestFiles.push(df.file)
-                continue
-            }
-
-            // High-confidence #2: hollow assertions (expect() stripped while keeping same or more test cases)
-            if (expectsDelta < 0 && casesDelta >= 0 && addedHelperAsserts === 0) {
-                const modImps = imported.filter(f => modifiedProdFiles.has(f))
-                const sampleLines = df.changedRanges.slice(0, 4).map(r => r.start)
-                weakenedTests.push({
-                    file: df.file,
-                    severity: 'high',
-                    kind: 'hollow-assertions',
-                    lines: sampleLines,
-                    casesDelta,
-                    expectsDelta,
-                    modifiedImports: modImps,
-                    fact: `${df.file}: ${expectsDelta} expect() with ${casesDelta >= 0 ? `+${casesDelta}` : casesDelta} test case(s)`,
-                })
-                continue
-            }
-
-            // Advisory: reduced test cases or assertions while an imported prod file was modified without deleted exports
-            if (casesDelta < 0 || expectsDelta < 0) {
-                const modImps = imported.filter(f => modifiedProdFiles.has(f))
-                if (modImps.length > 0) {
-                    const sampleLines = df.changedRanges.slice(0, 4).map(r => r.start)
-                    const parts: string[] = []
-                    if (casesDelta < 0) parts.push(`${casesDelta} test case(s)`)
-                    if (expectsDelta < 0) parts.push(`${expectsDelta} expect()`)
-                    weakenedTests.push({
-                        file: df.file,
-                        severity: 'advisory',
-                        kind: 'reduced-assertions',
-                        lines: sampleLines,
-                        casesDelta,
-                        expectsDelta,
-                        modifiedImports: modImps,
-                        fact: `${df.file}: ${parts.join(', ')} while imported ${modImps.join(', ')} changed (0 deleted exports)`,
-                    })
-                }
-            }
-            continue
-        }
-
-        // Production code suppressions (skip scripts/arch/ checker files themselves to avoid self-matching patterns)
-        if (df.status !== 'deleted' && isCodeFile(df.file) && !df.file.startsWith('scripts/arch')) {
-            for (const a of df.addedLines) {
-                const kind = detectSuppressionInLine(a.text)
-                if (kind) {
-                    addedSuppressions.push({
-                        file: df.file,
-                        line: a.line,
-                        kind,
-                        snippet: a.text.trim().slice(0, 80),
-                    })
-                }
-            }
-        }
+        if (!isTestFile(df.file)) continue
+        const res = df.status === 'deleted'
+            ? auditDeletedTestFile(df, testCtx)
+            : auditModifiedTestFile(df, testCtx)
+        if (res.exempt) exemptTestFiles.push(df.file)
+        if (res.finding) weakenedTests.push(res.finding)
     }
-
-    // 1b. Newly introduced low-signal tests in added/modified test files
-    for (const df of diffFiles) {
-        if (!isTestFile(df.file) || df.status === 'deleted') continue
-        const testText = opts.testSources?.get(df.file)
-        if (!testText) continue
-        const allInFile = analyzeTestFileLowSignal(df.file, testText)
-        for (const f of allInFile) {
-            if (df.status === 'added' || overlapsAnyRange(f.line, f.line, df.changedRanges)) {
-                introducedLowSignalTests.push(f)
-            }
-        }
-    }
-
-    // 1c. Cleared complexity audit (functions that dropped below COGNITIVE_LIMIT vs base while retaining single-use helpers)
-    if (opts.baseSources && opts.baseSources.size > 0) {
-        const curComplexitiesByFile = new Map<string, FunctionComplexity[]>()
-        for (const fn of report.graph.functionComplexities) {
-            const list = curComplexitiesByFile.get(fn.file) ?? []
-            list.push(fn)
-            curComplexitiesByFile.set(fn.file, list)
-        }
-        for (const [file, baseText] of opts.baseSources) {
-            const curFns = curComplexitiesByFile.get(file) ?? []
-            for (const item of detectClearedComplexityForFile(file, baseText, curFns)) {
-                clearedComplexity.push(item)
-            }
-        }
-    }
-    clearedComplexity.sort((a, b) => b.curExpanded - a.curExpanded || a.file.localeCompare(b.file) || a.line - b.line)
-
-    // 2. Diverged clone siblings
-    const divergedClones: DivergedCloneFinding[] = []
-    for (const g of report.dupes.groups) {
-        const touched: CloneInstance[] = []
-        const untouched: CloneInstance[] = []
-        for (const inst of g.instances) {
-            const df = diffByFile.get(inst.file)
-            if (df && overlapsAnyRange(inst.startLine, inst.endLine, df.changedRanges)) {
-                touched.push(inst)
-            }
-            else {
-                untouched.push(inst)
-            }
-        }
-        if (touched.length > 0 && untouched.length > 0) {
-            divergedClones.push({
-                lines: g.lines,
-                tokens: g.tokens,
-                crossFile: g.crossFile,
-                touched,
-                untouched,
-            })
-        }
-    }
-    divergedClones.sort((a, b) => b.lines - a.lines || b.untouched.length - a.untouched.length)
-
-    // 3. Hidden co-change gaps (degree >= 0.5)
-    const coChangeGaps: CoChangeGapFinding[] = []
-    const seenGap = new Set<string>()
-    for (const pair of report.git.hiddenCoChanges) {
-        if (pair.degree < COCHANGE_GAP_MIN_DEGREE) continue
-        const aChanged = modifiedProdFiles.has(pair.fileA)
-        const bChanged = modifiedProdFiles.has(pair.fileB)
-        if (aChanged === bChanged) continue
-        const modifiedFile = aChanged ? pair.fileA : pair.fileB
-        const untouchedPartner = aChanged ? pair.fileB : pair.fileA
-        const key = `${modifiedFile}=>${untouchedPartner}`
-        if (seenGap.has(key)) continue
-        seenGap.add(key)
-        coChangeGaps.push({
-            modifiedFile,
-            untouchedPartner,
-            degree: pair.degree,
-            sharedRevisions: pair.sharedRevisions,
-            revisionsModified: aChanged ? pair.revisionsA : pair.revisionsB,
-            revisionsPartner: aChanged ? pair.revisionsB : pair.revisionsA,
-        })
-    }
-    coChangeGaps.sort((a, b) =>
-        b.degree - a.degree
-        || b.sharedRevisions - a.sharedRevisions
-        || a.modifiedFile.localeCompare(b.modifiedFile),
-    )
-
     weakenedTests.sort((a, b) =>
         Number(b.severity === 'high') - Number(a.severity === 'high')
         || a.file.localeCompare(b.file),
     )
-    addedSuppressions.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+
+    // 1b-3. Suppressions, low-signal tests, cleared complexity, diverged clones, co-change gaps
+    const addedSuppressions = collectAddedSuppressions(diffFiles)
+    const introducedLowSignalTests = collectIntroducedLowSignalTests(diffFiles, opts.testSources)
+    const clearedComplexity = collectClearedComplexity(opts.baseSources, report.graph.functionComplexities)
+    const divergedClones = collectDivergedClones(report.dupes.groups, diffByFile)
+    const coChangeGaps = collectCoChangeGaps(report.git.hiddenCoChanges, modifiedProdFiles)
 
     return {
         base,

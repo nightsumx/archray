@@ -548,17 +548,15 @@ function selectTestsForMutatedFile(
     return []
 }
 
-export async function runMutationTesting(
-    root: string,
-    report: ArchReport,
-    targetSpec: { mode: 'diff', base: string } | { mode: 'file', file: string, lineRange?: { start: number, end: number } },
-    opts: MutationOptions = {},
-): Promise<MutationReport> {
-    const prodFileSet = new Set(report.graph.files)
-    const maxMutants = opts.maxMutants ?? DEFAULT_MAX_MUTANTS
-    const concurrency = opts.concurrency ?? Math.min(8, Math.max(4, os.availableParallelism() - 2))
-    const includeTransitive = opts.includeTransitiveTests !== false
+type MutationTargetSpec =
+    | { mode: 'diff', base: string }
+    | { mode: 'file', file: string, lineRange?: { start: number, end: number } }
 
+function resolveTargetLinesByFile(
+    root: string,
+    targetSpec: MutationTargetSpec,
+    prodFileSet: ReadonlySet<string>,
+): Map<string, Set<number> | undefined> {
     const targetLinesByFile = new Map<string, Set<number> | undefined>()
     if (targetSpec.mode === 'file') {
         if (targetSpec.lineRange) {
@@ -569,12 +567,18 @@ export async function runMutationTesting(
         else {
             targetLinesByFile.set(targetSpec.file, undefined)
         }
-    }
-    else {
-        const changed = collectDiffChangedProdLines(root, targetSpec.base, prodFileSet)
-        for (const [f, set] of changed) targetLinesByFile.set(f, set)
+        return targetLinesByFile
     }
 
+    const changed = collectDiffChangedProdLines(root, targetSpec.base, prodFileSet)
+    for (const [f, set] of changed) targetLinesByFile.set(f, set)
+    return targetLinesByFile
+}
+
+function collectMutantCandidates(
+    root: string,
+    targetLinesByFile: ReadonlyMap<string, Set<number> | undefined>,
+): { rawSources: Map<string, string>, allCandidates: MutantSite[] } {
     const rawSources = new Map<string, string>()
     const allCandidates: MutantSite[] = []
     let globalSeq = 0
@@ -594,34 +598,13 @@ export async function runMutationTesting(
         }
     }
 
-    const targetLabel = targetSpec.mode === 'diff'
-        ? targetSpec.base
-        : targetSpec.lineRange
-            ? `${targetSpec.file}:${targetSpec.lineRange.start}-${targetSpec.lineRange.end}`
-            : targetSpec.file
+    return { rawSources, allCandidates }
+}
 
-    if (allCandidates.length === 0) {
-        return {
-            target: targetLabel,
-            mode: targetSpec.mode,
-            totalCandidates: 0,
-            mutantsRun: 0,
-            sampled: false,
-            killed: 0,
-            timeout: 0,
-            survived: 0,
-            noTests: 0,
-            baselineFailedFiles: [],
-            score: null,
-            files: [],
-            survivors: [],
-            results: [],
-        }
-    }
-
-    const selected = selectMutantsWithBudget(allCandidates, maxMutants)
-    const sampled = selected.length < allCandidates.length
-
+function groupMutantsByFile(
+    selected: readonly MutantSite[],
+    rawSources: ReadonlyMap<string, string>,
+): Map<string, { original: string, mutants: MutantSite[] }> {
     const mutantsByFile = new Map<string, { original: string, mutants: MutantSite[] }>()
     for (const m of selected) {
         let entry = mutantsByFile.get(m.file)
@@ -631,6 +614,178 @@ export async function runMutationTesting(
         }
         entry.mutants.push(m)
     }
+    return mutantsByFile
+}
+
+async function evaluateFileMutants(
+    root: string,
+    harnessConfigPath: string,
+    rel: string,
+    mutants: readonly MutantSite[],
+    report: ArchReport,
+    includeTransitive: boolean,
+    concurrency: number,
+): Promise<{ summary: FileMutationSummary, results: MutantResult[], baselineFailed: boolean }> {
+    const testFiles = selectTestsForMutatedFile(rel, report, includeTransitive)
+    if (testFiles.length === 0) {
+        const results: MutantResult[] = mutants.map(m => ({ mutant: m, status: 'no-tests', elapsedMs: 0, testFiles: [] }))
+        return {
+            results,
+            baselineFailed: false,
+            summary: {
+                file: rel,
+                testFiles: [],
+                baselinePassed: true,
+                baselineMs: 0,
+                totalMutants: mutants.length,
+                killed: 0,
+                timeout: 0,
+                survived: 0,
+                noTests: mutants.length,
+                score: 0,
+            },
+        }
+    }
+
+    // 1. Run baseline once (no mutant active) to confirm tests are green and calibrate timeout
+    const baseOutcome = await runVitestProcess(root, harnessConfigPath, testFiles, null, 30000)
+    if (baseOutcome.exitCode !== 0) {
+        return {
+            results: [],
+            baselineFailed: true,
+            summary: {
+                file: rel,
+                testFiles,
+                baselinePassed: false,
+                baselineMs: baseOutcome.elapsedMs,
+                baselineError: extractFirstFailureLine(baseOutcome.output) ?? `exit ${baseOutcome.exitCode}`,
+                totalMutants: mutants.length,
+                killed: 0,
+                timeout: 0,
+                survived: 0,
+                noTests: 0,
+                score: null,
+            },
+        }
+    }
+
+    const mutantTimeoutMs = Math.max(8000, Math.min(30000, baseOutcome.elapsedMs * 4))
+    const results = await runPool(mutants, concurrency, async (m): Promise<MutantResult> => {
+        const res = await runVitestProcess(root, harnessConfigPath, testFiles, m.id, mutantTimeoutMs)
+        if (res.timedOut) {
+            return { mutant: m, status: 'timeout', elapsedMs: res.elapsedMs, testFiles, killedBy: 'timeout' }
+        }
+        if (res.exitCode !== 0) {
+            return {
+                mutant: m,
+                status: 'killed',
+                elapsedMs: res.elapsedMs,
+                testFiles,
+                killedBy: extractFirstFailureLine(res.output),
+            }
+        }
+        return { mutant: m, status: 'survived', elapsedMs: res.elapsedMs, testFiles }
+    })
+
+    let killed = 0
+    let timeout = 0
+    let survived = 0
+    for (const r of results) {
+        if (r.status === 'killed') killed++
+        else if (r.status === 'timeout') timeout++
+        else if (r.status === 'survived') survived++
+    }
+    const denom = killed + timeout + survived
+    return {
+        results,
+        baselineFailed: false,
+        summary: {
+            file: rel,
+            testFiles,
+            baselinePassed: true,
+            baselineMs: baseOutcome.elapsedMs,
+            totalMutants: mutants.length,
+            killed,
+            timeout,
+            survived,
+            noTests: 0,
+            score: denom > 0 ? Math.round(((killed + timeout) / denom) * 1000) / 10 : null,
+        },
+    }
+}
+
+function buildMutationReport(
+    targetLabel: string,
+    mode: MutationTargetSpec['mode'],
+    totalCandidates: number,
+    sampled: boolean,
+    fileSummaries: FileMutationSummary[],
+    allResults: MutantResult[],
+    baselineFailedFiles: string[],
+): MutationReport {
+    let killed = 0
+    let timeout = 0
+    let survived = 0
+    let noTests = 0
+    for (const r of allResults) {
+        if (r.status === 'killed') killed++
+        else if (r.status === 'timeout') timeout++
+        else if (r.status === 'survived') survived++
+        else noTests++
+    }
+    const totalScored = killed + timeout + survived + noTests
+    const score = totalScored > 0 ? Math.round(((killed + timeout) / totalScored) * 1000) / 10 : null
+    const survivors = allResults
+        .filter(r => r.status === 'survived' || r.status === 'no-tests')
+        .sort((a, b) => a.mutant.file.localeCompare(b.mutant.file) || a.mutant.line - b.mutant.line)
+
+    return {
+        target: targetLabel,
+        mode,
+        totalCandidates,
+        mutantsRun: allResults.length,
+        sampled,
+        killed,
+        timeout,
+        survived,
+        noTests,
+        baselineFailedFiles,
+        score,
+        files: fileSummaries,
+        survivors,
+        results: allResults,
+    }
+}
+
+function formatMutationTargetLabel(targetSpec: MutationTargetSpec): string {
+    if (targetSpec.mode === 'diff') return targetSpec.base
+    return targetSpec.lineRange
+        ? `${targetSpec.file}:${targetSpec.lineRange.start}-${targetSpec.lineRange.end}`
+        : targetSpec.file
+}
+
+export async function runMutationTesting(
+    root: string,
+    report: ArchReport,
+    targetSpec: { mode: 'diff', base: string } | { mode: 'file', file: string, lineRange?: { start: number, end: number } },
+    opts: MutationOptions = {},
+): Promise<MutationReport> {
+    const prodFileSet = new Set(report.graph.files)
+    const maxMutants = opts.maxMutants ?? DEFAULT_MAX_MUTANTS
+    const concurrency = opts.concurrency ?? Math.min(8, Math.max(4, os.availableParallelism() - 2))
+    const includeTransitive = opts.includeTransitiveTests !== false
+
+    const targetLinesByFile = resolveTargetLinesByFile(root, targetSpec, prodFileSet)
+    const { rawSources, allCandidates } = collectMutantCandidates(root, targetLinesByFile)
+    const targetLabel = formatMutationTargetLabel(targetSpec)
+
+    if (allCandidates.length === 0) {
+        return buildMutationReport(targetLabel, targetSpec.mode, 0, false, [], [], [])
+    }
+
+    const selected = selectMutantsWithBudget(allCandidates, maxMutants)
+    const sampled = selected.length < allCandidates.length
+    const mutantsByFile = groupMutantsByFile(selected, rawSources)
 
     const harness = writeTempMutationHarness(root, mutantsByFile)
     try {
@@ -639,120 +794,29 @@ export async function runMutationTesting(
         const baselineFailedFiles: string[] = []
 
         for (const [rel, entry] of mutantsByFile) {
-            const testFiles = selectTestsForMutatedFile(rel, report, includeTransitive)
-            if (testFiles.length === 0) {
-                for (const m of entry.mutants) {
-                    allResults.push({ mutant: m, status: 'no-tests', elapsedMs: 0, testFiles: [] })
-                }
-                fileSummaries.push({
-                    file: rel,
-                    testFiles: [],
-                    baselinePassed: true,
-                    baselineMs: 0,
-                    totalMutants: entry.mutants.length,
-                    killed: 0,
-                    timeout: 0,
-                    survived: 0,
-                    noTests: entry.mutants.length,
-                    score: 0,
-                })
-                continue
-            }
-
-            // 1. Run baseline once (no mutant active) to confirm tests are green and calibrate timeout
-            const baseOutcome = await runVitestProcess(root, harness.configPath, testFiles, null, 30000)
-            if (baseOutcome.exitCode !== 0) {
-                baselineFailedFiles.push(rel)
-                fileSummaries.push({
-                    file: rel,
-                    testFiles,
-                    baselinePassed: false,
-                    baselineMs: baseOutcome.elapsedMs,
-                    baselineError: extractFirstFailureLine(baseOutcome.output) ?? `exit ${baseOutcome.exitCode}`,
-                    totalMutants: entry.mutants.length,
-                    killed: 0,
-                    timeout: 0,
-                    survived: 0,
-                    noTests: 0,
-                    score: null,
-                })
-                continue
-            }
-
-            const mutantTimeoutMs = Math.max(8000, Math.min(30000, baseOutcome.elapsedMs * 4))
-            const results = await runPool(entry.mutants, concurrency, async (m): Promise<MutantResult> => {
-                const res = await runVitestProcess(root, harness.configPath, testFiles, m.id, mutantTimeoutMs)
-                if (res.timedOut) {
-                    return { mutant: m, status: 'timeout', elapsedMs: res.elapsedMs, testFiles, killedBy: 'timeout' }
-                }
-                if (res.exitCode !== 0) {
-                    return {
-                        mutant: m,
-                        status: 'killed',
-                        elapsedMs: res.elapsedMs,
-                        testFiles,
-                        killedBy: extractFirstFailureLine(res.output),
-                    }
-                }
-                return { mutant: m, status: 'survived', elapsedMs: res.elapsedMs, testFiles }
-            })
-
-            let killed = 0
-            let timeout = 0
-            let survived = 0
-            for (const r of results) {
-                allResults.push(r)
-                if (r.status === 'killed') killed++
-                else if (r.status === 'timeout') timeout++
-                else if (r.status === 'survived') survived++
-            }
-            const denom = killed + timeout + survived
-            fileSummaries.push({
-                file: rel,
-                testFiles,
-                baselinePassed: true,
-                baselineMs: baseOutcome.elapsedMs,
-                totalMutants: entry.mutants.length,
-                killed,
-                timeout,
-                survived,
-                noTests: 0,
-                score: denom > 0 ? Math.round(((killed + timeout) / denom) * 1000) / 10 : null,
-            })
+            const outcome = await evaluateFileMutants(
+                root,
+                harness.configPath,
+                rel,
+                entry.mutants,
+                report,
+                includeTransitive,
+                concurrency,
+            )
+            fileSummaries.push(outcome.summary)
+            allResults.push(...outcome.results)
+            if (outcome.baselineFailed) baselineFailedFiles.push(rel)
         }
 
-        let killed = 0
-        let timeout = 0
-        let survived = 0
-        let noTests = 0
-        for (const r of allResults) {
-            if (r.status === 'killed') killed++
-            else if (r.status === 'timeout') timeout++
-            else if (r.status === 'survived') survived++
-            else noTests++
-        }
-        const totalScored = killed + timeout + survived + noTests
-        const score = totalScored > 0 ? Math.round(((killed + timeout) / totalScored) * 1000) / 10 : null
-        const survivors = allResults
-            .filter(r => r.status === 'survived' || r.status === 'no-tests')
-            .sort((a, b) => a.mutant.file.localeCompare(b.mutant.file) || a.mutant.line - b.mutant.line)
-
-        return {
-            target: targetLabel,
-            mode: targetSpec.mode,
-            totalCandidates: allCandidates.length,
-            mutantsRun: allResults.length,
+        return buildMutationReport(
+            targetLabel,
+            targetSpec.mode,
+            allCandidates.length,
             sampled,
-            killed,
-            timeout,
-            survived,
-            noTests,
+            fileSummaries,
+            allResults,
             baselineFailedFiles,
-            score,
-            files: fileSummaries,
-            survivors,
-            results: allResults,
-        }
+        )
     }
     finally {
         try {

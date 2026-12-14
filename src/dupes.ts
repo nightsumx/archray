@@ -83,6 +83,145 @@ function isDigit(c: number): boolean {
     return c >= 48 && c <= 57
 }
 
+interface TokenizerState {
+    text: string
+    len: number
+    i: number
+    line: number
+    fIdx: number
+    templateBraceStack: number[]
+    identMap: Map<string, number>
+    nextIdentId: { value: number }
+    toks: number[]
+    tokFile: number[]
+    tokLine: number[]
+}
+
+function pushToken(st: TokenizerState, tok: number, startLine: number): void {
+    st.toks.push(tok)
+    st.tokFile.push(st.fIdx)
+    st.tokLine.push(startLine)
+}
+
+function advanceTokenizerTo(st: TokenizerState, target: number): void {
+    while (st.i < target) {
+        if (st.text.charCodeAt(st.i) === 10) st.line++
+        st.i++
+    }
+}
+
+function scanTemplateTail(st: TokenizerState): void {
+    const startLine = st.line
+    while (st.i < st.len) {
+        const c = st.text.charCodeAt(st.i)
+        if (c === 92) { // backslash
+            if (st.i + 1 < st.len && st.text.charCodeAt(st.i + 1) === 10) st.line++
+            st.i += 2
+            continue
+        }
+        if (c === 96) { // closing `
+            st.i++
+            pushToken(st, TOK_STR, startLine)
+            return
+        }
+        if (c === 36 && st.i + 1 < st.len && st.text.charCodeAt(st.i + 1) === 123) { // ${
+            st.i += 2
+            pushToken(st, TOK_STR, startLine)
+            st.templateBraceStack.push(0)
+            return
+        }
+        if (c === 10) st.line++
+        st.i++
+    }
+    pushToken(st, TOK_STR, startLine)
+}
+
+function trySkipComment(st: TokenizerState): boolean {
+    if (st.i + 1 >= st.len) return false
+    const next = st.text.charCodeAt(st.i + 1)
+    if (next === 47) { // //
+        st.i += 2
+        while (st.i < st.len && st.text.charCodeAt(st.i) !== 10) st.i++
+        return true
+    }
+    if (next === 42) { // /* ... */
+        st.i += 2
+        while (st.i + 1 < st.len && !(st.text.charCodeAt(st.i) === 42 && st.text.charCodeAt(st.i + 1) === 47)) {
+            if (st.text.charCodeAt(st.i) === 10) st.line++
+            st.i++
+        }
+        st.i = Math.min(st.len, st.i + 2)
+        return true
+    }
+    return false
+}
+
+function scanQuotedString(st: TokenizerState, quote: number): void {
+    const startLine = st.line
+    st.i++
+    while (st.i < st.len) {
+        const ch = st.text.charCodeAt(st.i)
+        if (ch === 92) {
+            if (st.i + 1 < st.len && st.text.charCodeAt(st.i + 1) === 10) st.line++
+            st.i += 2
+            continue
+        }
+        if (ch === quote) {
+            st.i++
+            break
+        }
+        if (ch === 10) {
+            st.line++
+            st.i++
+            break
+        }
+        st.i++
+    }
+    pushToken(st, TOK_STR, startLine)
+}
+
+function handleTemplateBrace(st: TokenizerState, c: number): boolean {
+    if (c === 123) { // {
+        st.templateBraceStack[st.templateBraceStack.length - 1]++
+        return false
+    }
+    if (c !== 125) return false // }
+    const depth = st.templateBraceStack[st.templateBraceStack.length - 1]
+    if (depth === 0) {
+        st.templateBraceStack.pop()
+        st.i++
+        scanTemplateTail(st)
+        return true
+    }
+    st.templateBraceStack[st.templateBraceStack.length - 1] = depth - 1
+    return false
+}
+
+function scanNumberToken(st: TokenizerState): void {
+    const startLine = st.line
+    st.i++
+    while (st.i < st.len) {
+        const ch = st.text.charCodeAt(st.i)
+        if (isIdentPart(ch) || (ch === 46 && st.i + 1 < st.len && isDigit(st.text.charCodeAt(st.i + 1)))) st.i++
+        else break
+    }
+    pushToken(st, TOK_NUM, startLine)
+}
+
+function scanIdentToken(st: TokenizerState): void {
+    const start = st.i
+    const startLine = st.line
+    st.i++
+    while (st.i < st.len && isIdentPart(st.text.charCodeAt(st.i))) st.i++
+    const word = st.text.slice(start, st.i)
+    let id = st.identMap.get(word)
+    if (id === undefined) {
+        id = st.nextIdentId.value++
+        st.identMap.set(word, id)
+    }
+    pushToken(st, id, startLine)
+}
+
 function tokenizeFile(
     text: string,
     fIdx: number,
@@ -93,182 +232,60 @@ function tokenizeFile(
     tokFile: number[],
     tokLine: number[],
 ): void {
-    const len = text.length
-    let i = 0
-    let line = 1
+    const st: TokenizerState = {
+        text,
+        len: text.length,
+        i: 0,
+        line: 1,
+        fIdx,
+        templateBraceStack: [],
+        identMap,
+        nextIdentId,
+        toks,
+        tokFile,
+        tokLine,
+    }
     let skipIdx = 0
-    // Track nested template literal brace depths so `${...}` returns to template scanning on matching `}`
-    const templateBraceStack: number[] = []
 
-    const advanceTo = (target: number) => {
-        while (i < target) {
-            if (text.charCodeAt(i) === 10) line++
-            i++
-        }
-    }
-
-    const scanTemplateTail = () => {
-        const startLine = line
-        while (i < len) {
-            const c = text.charCodeAt(i)
-            if (c === 92) { // backslash
-                if (i + 1 < len && text.charCodeAt(i + 1) === 10) line++
-                i += 2
-                continue
-            }
-            if (c === 96) { // closing `
-                i++
-                toks.push(TOK_STR)
-                tokFile.push(fIdx)
-                tokLine.push(startLine)
-                return
-            }
-            if (c === 36 && i + 1 < len && text.charCodeAt(i + 1) === 123) { // ${
-                i += 2
-                toks.push(TOK_STR)
-                tokFile.push(fIdx)
-                tokLine.push(startLine)
-                templateBraceStack.push(0)
-                return
-            }
-            if (c === 10) line++
-            i++
-        }
-        toks.push(TOK_STR)
-        tokFile.push(fIdx)
-        tokLine.push(startLine)
-    }
-
-    while (i < len) {
-        while (skipIdx < skipSpans.length && i >= skipSpans[skipIdx].end) skipIdx++
-        if (skipIdx < skipSpans.length && i >= skipSpans[skipIdx].start && i < skipSpans[skipIdx].end) {
-            advanceTo(skipSpans[skipIdx].end)
+    while (st.i < st.len) {
+        while (skipIdx < skipSpans.length && st.i >= skipSpans[skipIdx].end) skipIdx++
+        if (skipIdx < skipSpans.length && st.i >= skipSpans[skipIdx].start && st.i < skipSpans[skipIdx].end) {
+            advanceTokenizerTo(st, skipSpans[skipIdx].end)
             continue
         }
 
-        const c = text.charCodeAt(i)
-
-        // Whitespace
+        const c = st.text.charCodeAt(st.i)
         if (c === 32 || c === 9 || c === 13) {
-            i++
+            st.i++
             continue
         }
         if (c === 10) {
-            line++
-            i++
+            st.line++
+            st.i++
             continue
         }
-
-        // Comments
-        if (c === 47 && i + 1 < len) {
-            const next = text.charCodeAt(i + 1)
-            if (next === 47) { // //
-                i += 2
-                while (i < len && text.charCodeAt(i) !== 10) i++
-                continue
-            }
-            if (next === 42) { // /* ... */
-                i += 2
-                while (i + 1 < len && !(text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47)) {
-                    if (text.charCodeAt(i) === 10) line++
-                    i++
-                }
-                i = Math.min(len, i + 2)
-                continue
-            }
-        }
-
-        // String literals (' or ")
+        if (c === 47 && trySkipComment(st)) continue
         if (c === 39 || c === 34) {
-            const quote = c
-            const startLine = line
-            i++
-            while (i < len) {
-                const ch = text.charCodeAt(i)
-                if (ch === 92) {
-                    if (i + 1 < len && text.charCodeAt(i + 1) === 10) line++
-                    i += 2
-                    continue
-                }
-                if (ch === quote) {
-                    i++
-                    break
-                }
-                if (ch === 10) {
-                    line++
-                    i++
-                    break
-                }
-                i++
-            }
-            toks.push(TOK_STR)
-            tokFile.push(fIdx)
-            tokLine.push(startLine)
+            scanQuotedString(st, c)
             continue
         }
-
-        // Template literal (`...`)
         if (c === 96) {
-            i++
-            scanTemplateTail()
+            st.i++
+            scanTemplateTail(st)
             continue
         }
-
-        // Braces inside template literal `${ ... }`
-        if (templateBraceStack.length > 0) {
-            if (c === 123) { // {
-                templateBraceStack[templateBraceStack.length - 1]++
-            }
-            else if (c === 125) { // }
-                const depth = templateBraceStack[templateBraceStack.length - 1]
-                if (depth === 0) {
-                    templateBraceStack.pop()
-                    i++
-                    scanTemplateTail()
-                    continue
-                }
-                templateBraceStack[templateBraceStack.length - 1] = depth - 1
-            }
-        }
-
-        // Numbers
+        if (st.templateBraceStack.length > 0 && handleTemplateBrace(st, c)) continue
         if (isDigit(c)) {
-            const startLine = line
-            i++
-            while (i < len) {
-                const ch = text.charCodeAt(i)
-                if (isIdentPart(ch) || (ch === 46 && i + 1 < len && isDigit(text.charCodeAt(i + 1)))) i++
-                else break
-            }
-            toks.push(TOK_NUM)
-            tokFile.push(fIdx)
-            tokLine.push(startLine)
+            scanNumberToken(st)
             continue
         }
-
-        // Identifiers & keywords
         if (isIdentStart(c)) {
-            const start = i
-            const startLine = line
-            i++
-            while (i < len && isIdentPart(text.charCodeAt(i))) i++
-            const word = text.slice(start, i)
-            let id = identMap.get(word)
-            if (id === undefined) {
-                id = nextIdentId.value++
-                identMap.set(word, id)
-            }
-            toks.push(id)
-            tokFile.push(fIdx)
-            tokLine.push(startLine)
+            scanIdentToken(st)
             continue
         }
 
-        // Single-char punctuation/operators
-        toks.push(TOK_PUNCT_BASE + (c & 0x7f))
-        tokFile.push(fIdx)
-        tokLine.push(line)
-        i++
+        pushToken(st, TOK_PUNCT_BASE + (c & 0x7f), st.line)
+        st.i++
     }
 }
 
@@ -293,27 +310,49 @@ function powMod(base: number, exp: number, mod: number): number {
 const POW1 = powMod(BASE1, MIN_CLONE_TOKENS - 1, MOD1)
 const POW2 = powMod(BASE2, MIN_CLONE_TOKENS - 1, MOD2)
 
-export function detectLogicClones(
-    sources: ReadonlyMap<string, string>,
-    opts: { minTokens?: number, minLines?: number, skipSpansByFile?: ReadonlyMap<string, SkipSpan[]> } = {},
-): DupeReport {
-    const minTokens = opts.minTokens ?? MIN_CLONE_TOKENS
-    const minLines = opts.minLines ?? MIN_CLONE_LINES
-    const pow1 = minTokens === MIN_CLONE_TOKENS ? POW1 : powMod(BASE1, minTokens - 1, MOD1)
-    const pow2 = minTokens === MIN_CLONE_TOKENS ? POW2 : powMod(BASE2, minTokens - 1, MOD2)
+interface TokenStream {
+    toks: number[]
+    tokFile: number[]
+    tokLine: number[]
+}
 
-    const files = [...sources.keys()].sort()
+interface RollingHashBuckets {
+    head: Int32Array
+    next: Int32Array
+    winH1: Int32Array
+    winH2: Int32Array
+    bucketCount: Uint16Array
+    candidateBuckets: number[]
+}
+
+interface RawMatch {
+    a: number
+    b: number
+    len: number
+    sliceKey: string
+}
+
+interface CandidateGroup {
+    tokens: number
+    lines: number
+    instances: { fileIdx: number, file: string, startTok: number, endTok: number, startLine: number, endLine: number, logicalLines: number }[]
+}
+
+function tokenizeAllSources(
+    sources: ReadonlyMap<string, string>,
+    files: readonly string[],
+    skipSpansByFile: ReadonlyMap<string, SkipSpan[]> | undefined,
+): TokenStream {
     const toks: number[] = []
     const tokFile: number[] = []
     const tokLine: number[] = []
-
     const identMap = new Map<string, number>()
     const nextIdentId = { value: TOK_IDENT_BASE }
 
     for (let fIdx = 0; fIdx < files.length; fIdx++) {
         const rel = files[fIdx]
         const text = sources.get(rel)!
-        let skipSpans = opts.skipSpansByFile?.get(rel)
+        let skipSpans = skipSpansByFile?.get(rel)
         if (!skipSpans) {
             const sf = ts.createSourceFile(
                 rel,
@@ -331,9 +370,11 @@ export function detectLogicClones(
         tokLine.push(0)
     }
 
-    const total = toks.length
-    if (total < minTokens * 2) return EMPTY_DUPE_REPORT
+    return { toks, tokFile, tokLine }
+}
 
+function buildHashBuckets(toks: readonly number[], minTokens: number, pow1: number, pow2: number): RollingHashBuckets {
+    const total = toks.length
     // Zero-allocation hash chains: power-of-two table sized to ~2x token count (capped at 2^21)
     let tableBits = 14
     while ((1 << tableBits) < total * 2 && tableBits < 21) tableBits++
@@ -345,7 +386,6 @@ export function detectLogicClones(
     const winH2 = new Int32Array(total)
     const bucketCount = new Uint16Array(tableSize)
 
-    // Pass 1: compute rolling window hashes and link into hash chains
     let h1 = 0
     let h2 = 0
     let runLen = 0
@@ -387,90 +427,123 @@ export function detectLogicClones(
         head[slot] = start
     }
 
-    // Pass 2: extend left-maximal matches across colliding positions
-    interface RawMatch {
-        a: number
-        b: number
-        len: number
-        sliceKey: string
+    return { head, next, winH1, winH2, bucketCount, candidateBuckets }
+}
+
+function countLogicalLines(tokLine: readonly number[], start: number, len: number): number {
+    let count = 0
+    let last = -1
+    for (let k = 0; k < len; k++) {
+        const ln = tokLine[start + k]
+        if (ln !== last) {
+            count++
+            last = ln
+        }
     }
+    return count
+}
+
+function sliceFingerprint(toks: readonly number[], start: number, len: number): string {
+    let f1 = 0
+    let f2 = 0
+    for (let k = 0; k < len; k++) {
+        const v = toks[start + k]
+        f1 = (Math.imul(f1, 31) + v) | 0
+        f2 = (Math.imul(f2, 131) + v) | 0
+    }
+    return `${len}:${f1 >>> 0}:${f2 >>> 0}`
+}
+
+function measureMatchLength(
+    toks: readonly number[],
+    tokFile: readonly number[],
+    a: number,
+    b: number,
+): number {
+    const total = toks.length
+    const sameFile = tokFile[a] === tokFile[b]
+    let len = 0
+    while (
+        a + len < total
+        && b + len < total
+        && toks[a + len] >= 0
+        && toks[a + len] === toks[b + len]
+        && (!sameFile || a + len < b)
+    ) {
+        len++
+    }
+    return len
+}
+
+function collectMatchesInBucket(
+    posBuf: readonly number[],
+    stream: TokenStream,
+    buckets: RollingHashBuckets,
+    minTokens: number,
+    minLines: number,
+    seenPairs: Set<string>,
+    matches: RawMatch[],
+): void {
+    const { toks, tokFile, tokLine } = stream
+    const { winH1, winH2 } = buckets
+
+    for (let i = 0; i < posBuf.length; i++) {
+        const a = posBuf[i]
+        const ah1 = winH1[a]
+        const ah2 = winH2[a]
+        let matchedInGroup = 0
+        for (let j = i + 1; j < posBuf.length; j++) {
+            const b = posBuf[j]
+            if (winH1[b] !== ah1 || winH2[b] !== ah2) continue
+            if (++matchedInGroup > MAX_BUCKET_FANOUT) break
+            if (tokFile[a] === tokFile[b] && b - a < minTokens) continue
+            // Only process left-maximal pairs
+            if (a > 0 && b > 0 && toks[a - 1] >= 0 && toks[a - 1] === toks[b - 1]) continue
+
+            const pk = `${a}:${b}`
+            if (seenPairs.has(pk)) continue
+
+            const len = measureMatchLength(toks, tokFile, a, b)
+            if (len < minTokens) continue
+
+            if (countLogicalLines(tokLine, a, len) < minLines || countLogicalLines(tokLine, b, len) < minLines) continue
+
+            seenPairs.add(pk)
+            matches.push({ a, b, len, sliceKey: sliceFingerprint(toks, a, len) })
+        }
+    }
+}
+
+function collectRawMatches(
+    stream: TokenStream,
+    buckets: RollingHashBuckets,
+    minTokens: number,
+    minLines: number,
+): RawMatch[] {
     const matches: RawMatch[] = []
     const seenPairs = new Set<string>()
-
-    const countLogicalLines = (start: number, len: number): number => {
-        let count = 0
-        let last = -1
-        for (let k = 0; k < len; k++) {
-            const ln = tokLine[start + k]
-            if (ln !== last) {
-                count++
-                last = ln
-            }
-        }
-        return count
-    }
-
-    const sliceFingerprint = (start: number, len: number): string => {
-        let f1 = 0
-        let f2 = 0
-        for (let k = 0; k < len; k++) {
-            const v = toks[start + k]
-            f1 = (Math.imul(f1, 31) + v) | 0
-            f2 = (Math.imul(f2, 131) + v) | 0
-        }
-        return `${len}:${f1 >>> 0}:${f2 >>> 0}`
-    }
-
     const posBuf: number[] = []
-    for (let bi = 0; bi < candidateBuckets.length; bi++) {
-        const slot = candidateBuckets[bi]
-        if (bucketCount[slot] > MAX_BUCKET_FANOUT * 4) continue
+
+    for (let bi = 0; bi < buckets.candidateBuckets.length; bi++) {
+        const slot = buckets.candidateBuckets[bi]
+        if (buckets.bucketCount[slot] > MAX_BUCKET_FANOUT * 4) continue
         posBuf.length = 0
-        for (let p = head[slot]; p !== -1; p = next[p]) posBuf.push(p)
+        for (let p = buckets.head[slot]; p !== -1; p = buckets.next[p]) posBuf.push(p)
         // `posBuf` is in descending order (head-inserted); reverse so a < b
         posBuf.reverse()
-
-        for (let i = 0; i < posBuf.length; i++) {
-            const a = posBuf[i]
-            const ah1 = winH1[a]
-            const ah2 = winH2[a]
-            let matchedInGroup = 0
-            for (let j = i + 1; j < posBuf.length; j++) {
-                const b = posBuf[j]
-                if (winH1[b] !== ah1 || winH2[b] !== ah2) continue
-                if (++matchedInGroup > MAX_BUCKET_FANOUT) break
-                if (tokFile[a] === tokFile[b] && b - a < minTokens) continue
-                // Only process left-maximal pairs
-                if (a > 0 && b > 0 && toks[a - 1] >= 0 && toks[a - 1] === toks[b - 1]) continue
-
-                const pk = `${a}:${b}`
-                if (seenPairs.has(pk)) continue
-
-                let len = 0
-                const sameFile = tokFile[a] === tokFile[b]
-                while (
-                    a + len < total
-                    && b + len < total
-                    && toks[a + len] >= 0
-                    && toks[a + len] === toks[b + len]
-                    && (!sameFile || a + len < b)
-                ) {
-                    len++
-                }
-                if (len < minTokens) continue
-
-                const linesA = countLogicalLines(a, len)
-                const linesB = countLogicalLines(b, len)
-                if (linesA < minLines || linesB < minLines) continue
-
-                seenPairs.add(pk)
-                matches.push({ a, b, len, sliceKey: sliceFingerprint(a, len) })
-            }
-        }
+        collectMatchesInBucket(posBuf, stream, buckets, minTokens, minLines, seenPairs, matches)
     }
 
-    if (matches.length === 0) return EMPTY_DUPE_REPORT
+    return matches
+}
 
+function buildCandidateGroups(
+    matches: readonly RawMatch[],
+    files: readonly string[],
+    tokFile: readonly number[],
+    tokLine: readonly number[],
+    minLines: number,
+): CandidateGroup[] {
     // Group matches by exact token slice fingerprint
     const bySlice = new Map<string, { len: number, starts: Set<number> }>()
     for (const m of matches) {
@@ -483,11 +556,6 @@ export function detectLogicClones(
         g.starts.add(m.b)
     }
 
-    interface CandidateGroup {
-        tokens: number
-        lines: number
-        instances: { fileIdx: number, file: string, startTok: number, endTok: number, startLine: number, endLine: number, logicalLines: number }[]
-    }
     const candidates: CandidateGroup[] = []
     for (const { len, starts } of bySlice.values()) {
         const sortedStarts = [...starts].sort((x, y) => x - y)
@@ -498,7 +566,7 @@ export function detectLogicClones(
             if (prev && prev.fileIdx === fIdx && s < prev.endTok) continue
             const startLine = tokLine[s]
             const endLine = tokLine[s + len - 1]
-            const logicalLines = countLogicalLines(s, len)
+            const logicalLines = countLogicalLines(tokLine, s, len)
             if (logicalLines < minLines) continue
             insts.push({
                 fileIdx: fIdx,
@@ -517,25 +585,33 @@ export function detectLogicClones(
     }
 
     candidates.sort((a, b) => (b.lines * b.instances.length) - (a.lines * a.instances.length) || b.tokens - a.tokens)
+    return candidates
+}
 
+function isSubsumedByAccepted(
+    acceptedIntervals: ReadonlyMap<number, { start: number, end: number }[]>,
+    fIdx: number,
+    start: number,
+    end: number,
+): boolean {
+    const list = acceptedIntervals.get(fIdx)
+    if (!list) return false
+    const len = end - start
+    for (const iv of list) {
+        const ov = Math.min(end, iv.end) - Math.max(start, iv.start)
+        if (ov > 0 && ov / len >= 0.7) return true
+    }
+    return false
+}
+
+function selectAcceptedCloneGroups(candidates: readonly CandidateGroup[]): DupeReport {
     // Filter out groups whose instances are mostly subsumed (>70% overlap) by larger accepted groups
     const acceptedIntervals = new Map<number, { start: number, end: number }[]>()
-    const isSubsumed = (fIdx: number, start: number, end: number): boolean => {
-        const list = acceptedIntervals.get(fIdx)
-        if (!list) return false
-        const len = end - start
-        for (const iv of list) {
-            const ov = Math.min(end, iv.end) - Math.max(start, iv.start)
-            if (ov > 0 && ov / len >= 0.7) return true
-        }
-        return false
-    }
-
     const groups: CloneGroup[] = []
     const dupLineSetByFile = new Map<string, Set<number>>()
 
     for (const c of candidates) {
-        const fresh = c.instances.filter(inst => !isSubsumed(inst.fileIdx, inst.startTok, inst.endTok))
+        const fresh = c.instances.filter(inst => !isSubsumedByAccepted(acceptedIntervals, inst.fileIdx, inst.startTok, inst.endTok))
         if (fresh.length < 2) continue
 
         for (const inst of fresh) {
@@ -576,4 +652,25 @@ export function detectLogicClones(
         duplicatedLines,
         filesWithClones: dupLineSetByFile.size,
     }
+}
+
+export function detectLogicClones(
+    sources: ReadonlyMap<string, string>,
+    opts: { minTokens?: number, minLines?: number, skipSpansByFile?: ReadonlyMap<string, SkipSpan[]> } = {},
+): DupeReport {
+    const minTokens = opts.minTokens ?? MIN_CLONE_TOKENS
+    const minLines = opts.minLines ?? MIN_CLONE_LINES
+    const pow1 = minTokens === MIN_CLONE_TOKENS ? POW1 : powMod(BASE1, minTokens - 1, MOD1)
+    const pow2 = minTokens === MIN_CLONE_TOKENS ? POW2 : powMod(BASE2, minTokens - 1, MOD2)
+
+    const files = [...sources.keys()].sort()
+    const stream = tokenizeAllSources(sources, files, opts.skipSpansByFile)
+    if (stream.toks.length < minTokens * 2) return EMPTY_DUPE_REPORT
+
+    const buckets = buildHashBuckets(stream.toks, minTokens, pow1, pow2)
+    const matches = collectRawMatches(stream, buckets, minTokens, minLines)
+    if (matches.length === 0) return EMPTY_DUPE_REPORT
+
+    const candidates = buildCandidateGroups(matches, files, stream.tokFile, stream.tokLine, minLines)
+    return selectAcceptedCloneGroups(candidates)
 }

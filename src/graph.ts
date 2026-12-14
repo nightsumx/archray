@@ -1004,152 +1004,178 @@ function finalizeContainer(
     }
 }
 
-export function extractSingleFileFacts(rel: string, text: string): SingleFileFacts {
-    const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true)
-    const nonLogicSpans = collectNonLogicSpans(sf)
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+type RegisterSymFn = (
+    name: string,
+    kind: SymbolKind,
+    mutable: boolean,
+    exported: boolean,
+    node: ts.Node,
+    paramCount?: number,
+) => void
 
-    const rawEdges: RawEdge[] = []
-    const rawImports: RawImportSpec[] = []
-    const rawImportsByLocal = new Map<string, RawImportSpec>()
-    const anyImportSpecsSet = new Set<string>()
-    const rawReexports: RawReexportSpec[] = []
-    const rawStarReexportSpecs: string[] = []
-    const symsMap = new Map<string, { node: ts.Node, meta: SymbolNode }>()
-    const fileSpans: MemberSpan[] = []
-    const containers: ContainerCohesion[] = []
-    const containerWriters: SharedStateWriters[] = []
-    const localMethodCallSites = new Map<string, MethodCallSite[]>()
-    const localMemberFieldAccess = new Map<string, { writes: AccessSite[], reads: AccessSite[] }>()
-    const storeInsights: StoreStateInsight[] = []
+function extractImportStatementFacts(
+    s: ts.ImportDeclaration,
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+    rawEdges: RawEdge[],
+    rawImports: RawImportSpec[],
+    rawImportsByLocal: Map<string, RawImportSpec>,
+    anyImportSpecsSet: Set<string>,
+): void {
+    if (!ts.isStringLiteral(s.moduleSpecifier)) return
+    const spec = s.moduleSpecifier.text
+    const c = s.importClause
+    const isType = Boolean(
+        c?.isTypeOnly
+        || (c && !c.name && c.namedBindings && ts.isNamedImports(c.namedBindings)
+            && c.namedBindings.elements.length > 0
+            && c.namedBindings.elements.every(e => e.isTypeOnly)),
+    )
+    rawEdges.push({ spec, kind: isType ? 'type' : 'value', line: lineOf(s.getStart(sf)) })
+    anyImportSpecsSet.add(spec)
+    if (!c || isType) return
 
-    const pushRawEdge = (spec: string, kind: EdgeKind, node: ts.Node) => {
-        rawEdges.push({ spec, kind, line: lineOf(node.getStart(sf)) })
+    const addImp = (localName: string, importedName: string, isNamespace: boolean) => {
+        const rec: RawImportSpec = { localName, spec, importedName, isNamespace }
+        rawImports.push(rec)
+        rawImportsByLocal.set(localName, rec)
     }
-
-    const registerSym = (
-        name: string,
-        kind: SymbolKind,
-        mutable: boolean,
-        exported: boolean,
-        node: ts.Node,
-        paramCount?: number,
-    ) => {
-        const meta: SymbolNode = {
-            id: `${rel}::${name}`,
-            file: rel,
-            name,
-            kind,
-            mutable,
-            exported,
-            line: lineOf(node.getStart(sf)),
-            endLine: lineOf(node.getEnd()),
-            ...(paramCount !== undefined ? { paramCount } : {}),
-        }
-        symsMap.set(name, { node, meta })
+    if (c.name) addImp(c.name.text, 'default', false)
+    if (!c.namedBindings) return
+    if (ts.isNamespaceImport(c.namedBindings)) {
+        addImp(c.namedBindings.name.text, '*', true)
     }
-
-    for (const s of sf.statements) {
-        if (ts.isImportDeclaration(s) && ts.isStringLiteral(s.moduleSpecifier)) {
-            const spec = s.moduleSpecifier.text
-            const c = s.importClause
-            const isType = Boolean(
-                c?.isTypeOnly
-                || (c && !c.name && c.namedBindings && ts.isNamedImports(c.namedBindings)
-                    && c.namedBindings.elements.length > 0
-                    && c.namedBindings.elements.every(e => e.isTypeOnly)),
-            )
-            pushRawEdge(spec, isType ? 'type' : 'value', s)
-            anyImportSpecsSet.add(spec)
-            if (c && !isType) {
-                const addImp = (localName: string, importedName: string, isNamespace: boolean) => {
-                    const rec: RawImportSpec = { localName, spec, importedName, isNamespace }
-                    rawImports.push(rec)
-                    rawImportsByLocal.set(localName, rec)
-                }
-                if (c.name) addImp(c.name.text, 'default', false)
-                if (c.namedBindings) {
-                    if (ts.isNamespaceImport(c.namedBindings)) {
-                        addImp(c.namedBindings.name.text, '*', true)
-                    }
-                    else if (ts.isNamedImports(c.namedBindings)) {
-                        for (const el of c.namedBindings.elements) {
-                            if (!el.isTypeOnly) {
-                                addImp(el.name.text, (el.propertyName ?? el.name).text, false)
-                            }
-                        }
-                    }
-                }
-            }
-            continue
-        }
-
-        if (ts.isExportDeclaration(s) && s.moduleSpecifier && ts.isStringLiteral(s.moduleSpecifier)) {
-            const spec = s.moduleSpecifier.text
-            const isType = Boolean(
-                s.isTypeOnly
-                || (s.exportClause && ts.isNamedExports(s.exportClause)
-                    && s.exportClause.elements.length > 0
-                    && s.exportClause.elements.every(e => e.isTypeOnly)),
-            )
-            pushRawEdge(spec, isType ? 'type' : 'reexport', s)
-            if (!isType) {
-                if (!s.exportClause) {
-                    rawStarReexportSpecs.push(spec)
-                }
-                else if (ts.isNamedExports(s.exportClause)) {
-                    for (const el of s.exportClause.elements) {
-                        if (!el.isTypeOnly) {
-                            rawReexports.push({
-                                exportName: el.name.text,
-                                spec,
-                                origName: (el.propertyName ?? el.name).text,
-                            })
-                        }
-                    }
-                }
-            }
-            continue
-        }
-
-        if (ts.isExportAssignment(s)) {
-            registerSym('default', 'default', false, true, s.expression)
-            continue
-        }
-
-        const mods = ts.canHaveModifiers(s) ? ts.getModifiers(s) : undefined
-        const exported = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
-        const isDefault = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword))
-
-        if (ts.isFunctionDeclaration(s)) {
-            const pc = s.parameters.length
-            if (s.name) registerSym(s.name.text, 'fn', false, exported, s, pc)
-            if (isDefault) registerSym('default', 'fn', false, true, s, pc)
-        }
-        else if (ts.isClassDeclaration(s)) {
-            if (s.name) registerSym(s.name.text, 'class', false, exported, s)
-            if (isDefault) registerSym('default', 'class', false, true, s)
-        }
-        else if (ts.isVariableStatement(s)) {
-            const isLet = (s.declarationList.flags & ts.NodeFlags.Const) === 0
-            for (const d of s.declarationList.declarations) {
-                if (!ts.isIdentifier(d.name)) continue
-                const init = d.initializer
-                const isFn = Boolean(init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)))
-                const mutable = isLet || isMutableContainerInit(init)
-                const kind: SymbolKind = isFn ? 'fn' : mutable ? 'state' : 'const'
-                const pc = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))
-                    ? init.parameters.length
-                    : undefined
-                registerSym(d.name.text, kind, mutable, exported, d, pc)
+    else if (ts.isNamedImports(c.namedBindings)) {
+        for (const el of c.namedBindings.elements) {
+            if (!el.isTypeOnly) {
+                addImp(el.name.text, (el.propertyName ?? el.name).text, false)
             }
         }
     }
+}
 
-    // Walk full AST for dynamic imports, function cognitive complexity, and stateful containers
+function extractReexportStatementFacts(
+    s: ts.ExportDeclaration,
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+    rawEdges: RawEdge[],
+    rawReexports: RawReexportSpec[],
+    rawStarReexportSpecs: string[],
+): void {
+    if (!s.moduleSpecifier || !ts.isStringLiteral(s.moduleSpecifier)) return
+    const spec = s.moduleSpecifier.text
+    const isType = Boolean(
+        s.isTypeOnly
+        || (s.exportClause && ts.isNamedExports(s.exportClause)
+            && s.exportClause.elements.length > 0
+            && s.exportClause.elements.every(e => e.isTypeOnly)),
+    )
+    rawEdges.push({ spec, kind: isType ? 'type' : 'reexport', line: lineOf(s.getStart(sf)) })
+    if (isType) return
+
+    if (!s.exportClause) {
+        rawStarReexportSpecs.push(spec)
+    }
+    else if (ts.isNamedExports(s.exportClause)) {
+        for (const el of s.exportClause.elements) {
+            if (!el.isTypeOnly) {
+                rawReexports.push({
+                    exportName: el.name.text,
+                    spec,
+                    origName: (el.propertyName ?? el.name).text,
+                })
+            }
+        }
+    }
+}
+
+function extractTopLevelSymbolDecl(s: ts.Statement, registerSym: RegisterSymFn): void {
+    if (ts.isExportAssignment(s)) {
+        registerSym('default', 'default', false, true, s.expression)
+        return
+    }
+    const mods = ts.canHaveModifiers(s) ? ts.getModifiers(s) : undefined
+    const exported = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
+    const isDefault = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword))
+
+    if (ts.isFunctionDeclaration(s)) {
+        const pc = s.parameters.length
+        if (s.name) registerSym(s.name.text, 'fn', false, exported, s, pc)
+        if (isDefault) registerSym('default', 'fn', false, true, s, pc)
+        return
+    }
+    if (ts.isClassDeclaration(s)) {
+        if (s.name) registerSym(s.name.text, 'class', false, exported, s)
+        if (isDefault) registerSym('default', 'class', false, true, s)
+        return
+    }
+    if (!ts.isVariableStatement(s)) return
+
+    const isLet = (s.declarationList.flags & ts.NodeFlags.Const) === 0
+    for (const d of s.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name)) continue
+        const init = d.initializer
+        const isFn = Boolean(init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)))
+        const mutable = isLet || isMutableContainerInit(init)
+        const kind: SymbolKind = isFn ? 'fn' : mutable ? 'state' : 'const'
+        const pc = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))
+            ? init.parameters.length
+            : undefined
+        registerSym(d.name.text, kind, mutable, exported, d, pc)
+    }
+}
+
+function extractReturnedObjectLiteral(
+    fn: ts.ArrowFunction | ts.FunctionExpression,
+): ts.ObjectLiteralExpression | null {
+    let body: ts.ConciseBody = fn.body
+    if (ts.isParenthesizedExpression(body)) body = body.expression
+    if (ts.isObjectLiteralExpression(body)) return body
+    if (!ts.isBlock(body)) return null
+
+    for (const st of body.statements) {
+        if (!ts.isReturnStatement(st) || !st.expression) continue
+        let e = st.expression
+        if (ts.isParenthesizedExpression(e)) e = e.expression
+        if (ts.isObjectLiteralExpression(e)) return e
+    }
+    return null
+}
+
+function analyzeCallStoreVarDecl(
+    n: ts.VariableDeclaration,
+    rel: string,
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+    containers: ContainerCohesion[],
+    containerWriters: SharedStateWriters[],
+): void {
+    if (!ts.isIdentifier(n.name) || !n.initializer || !ts.isCallExpression(n.initializer)) return
+    for (const arg of n.initializer.arguments) {
+        if (!ts.isArrowFunction(arg) && !ts.isFunctionExpression(arg)) continue
+        const obj = extractReturnedObjectLiteral(arg)
+        if (obj) {
+            analyzeObjectContainer(rel, sf, n.name.text, lineOf(n.getStart(sf)), obj, containers, containerWriters)
+        }
+    }
+}
+
+function collectFileAstFacts(
+    rel: string,
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+    rawEdges: RawEdge[],
+    containers: ContainerCohesion[],
+    containerWriters: SharedStateWriters[],
+    fileSpans: MemberSpan[],
+    storeInsights: StoreStateInsight[],
+    localMethodCallSites: Map<string, MethodCallSite[]>,
+    localMemberFieldAccess: Map<string, { writes: AccessSite[], reads: AccessSite[] }>,
+): FunctionComplexity[] {
     const fileComplexities: FunctionComplexity[] = []
     const fnNodeToEntry = new Map<ts.Node, FunctionComplexity>()
     const controlSitesByKey = new Map<string, number>()
+
     const walkAll = (n: ts.Node) => {
         if (
             ts.isCallExpression(n)
@@ -1157,7 +1183,7 @@ export function extractSingleFileFacts(rel: string, text: string): SingleFileFac
             && n.arguments.length > 0
             && ts.isStringLiteral(n.arguments[0])
         ) {
-            pushRawEdge(n.arguments[0].text, 'dynamic', n)
+            rawEdges.push({ spec: n.arguments[0].text, kind: 'dynamic', line: lineOf(n.getStart(sf)) })
         }
         if (isFnBoundary(n)) {
             const fnName = nameOfFn(n)
@@ -1194,32 +1220,8 @@ export function extractSingleFileFacts(rel: string, text: string): SingleFileFac
                 localMemberFieldAccess,
             )
         }
-        else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isCallExpression(n.initializer)) {
-            for (const arg of n.initializer.arguments) {
-                if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) {
-                    let body: ts.ConciseBody = arg.body
-                    if (ts.isParenthesizedExpression(body)) body = body.expression
-                    let obj: ts.ObjectLiteralExpression | null = null
-                    if (ts.isObjectLiteralExpression(body)) {
-                        obj = body
-                    }
-                    else if (ts.isBlock(body)) {
-                        for (const st of body.statements) {
-                            if (ts.isReturnStatement(st) && st.expression) {
-                                let e = st.expression
-                                if (ts.isParenthesizedExpression(e)) e = e.expression
-                                if (ts.isObjectLiteralExpression(e)) {
-                                    obj = e
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    if (obj) {
-                        analyzeObjectContainer(rel, sf, n.name.text, lineOf(n.getStart(sf)), obj, containers, containerWriters)
-                    }
-                }
-            }
+        else if (ts.isVariableDeclaration(n)) {
+            analyzeCallStoreVarDecl(n, rel, sf, lineOf, containers, containerWriters)
         }
         ts.forEachChild(n, walkAll)
     }
@@ -1232,8 +1234,20 @@ export function extractSingleFileFacts(rel: string, text: string): SingleFileFac
             complexities.push(fc)
         }
     }
+    return complexities
+}
 
-    // Extract symbol-body references purely within this file (no cross-file state needed)
+function collectSymbolBodyRefs(
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+    symsMap: ReadonlyMap<string, { node: ts.Node, meta: SymbolNode }>,
+    rawImportsByLocal: ReadonlyMap<string, RawImportSpec>,
+): {
+    localRefs: RawLocalRefTuple[]
+    importRefs: RawImportRefTuple[]
+    nsRefs: RawNsRefTuple[]
+    propRefs: RawPropRefTuple[]
+} {
     const localRefs: RawLocalRefTuple[] = []
     const importRefs: RawImportRefTuple[] = []
     const nsRefs: RawNsRefTuple[] = []
@@ -1280,6 +1294,72 @@ export function extractSingleFileFacts(rel: string, text: string): SingleFileFac
         walkSym(node)
     }
 
+    return { localRefs, importRefs, nsRefs, propRefs }
+}
+
+export function extractSingleFileFacts(rel: string, text: string): SingleFileFacts {
+    const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true)
+    const nonLogicSpans = collectNonLogicSpans(sf)
+    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+
+    const rawEdges: RawEdge[] = []
+    const rawImports: RawImportSpec[] = []
+    const rawImportsByLocal = new Map<string, RawImportSpec>()
+    const anyImportSpecsSet = new Set<string>()
+    const rawReexports: RawReexportSpec[] = []
+    const rawStarReexportSpecs: string[] = []
+    const symsMap = new Map<string, { node: ts.Node, meta: SymbolNode }>()
+    const fileSpans: MemberSpan[] = []
+    const containers: ContainerCohesion[] = []
+    const containerWriters: SharedStateWriters[] = []
+    const localMethodCallSites = new Map<string, MethodCallSite[]>()
+    const localMemberFieldAccess = new Map<string, { writes: AccessSite[], reads: AccessSite[] }>()
+    const storeInsights: StoreStateInsight[] = []
+
+    const registerSym: RegisterSymFn = (name, kind, mutable, exported, node, paramCount) => {
+        const meta: SymbolNode = {
+            id: `${rel}::${name}`,
+            file: rel,
+            name,
+            kind,
+            mutable,
+            exported,
+            line: lineOf(node.getStart(sf)),
+            endLine: lineOf(node.getEnd()),
+            ...(paramCount !== undefined ? { paramCount } : {}),
+        }
+        symsMap.set(name, { node, meta })
+    }
+
+    for (const s of sf.statements) {
+        if (ts.isImportDeclaration(s)) {
+            extractImportStatementFacts(s, sf, lineOf, rawEdges, rawImports, rawImportsByLocal, anyImportSpecsSet)
+        }
+        else if (ts.isExportDeclaration(s) && s.moduleSpecifier) {
+            extractReexportStatementFacts(s, sf, lineOf, rawEdges, rawReexports, rawStarReexportSpecs)
+        }
+        else {
+            extractTopLevelSymbolDecl(s, registerSym)
+        }
+    }
+
+    // Walk full AST for dynamic imports, function cognitive complexity, and stateful containers
+    const complexities = collectFileAstFacts(
+        rel,
+        sf,
+        lineOf,
+        rawEdges,
+        containers,
+        containerWriters,
+        fileSpans,
+        storeInsights,
+        localMethodCallSites,
+        localMemberFieldAccess,
+    )
+
+    // Extract symbol-body references purely within this file (no cross-file state needed)
+    const { localRefs, importRefs, nsRefs, propRefs } = collectSymbolBodyRefs(sf, lineOf, symsMap, rawImportsByLocal)
+
     const reactFacts = extractReactFileFacts(rel, sf)
     const reactGraphFacts = extractReactGraphFileFacts(rel, sf)
     const frontendFacts = extractFrontendFileFacts(rel, sf)
@@ -1311,6 +1391,437 @@ export function extractSingleFileFacts(rel: string, text: string): SingleFileFac
     }
 }
 
+interface ResolvedFileState {
+    rel: string
+    facts: SingleFileFacts
+    symsByName: Map<string, SymbolNode>
+    imports: Map<string, ImportBinding>
+    externalImports: Set<string>
+}
+
+interface ClassMethodIndexEntry {
+    file: string
+    fullName: string
+    key: string
+}
+
+interface GraphLocalFactsAccumulator {
+    nonLogicSpans: Map<string, SkipSpan[]>
+    functionComplexities: FunctionComplexity[]
+    containers: ContainerCohesion[]
+    sharedStateWriters: SharedStateWriters[]
+    memberSpans: Map<string, MemberSpan[]>
+    methodCallSites: Map<string, MethodCallSite[]>
+    memberFieldAccess: Map<string, { writes: AccessSite[], reads: AccessSite[] }>
+    storeInsights: StoreStateInsight[]
+}
+
+function loadOrExtractFileFacts(
+    rel: string,
+    text: string,
+    diskCache: ReadonlyMap<string, { hash: string, facts: SingleFileFacts }> | null,
+    nextCache: Map<string, { hash: string, facts: SingleFileFacts }> | null,
+): { facts: SingleFileFacts, dirty: boolean } {
+    if (!diskCache || !nextCache) {
+        return { facts: extractSingleFileFacts(rel, text), dirty: false }
+    }
+    const hash = hashContent(text)
+    const hit = diskCache.get(rel)
+    if (hit && hit.hash === hash) {
+        nextCache.set(rel, { hash, facts: hit.facts })
+        return { facts: hit.facts, dirty: false }
+    }
+    const facts = extractSingleFileFacts(rel, text)
+    nextCache.set(rel, { hash, facts })
+    return { facts, dirty: true }
+}
+
+function mergeFileLocalFacts(rel: string, facts: SingleFileFacts, acc: GraphLocalFactsAccumulator): void {
+    acc.nonLogicSpans.set(rel, facts.nonLogicSpans)
+    for (const fc of facts.complexities) acc.functionComplexities.push(fc)
+    for (const c of facts.containers) acc.containers.push(c)
+    for (const cw of facts.containerWriters) acc.sharedStateWriters.push(cw)
+    if (facts.memberSpans.length > 0) acc.memberSpans.set(rel, facts.memberSpans)
+    for (const [k, sites] of facts.thisMethodCallSites) {
+        const list = acc.methodCallSites.get(k) ?? []
+        for (const s of sites) list.push(s)
+        acc.methodCallSites.set(k, list)
+    }
+    for (const [k, access] of facts.memberFieldAccess) {
+        acc.memberFieldAccess.set(k, access)
+    }
+    for (const si of facts.storeInsights) acc.storeInsights.push(si)
+}
+
+function resolveRawFileEdges(
+    rel: string,
+    rawEdges: readonly RawEdge[],
+    resolve: (fromFile: string, spec: string) => string | null,
+    trackedExternal: ReadonlySet<string> | undefined,
+    fileEdges: DepEdge[],
+): void {
+    for (const e of rawEdges) {
+        const resolved = resolve(rel, e.spec)
+        if (resolved) {
+            fileEdges.push({ from: rel, to: resolved, spec: e.spec, kind: e.kind, line: e.line })
+            continue
+        }
+        if (!trackedExternal || trackedExternal.size === 0) continue
+        for (const pkg of trackedExternal) {
+            if (matchesExternalPackage(e.spec, pkg)) {
+                fileEdges.push({ from: rel, to: e.spec, spec: e.spec, kind: e.kind, line: e.line, external: true })
+                break
+            }
+        }
+    }
+}
+
+function recordImportedTargetSymbols(
+    rel: string,
+    importedSymsByTarget: ReadonlyMap<string, Set<string>>,
+    fileImportSymbols: Map<string, Map<string, string[]>>,
+    callerImports: Map<string, Map<string, Set<string>>>,
+): void {
+    for (const [target, importedSyms] of importedSymsByTarget) {
+        let byTarget = fileImportSymbols.get(rel)
+        if (!byTarget) {
+            byTarget = new Map()
+            fileImportSymbols.set(rel, byTarget)
+        }
+        const merged = new Set([...(byTarget.get(target) ?? []), ...importedSyms])
+        byTarget.set(target, [...merged].sort())
+
+        let m = callerImports.get(target)
+        if (!m) {
+            m = new Map()
+            callerImports.set(target, m)
+        }
+        const existing = m.get(rel)
+        if (existing) {
+            for (const sym of importedSyms) existing.add(sym)
+        }
+        else {
+            m.set(rel, new Set(importedSyms))
+        }
+    }
+}
+
+function resolveFileImportsAndReexports(
+    rel: string,
+    facts: SingleFileFacts,
+    resolve: (fromFile: string, spec: string) => string | null,
+    fileImportsAny: Map<string, Set<string>>,
+    fileImportSymbols: Map<string, Map<string, string[]>>,
+    callerImports: Map<string, Map<string, Set<string>>>,
+    reexports: Map<string, Map<string, { target: string, origName: string }>>,
+    starReexports: Map<string, string[]>,
+): { imports: Map<string, ImportBinding>, externalImports: Set<string> } {
+    for (const spec of facts.anyImportSpecs) {
+        const target = resolve(rel, spec)
+        if (!target) continue
+        let anySet = fileImportsAny.get(rel)
+        if (!anySet) {
+            anySet = new Set()
+            fileImportsAny.set(rel, anySet)
+        }
+        anySet.add(target)
+    }
+
+    const imports = new Map<string, ImportBinding>()
+    const externalImports = new Set<string>()
+    const importedSymsByTarget = new Map<string, Set<string>>()
+    for (const ri of facts.rawImports) {
+        const target = resolve(rel, ri.spec)
+        if (!target) {
+            externalImports.add(ri.localName)
+            continue
+        }
+        imports.set(ri.localName, {
+            target,
+            importedName: ri.importedName,
+            isNamespace: ri.isNamespace,
+        })
+        if (target !== rel) {
+            let set = importedSymsByTarget.get(target)
+            if (!set) {
+                set = new Set()
+                importedSymsByTarget.set(target, set)
+            }
+            set.add(ri.importedName)
+        }
+    }
+    recordImportedTargetSymbols(rel, importedSymsByTarget, fileImportSymbols, callerImports)
+
+    const rex = new Map<string, { target: string, origName: string }>()
+    for (const rr of facts.rawReexports) {
+        const target = resolve(rel, rr.spec)
+        if (target) rex.set(rr.exportName, { target, origName: rr.origName })
+    }
+    const stars: string[] = []
+    for (const spec of facts.rawStarReexportSpecs) {
+        const target = resolve(rel, spec)
+        if (target) stars.push(target)
+    }
+    reexports.set(rel, rex)
+    starReexports.set(rel, stars)
+
+    return { imports, externalImports }
+}
+
+function createSymbolResolver(
+    symbols: ReadonlyMap<string, SymbolNode>,
+    reexports: ReadonlyMap<string, ReadonlyMap<string, { target: string, origName: string }>>,
+    starReexports: ReadonlyMap<string, readonly string[]>,
+): (file: string, symName: string, seen?: Set<string>) => string | null {
+    const resolveSymbol = (file: string, symName: string, seen = new Set<string>()): string | null => {
+        const key = `${file}::${symName}`
+        if (seen.has(key)) return null
+        seen.add(key)
+        if (symbols.has(key)) return key
+        const rex = reexports.get(file)?.get(symName)
+        if (rex) return resolveSymbol(rex.target, rex.origName, seen)
+        for (const st of starReexports.get(file) ?? []) {
+            const hit = resolveSymbol(st, symName, seen)
+            if (hit) return hit
+        }
+        return null
+    }
+    return resolveSymbol
+}
+
+function indexClassMethodsByName(
+    memberSpans: ReadonlyMap<string, MemberSpan[]>,
+): Map<string, ClassMethodIndexEntry[]> {
+    const classMethodsByName = new Map<string, ClassMethodIndexEntry[]>()
+    for (const [f, spans] of memberSpans) {
+        for (const sp of spans) {
+            if (sp.kind === 'field') continue
+            const shortName = sp.name.slice(sp.container.length + 1)
+            const list = classMethodsByName.get(shortName) ?? []
+            list.push({ file: f, fullName: sp.name, key: `${f}::${sp.name}` })
+            classMethodsByName.set(shortName, list)
+        }
+    }
+    return classMethodsByName
+}
+
+function resolvePropMethodCalls(
+    rel: string,
+    propRefs: readonly RawPropRefTuple[],
+    imports: ReadonlyMap<string, ImportBinding>,
+    externalImports: ReadonlySet<string>,
+    importedTargets: ReadonlySet<string>,
+    classMethodsByName: ReadonlyMap<string, ClassMethodIndexEntry[]>,
+    methodCallSites: Map<string, MethodCallSite[]>,
+): void {
+    const pushCall = (key: string, site: MethodCallSite) => {
+        let list = methodCallSites.get(key)
+        if (!list) {
+            list = []
+            methodCallSites.set(key, list)
+        }
+        list.push(site)
+    }
+
+    for (const [callerLabel, propName, recvIdent, ln, isCallNum] of propRefs) {
+        if (recvIdent !== null && externalImports.has(recvIdent)) continue
+        const candidates = classMethodsByName.get(propName)
+        if (!candidates) continue
+        const recvLocalImp = recvIdent !== null ? imports.get(recvIdent) : undefined
+        const isCall = isCallNum === 1
+        for (const cand of candidates) {
+            if (cand.file === rel && cand.fullName === callerLabel) continue
+            if (recvLocalImp && recvLocalImp.target !== cand.file) continue
+            if (cand.file === rel || importedTargets.has(cand.file)) {
+                pushCall(cand.key, { file: rel, caller: callerLabel, line: ln, via: 'import' })
+            }
+            else if (isCall && candidates.length === 1 && !GENERIC_METHOD_NAMES.has(propName)) {
+                pushCall(cand.key, { file: rel, caller: callerLabel, line: ln, via: 'prop' })
+            }
+        }
+    }
+}
+
+function linkResolvedFileSymbols(
+    rf: ResolvedFileState,
+    importedTargets: ReadonlySet<string>,
+    resolveSymbol: (file: string, symName: string) => string | null,
+    classMethodsByName: ReadonlyMap<string, ClassMethodIndexEntry[]>,
+    methodCallSites: Map<string, MethodCallSite[]>,
+    linkSym: (fromId: string, toId: string, line: number) => void,
+    stateAccess: Map<string, { writers: AccessSite[], readers: AccessSite[] }>,
+    sharedStateWriters: SharedStateWriters[],
+): void {
+    const { rel, facts, symsByName, imports, externalImports } = rf
+    const moduleStateWriters = new Map<string, Set<string>>()
+    const moduleWriterLines = new Map<string, Map<string, number[]>>()
+    const moduleReaderLines = new Map<string, Map<string, number[]>>()
+    for (const [name, meta] of symsByName) {
+        if (meta.mutable) moduleStateWriters.set(name, new Set())
+    }
+
+    for (const [fromSym, nsIdent, propName, ln] of facts.nsRefs) {
+        const imp = imports.get(nsIdent)
+        if (imp?.isNamespace) {
+            const toId = resolveSymbol(imp.target, propName)
+            if (toId) linkSym(`${rel}::${fromSym}`, toId, ln)
+        }
+    }
+
+    resolvePropMethodCalls(
+        rel,
+        facts.propRefs,
+        imports,
+        externalImports,
+        importedTargets,
+        classMethodsByName,
+        methodCallSites,
+    )
+
+    for (const [fromSym, targetSym, ln, isWriteNum] of facts.localRefs) {
+        linkSym(`${rel}::${fromSym}`, `${rel}::${targetSym}`, ln)
+        if (!moduleStateWriters.has(targetSym)) continue
+        if (isWriteNum === 1) {
+            moduleStateWriters.get(targetSym)!.add(fromSym)
+            recordAccessLine(moduleWriterLines, targetSym, fromSym, ln)
+        }
+        else {
+            recordAccessLine(moduleReaderLines, targetSym, fromSym, ln)
+        }
+    }
+
+    for (const [fromSym, localIdent, ln] of facts.importRefs) {
+        const imp = imports.get(localIdent)
+        if (imp && !imp.isNamespace) {
+            const toId = resolveSymbol(imp.target, imp.importedName)
+            if (toId) linkSym(`${rel}::${fromSym}`, toId, ln)
+        }
+    }
+
+    for (const [stateName, writers] of moduleStateWriters) {
+        const writerSites = toAccessSites(moduleWriterLines.get(stateName))
+        const readers = toAccessSites(moduleReaderLines.get(stateName))
+        stateAccess.set(`${rel}::${stateName}`, { writers: writerSites, readers })
+        if (writers.size >= 2) {
+            sharedStateWriters.push({
+                file: rel,
+                scope: 'module',
+                stateName,
+                line: symsByName.get(stateName)!.line,
+                writers: [...writers].sort(),
+                writerSites,
+                readers,
+            })
+        }
+    }
+}
+
+function buildExportCooccurrenceGraph(
+    callers: ReadonlyMap<string, ReadonlySet<string>>,
+): { expAdj: Map<string, Set<string>>, expCallers: Map<string, Set<string>> } {
+    const expAdj = new Map<string, Set<string>>()
+    const expCallers = new Map<string, Set<string>>()
+    for (const [callerFile, syms] of callers) {
+        if (syms.has('*')) continue
+        const arr = [...syms]
+        for (const s of arr) {
+            if (!expAdj.has(s)) expAdj.set(s, new Set())
+            if (!expCallers.has(s)) expCallers.set(s, new Set())
+            expCallers.get(s)!.add(callerFile)
+        }
+        for (let i = 0; i < arr.length; i++) {
+            for (let j = i + 1; j < arr.length; j++) {
+                expAdj.get(arr[i])!.add(arr[j])
+                expAdj.get(arr[j])!.add(arr[i])
+            }
+        }
+    }
+    return { expAdj, expCallers }
+}
+
+function findExportCallerClusters(
+    expAdj: ReadonlyMap<string, ReadonlySet<string>>,
+    expCallers: ReadonlyMap<string, ReadonlySet<string>>,
+): { exports: string[], callers: string[] }[] {
+    const seen = new Set<string>()
+    const clusters: { exports: string[], callers: string[] }[] = []
+    for (const exp of [...expAdj.keys()].sort()) {
+        if (seen.has(exp)) continue
+        const compExps: string[] = []
+        const compCallers = new Set<string>()
+        const q = [exp]
+        seen.add(exp)
+        while (q.length) {
+            const cur = q.shift()!
+            compExps.push(cur)
+            for (const c of expCallers.get(cur) ?? []) compCallers.add(c)
+            for (const nb of expAdj.get(cur) ?? []) {
+                if (!seen.has(nb)) {
+                    seen.add(nb)
+                    q.push(nb)
+                }
+            }
+        }
+        clusters.push({ exports: compExps.sort(), callers: [...compCallers].sort() })
+    }
+    return clusters
+}
+
+function computeExportCallerSplits(
+    callerImports: ReadonlyMap<string, ReadonlyMap<string, ReadonlySet<string>>>,
+): ExportCallerCluster[] {
+    const exportCallerSplits: ExportCallerCluster[] = []
+    for (const [targetFile, callers] of callerImports) {
+        if (callers.size < 2) continue
+        const { expAdj, expCallers } = buildExportCooccurrenceGraph(callers)
+        const clusters = findExportCallerClusters(expAdj, expCallers)
+        if (clusters.length >= 2) {
+            exportCallerSplits.push({
+                file: targetFile,
+                clusterCount: clusters.length,
+                clusters: clusters.sort((a, b) => b.callers.length - a.callers.length || a.exports[0].localeCompare(b.exports[0])),
+            })
+        }
+    }
+    return exportCallerSplits
+}
+
+function collectImportTargetFlags(
+    fileEdges: readonly DepEdge[],
+    fileImportSymbols: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>,
+): {
+    dynamicTargets: Set<string>
+    namespaceTargets: Set<string>
+    reexportedTargets: Set<string>
+    staticValueImports: Map<string, string[]>
+} {
+    const dynamicTargets = new Set<string>()
+    const namespaceTargets = new Set<string>()
+    const reexportedTargets = new Set<string>()
+    const staticValueImports = new Map<string, string[]>()
+
+    for (const e of fileEdges) {
+        if (e.external) continue
+        if (e.kind === 'dynamic') dynamicTargets.add(e.to)
+        if (e.kind === 'reexport') reexportedTargets.add(e.to)
+        if (e.kind === 'value' || e.kind === 'reexport') {
+            let list = staticValueImports.get(e.from)
+            if (!list) {
+                list = []
+                staticValueImports.set(e.from, list)
+            }
+            list.push(e.to)
+        }
+    }
+    for (const [, byTarget] of fileImportSymbols) {
+        for (const [target, syms] of byTarget) {
+            if (syms.includes('*')) namespaceTargets.add(target)
+        }
+    }
+
+    return { dynamicTargets, namespaceTargets, reexportedTargets, staticValueImports }
+}
+
 export function buildFunctionStateGraph(
     sources: ReadonlyMap<string, string>,
     opts: BuildGraphOptions = {},
@@ -1328,148 +1839,40 @@ export function buildFunctionStateGraph(
     const symbols = new Map<string, SymbolNode>()
     const callerImports = new Map<string, Map<string, Set<string>>>()
 
-    const functionComplexities: FunctionComplexity[] = []
-    const sharedStateWriters: SharedStateWriters[] = []
-    const containers: ContainerCohesion[] = []
-    const memberSpans = new Map<string, MemberSpan[]>()
-    const methodCallSites = new Map<string, MethodCallSite[]>()
-    const memberFieldAccess = new Map<string, { writes: AccessSite[], reads: AccessSite[] }>()
-    const storeInsights: StoreStateInsight[] = []
-    const nonLogicSpans = new Map<string, SkipSpan[]>()
+    const localAcc: GraphLocalFactsAccumulator = {
+        nonLogicSpans: new Map(),
+        functionComplexities: [],
+        containers: [],
+        sharedStateWriters: [],
+        memberSpans: new Map(),
+        methodCallSites: new Map(),
+        memberFieldAccess: new Map(),
+        storeInsights: [],
+    }
 
     const diskCache = opts.cacheRoot ? loadParseCache<SingleFileFacts>(opts.cacheRoot) : null
     const nextCache = opts.cacheRoot ? new Map<string, { hash: string, facts: SingleFileFacts }>() : null
     let cacheDirty = false
 
-    interface ResolvedFileState {
-        rel: string
-        facts: SingleFileFacts
-        symsByName: Map<string, SymbolNode>
-        imports: Map<string, ImportBinding>
-        externalImports: Set<string>
-    }
     const resolvedFiles: ResolvedFileState[] = []
 
     // Pass 1: obtain per-file facts (from content-hash cache or fresh TS AST parse) & resolve file-level edges
     for (const rel of files) {
-        const text = sources.get(rel)!
-        let facts: SingleFileFacts
-        if (diskCache && nextCache) {
-            const hash = hashContent(text)
-            const hit = diskCache.get(rel)
-            if (hit && hit.hash === hash) {
-                facts = hit.facts
-            }
-            else {
-                facts = extractSingleFileFacts(rel, text)
-                cacheDirty = true
-            }
-            nextCache.set(rel, { hash, facts })
-        }
-        else {
-            facts = extractSingleFileFacts(rel, text)
-        }
+        const { facts, dirty } = loadOrExtractFileFacts(rel, sources.get(rel)!, diskCache, nextCache)
+        if (dirty) cacheDirty = true
 
-        nonLogicSpans.set(rel, facts.nonLogicSpans)
-        for (const fc of facts.complexities) functionComplexities.push(fc)
-        for (const c of facts.containers) containers.push(c)
-        for (const cw of facts.containerWriters) sharedStateWriters.push(cw)
-        if (facts.memberSpans.length > 0) memberSpans.set(rel, facts.memberSpans)
-        for (const [k, sites] of facts.thisMethodCallSites) {
-            const list = methodCallSites.get(k) ?? []
-            for (const s of sites) list.push(s)
-            methodCallSites.set(k, list)
-        }
-        for (const [k, acc] of facts.memberFieldAccess) {
-            memberFieldAccess.set(k, acc)
-        }
-        for (const si of facts.storeInsights) storeInsights.push(si)
-
-        for (const e of facts.rawEdges) {
-            const resolved = resolve(rel, e.spec)
-            if (resolved) {
-                fileEdges.push({ from: rel, to: resolved, spec: e.spec, kind: e.kind, line: e.line })
-            }
-            else if (trackedExternal && trackedExternal.size > 0) {
-                for (const pkg of trackedExternal) {
-                    if (matchesExternalPackage(e.spec, pkg)) {
-                        fileEdges.push({ from: rel, to: e.spec, spec: e.spec, kind: e.kind, line: e.line, external: true })
-                        break
-                    }
-                }
-            }
-        }
-
-        for (const spec of facts.anyImportSpecs) {
-            const target = resolve(rel, spec)
-            if (target) {
-                let anySet = fileImportsAny.get(rel)
-                if (!anySet) {
-                    anySet = new Set()
-                    fileImportsAny.set(rel, anySet)
-                }
-                anySet.add(target)
-            }
-        }
-
-        const imports = new Map<string, ImportBinding>()
-        const externalImports = new Set<string>()
-        const importedSymsByTarget = new Map<string, Set<string>>()
-        for (const ri of facts.rawImports) {
-            const target = resolve(rel, ri.spec)
-            if (!target) {
-                externalImports.add(ri.localName)
-                continue
-            }
-            imports.set(ri.localName, {
-                target,
-                importedName: ri.importedName,
-                isNamespace: ri.isNamespace,
-            })
-            if (target !== rel) {
-                let set = importedSymsByTarget.get(target)
-                if (!set) {
-                    set = new Set()
-                    importedSymsByTarget.set(target, set)
-                }
-                set.add(ri.importedName)
-            }
-        }
-        for (const [target, importedSyms] of importedSymsByTarget) {
-            let byTarget = fileImportSymbols.get(rel)
-            if (!byTarget) {
-                byTarget = new Map()
-                fileImportSymbols.set(rel, byTarget)
-            }
-            const merged = new Set([...(byTarget.get(target) ?? []), ...importedSyms])
-            byTarget.set(target, [...merged].sort())
-
-            let m = callerImports.get(target)
-            if (!m) {
-                m = new Map()
-                callerImports.set(target, m)
-            }
-            const existing = m.get(rel)
-            if (existing) {
-                for (const sym of importedSyms) existing.add(sym)
-            }
-            else {
-                m.set(rel, new Set(importedSyms))
-            }
-        }
-
-        const rex = new Map<string, { target: string, origName: string }>()
-        for (const rr of facts.rawReexports) {
-            const target = resolve(rel, rr.spec)
-            if (target) rex.set(rr.exportName, { target, origName: rr.origName })
-        }
-        const stars: string[] = []
-        for (const spec of facts.rawStarReexportSpecs) {
-            const target = resolve(rel, spec)
-            if (target) stars.push(target)
-        }
-        reexports.set(rel, rex)
-        starReexports.set(rel, stars)
+        mergeFileLocalFacts(rel, facts, localAcc)
+        resolveRawFileEdges(rel, facts.rawEdges, resolve, trackedExternal, fileEdges)
+        const { imports, externalImports } = resolveFileImportsAndReexports(
+            rel,
+            facts,
+            resolve,
+            fileImportsAny,
+            fileImportSymbols,
+            callerImports,
+            reexports,
+            starReexports,
+        )
 
         const symsByName = new Map<string, SymbolNode>()
         for (const meta of facts.syms) {
@@ -1485,40 +1888,8 @@ export function buildFunctionStateGraph(
     }
 
     // Resolve re-export chains (file, symName) -> canonical `${targetFile}::${symName}`
-    const resolveSymbol = (file: string, symName: string, seen = new Set<string>()): string | null => {
-        const key = `${file}::${symName}`
-        if (seen.has(key)) return null
-        seen.add(key)
-        if (symbols.has(key)) return key
-        const rex = reexports.get(file)?.get(symName)
-        if (rex) return resolveSymbol(rex.target, rex.origName, seen)
-        for (const st of starReexports.get(file) ?? []) {
-            const hit = resolveSymbol(st, symName, seen)
-            if (hit) return hit
-        }
-        return null
-    }
-
-    // Build global class-method lookup for cross-file `.method()` caller attribution
-    const classMethodsByName = new Map<string, { file: string, fullName: string, key: string }[]>()
-    for (const [f, spans] of memberSpans) {
-        for (const sp of spans) {
-            if (sp.kind === 'field') continue
-            const shortName = sp.name.slice(sp.container.length + 1)
-            const list = classMethodsByName.get(shortName) ?? []
-            list.push({ file: f, fullName: sp.name, key: `${f}::${sp.name}` })
-            classMethodsByName.set(shortName, list)
-        }
-    }
-
-    const pushCrossMethodCall = (key: string, site: MethodCallSite) => {
-        let list = methodCallSites.get(key)
-        if (!list) {
-            list = []
-            methodCallSites.set(key, list)
-        }
-        list.push(site)
-    }
+    const resolveSymbol = createSymbolResolver(symbols, reexports, starReexports)
+    const classMethodsByName = indexClassMethodsByName(localAcc.memberSpans)
 
     // Pass 2: build whole-repo directed symbol graph + module-level mutable state writers/readers + method callers
     const symAdj = new Map<string, Set<string>>()
@@ -1537,145 +1908,28 @@ export function buildFunctionStateGraph(
         recordAccessLine(symCallSites, fromId, toId, line)
     }
 
-    for (const { rel, facts, symsByName, imports, externalImports } of resolvedFiles) {
-        const importedTargets = fileImportsAny.get(rel) ?? new Set<string>()
-        const moduleStateWriters = new Map<string, Set<string>>()
-        const moduleWriterLines = new Map<string, Map<string, number[]>>()
-        const moduleReaderLines = new Map<string, Map<string, number[]>>()
-        for (const [name, meta] of symsByName) {
-            if (meta.mutable) moduleStateWriters.set(name, new Set())
-        }
-
-        for (const [fromSym, nsIdent, propName, ln] of facts.nsRefs) {
-            const imp = imports.get(nsIdent)
-            if (imp?.isNamespace) {
-                const toId = resolveSymbol(imp.target, propName)
-                if (toId) linkSym(`${rel}::${fromSym}`, toId, ln)
-            }
-        }
-
-        for (const [callerLabel, propName, recvIdent, ln, isCallNum] of facts.propRefs) {
-            if (recvIdent !== null && externalImports.has(recvIdent)) continue
-            const candidates = classMethodsByName.get(propName)
-            if (!candidates) continue
-            const recvLocalImp = recvIdent !== null ? imports.get(recvIdent) : undefined
-            const isCall = isCallNum === 1
-            for (const cand of candidates) {
-                if (cand.file === rel && cand.fullName === callerLabel) continue
-                if (recvLocalImp && recvLocalImp.target !== cand.file) continue
-                if (cand.file === rel || importedTargets.has(cand.file)) {
-                    pushCrossMethodCall(cand.key, { file: rel, caller: callerLabel, line: ln, via: 'import' })
-                }
-                else if (isCall && candidates.length === 1 && !GENERIC_METHOD_NAMES.has(propName)) {
-                    pushCrossMethodCall(cand.key, { file: rel, caller: callerLabel, line: ln, via: 'prop' })
-                }
-            }
-        }
-
-        for (const [fromSym, targetSym, ln, isWriteNum] of facts.localRefs) {
-            linkSym(`${rel}::${fromSym}`, `${rel}::${targetSym}`, ln)
-            if (moduleStateWriters.has(targetSym)) {
-                if (isWriteNum === 1) {
-                    moduleStateWriters.get(targetSym)!.add(fromSym)
-                    recordAccessLine(moduleWriterLines, targetSym, fromSym, ln)
-                }
-                else {
-                    recordAccessLine(moduleReaderLines, targetSym, fromSym, ln)
-                }
-            }
-        }
-
-        for (const [fromSym, localIdent, ln] of facts.importRefs) {
-            const imp = imports.get(localIdent)
-            if (imp && !imp.isNamespace) {
-                const toId = resolveSymbol(imp.target, imp.importedName)
-                if (toId) linkSym(`${rel}::${fromSym}`, toId, ln)
-            }
-        }
-
-        for (const [stateName, writers] of moduleStateWriters) {
-            const writerSites = toAccessSites(moduleWriterLines.get(stateName))
-            const readers = toAccessSites(moduleReaderLines.get(stateName))
-            stateAccess.set(`${rel}::${stateName}`, { writers: writerSites, readers })
-            if (writers.size >= 2) {
-                sharedStateWriters.push({
-                    file: rel,
-                    scope: 'module',
-                    stateName,
-                    line: symsByName.get(stateName)!.line,
-                    writers: [...writers].sort(),
-                    writerSites,
-                    readers,
-                })
-            }
-        }
+    const emptyTargets: ReadonlySet<string> = new Set()
+    for (const rf of resolvedFiles) {
+        linkResolvedFileSymbols(
+            rf,
+            fileImportsAny.get(rf.rel) ?? emptyTargets,
+            resolveSymbol,
+            classMethodsByName,
+            localAcc.methodCallSites,
+            linkSym,
+            stateAccess,
+            localAcc.sharedStateWriters,
+        )
     }
 
     // Pass 3: External Caller ↔ Export bipartite cohesion (detects multi-API junk drawer files)
-    const exportCallerSplits: ExportCallerCluster[] = []
-    for (const [targetFile, callers] of callerImports) {
-        if (callers.size < 2) continue
-        const expAdj = new Map<string, Set<string>>()
-        const expCallers = new Map<string, Set<string>>()
-        for (const [callerFile, syms] of callers) {
-            if (syms.has('*')) continue
-            const arr = [...syms]
-            for (const s of arr) {
-                if (!expAdj.has(s)) expAdj.set(s, new Set())
-                if (!expCallers.has(s)) expCallers.set(s, new Set())
-                expCallers.get(s)!.add(callerFile)
-            }
-            for (let i = 0; i < arr.length; i++) {
-                for (let j = i + 1; j < arr.length; j++) {
-                    expAdj.get(arr[i])!.add(arr[j])
-                    expAdj.get(arr[j])!.add(arr[i])
-                }
-            }
-        }
-        const seen = new Set<string>()
-        const clusters: { exports: string[], callers: string[] }[] = []
-        for (const exp of [...expAdj.keys()].sort()) {
-            if (seen.has(exp)) continue
-            const compExps: string[] = []
-            const compCallers = new Set<string>()
-            const q = [exp]
-            seen.add(exp)
-            while (q.length) {
-                const cur = q.shift()!
-                compExps.push(cur)
-                for (const c of expCallers.get(cur) ?? []) compCallers.add(c)
-                for (const nb of expAdj.get(cur) ?? []) {
-                    if (!seen.has(nb)) {
-                        seen.add(nb)
-                        q.push(nb)
-                    }
-                }
-            }
-            clusters.push({ exports: compExps.sort(), callers: [...compCallers].sort() })
-        }
-        if (clusters.length >= 2) {
-            exportCallerSplits.push({
-                file: targetFile,
-                clusterCount: clusters.length,
-                clusters: clusters.sort((a, b) => b.callers.length - a.callers.length || a.exports[0].localeCompare(b.exports[0])),
-            })
-        }
-    }
+    const exportCallerSplits = computeExportCallerSplits(callerImports)
 
     // Pass 4: React component health (prop-drilling, thin-wrapper, unused-prop, unrendered) & call-contract assembly
-    const dynamicTargets = new Set<string>()
-    const namespaceTargets = new Set<string>()
-    const reexportedTargets = new Set<string>()
-    for (const e of fileEdges) {
-        if (e.external) continue
-        if (e.kind === 'dynamic') dynamicTargets.add(e.to)
-        if (e.kind === 'reexport') reexportedTargets.add(e.to)
-    }
-    for (const [, byTarget] of fileImportSymbols) {
-        for (const [target, syms] of byTarget) {
-            if (syms.includes('*')) namespaceTargets.add(target)
-        }
-    }
+    const { dynamicTargets, namespaceTargets, reexportedTargets, staticValueImports } = collectImportTargetFlags(
+        fileEdges,
+        fileImportSymbols,
+    )
 
     const resolveSymbolTarget = (file: string, symName: string): { file: string, name: string } | null => {
         const key = resolveSymbol(file, symName)
@@ -1701,16 +1955,6 @@ export function buildFunctionStateGraph(
         componentLcom4Limit: opts?.reactComponentLcom4Limit,
         stateWritersLimit: opts?.reactStateWritersLimit,
     })
-    const staticValueImports = new Map<string, string[]>()
-    for (const e of fileEdges) {
-        if (e.external || (e.kind !== 'value' && e.kind !== 'reexport')) continue
-        let list = staticValueImports.get(e.from)
-        if (!list) {
-            list = []
-            staticValueImports.set(e.from, list)
-        }
-        list.push(e.to)
-    }
     const frontend = analyzeFrontendRules({
         reactFiles: reactGraphInputs,
         frontendFiles: resolvedFiles.map(rf => ({ file: rf.rel, facts: rf.facts.frontendFacts })),
@@ -1736,16 +1980,16 @@ export function buildFunctionStateGraph(
         symAdj,
         symIn,
         symCallSites,
-        methodCallSites,
-        memberFieldAccess,
-        memberSpans,
+        methodCallSites: localAcc.methodCallSites,
+        memberFieldAccess: localAcc.memberFieldAccess,
+        memberSpans: localAcc.memberSpans,
         stateAccess,
-        storeInsights,
-        functionComplexities,
-        sharedStateWriters,
-        containers,
+        storeInsights: localAcc.storeInsights,
+        functionComplexities: localAcc.functionComplexities,
+        sharedStateWriters: localAcc.sharedStateWriters,
+        containers: localAcc.containers,
         exportCallerSplits,
-        nonLogicSpans,
+        nonLogicSpans: localAcc.nonLogicSpans,
         reactHealth,
         reactGraph,
         frontend,

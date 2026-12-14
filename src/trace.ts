@@ -116,6 +116,98 @@ function matchesPackage(spec: string, pkg: string): boolean {
     return spec === pkg || spec.startsWith(`${pkg}/`)
 }
 
+function isTypeOnlyImportClause(clause: ts.ImportClause | undefined): boolean {
+    if (!clause) return false
+    if (clause.isTypeOnly) return true
+    if (clause.name || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) return false
+    return clause.namedBindings.elements.length > 0 && clause.namedBindings.elements.every(e => e.isTypeOnly)
+}
+
+function collectImportClauseSymbols(clause: ts.ImportClause | undefined): string[] {
+    const syms: string[] = []
+    if (clause?.name) syms.push('default')
+    if (clause?.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings)) {
+            syms.push('*')
+        }
+        else if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+                syms.push((el.propertyName ?? el.name).text)
+            }
+        }
+    }
+    if (syms.length === 0) syms.push('<side-effect>')
+    return syms.sort()
+}
+
+function collectExportClauseSymbols(exportClause: ts.NamedExportBindings | undefined): string[] {
+    const syms: string[] = []
+    if (!exportClause) {
+        syms.push('*')
+    }
+    else if (ts.isNamedExports(exportClause)) {
+        for (const el of exportClause.elements) {
+            syms.push((el.propertyName ?? el.name).text)
+        }
+    }
+    return syms.sort()
+}
+
+function extractStatementDepSite(
+    stmt: ts.Statement,
+    rel: string,
+    sf: ts.SourceFile,
+    pkg: string,
+): DependencyImportSite | null {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && matchesPackage(stmt.moduleSpecifier.text, pkg)) {
+        const clause = stmt.importClause
+        return {
+            file: rel,
+            line: sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1,
+            spec: stmt.moduleSpecifier.text,
+            kind: isTypeOnlyImportClause(clause) ? 'type' : 'value',
+            symbols: collectImportClauseSymbols(clause),
+        }
+    }
+    if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier) && matchesPackage(stmt.moduleSpecifier.text, pkg)) {
+        return {
+            file: rel,
+            line: sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1,
+            spec: stmt.moduleSpecifier.text,
+            kind: stmt.isTypeOnly ? 'type' : 'reexport',
+            symbols: collectExportClauseSymbols(stmt.exportClause),
+        }
+    }
+    return null
+}
+
+function collectDynamicDepSites(
+    sf: ts.SourceFile,
+    rel: string,
+    pkg: string,
+    out: DependencyImportSite[],
+): void {
+    const walkDynamic = (n: ts.Node) => {
+        if (
+            ts.isCallExpression(n)
+            && n.expression.kind === ts.SyntaxKind.ImportKeyword
+            && n.arguments[0]
+            && ts.isStringLiteral(n.arguments[0])
+            && matchesPackage(n.arguments[0].text, pkg)
+        ) {
+            out.push({
+                file: rel,
+                line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1,
+                spec: n.arguments[0].text,
+                kind: 'dynamic',
+                symbols: ['<dynamic>'],
+            })
+        }
+        ts.forEachChild(n, walkDynamic)
+    }
+    walkDynamic(sf)
+}
+
 export function traceDependencyUsage(
     sources: ReadonlyMap<string, string>,
     pkg: string,
@@ -124,83 +216,27 @@ export function traceDependencyUsage(
     const symCounts = new Map<string, number>()
     const filesHit = new Set<string>()
 
-    const addSym = (name: string) => {
-        symCounts.set(name, (symCounts.get(name) ?? 0) + 1)
+    const recordSite = (site: DependencyImportSite) => {
+        for (const sym of site.symbols) {
+            symCounts.set(sym, (symCounts.get(sym) ?? 0) + 1)
+        }
+        filesHit.add(site.file)
+        sites.push(site)
     }
 
     for (const [rel, text] of [...sources.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
         // Fast string pre-filter before TS parsing
         if (!text.includes(pkg)) continue
         const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, false)
-        const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
 
         for (const s of sf.statements) {
-            if (ts.isImportDeclaration(s) && ts.isStringLiteral(s.moduleSpecifier) && matchesPackage(s.moduleSpecifier.text, pkg)) {
-                const c = s.importClause
-                const isType = Boolean(
-                    c?.isTypeOnly
-                    || (c && !c.name && c.namedBindings && ts.isNamedImports(c.namedBindings)
-                        && c.namedBindings.elements.length > 0
-                        && c.namedBindings.elements.every(e => e.isTypeOnly)),
-                )
-                const syms: string[] = []
-                if (c?.name) syms.push('default')
-                if (c?.namedBindings) {
-                    if (ts.isNamespaceImport(c.namedBindings)) syms.push('*')
-                    else if (ts.isNamedImports(c.namedBindings)) {
-                        for (const el of c.namedBindings.elements) syms.push((el.propertyName ?? el.name).text)
-                    }
-                }
-                if (syms.length === 0) syms.push('<side-effect>')
-                for (const sym of syms) addSym(sym)
-                filesHit.add(rel)
-                sites.push({
-                    file: rel,
-                    line: lineOf(s.getStart(sf)),
-                    spec: s.moduleSpecifier.text,
-                    kind: isType ? 'type' : 'value',
-                    symbols: syms.sort(),
-                })
-            }
-            else if (ts.isExportDeclaration(s) && s.moduleSpecifier && ts.isStringLiteral(s.moduleSpecifier) && matchesPackage(s.moduleSpecifier.text, pkg)) {
-                const syms: string[] = []
-                if (!s.exportClause) syms.push('*')
-                else if (ts.isNamedExports(s.exportClause)) {
-                    for (const el of s.exportClause.elements) syms.push((el.propertyName ?? el.name).text)
-                }
-                for (const sym of syms) addSym(sym)
-                filesHit.add(rel)
-                sites.push({
-                    file: rel,
-                    line: lineOf(s.getStart(sf)),
-                    spec: s.moduleSpecifier.text,
-                    kind: s.isTypeOnly ? 'type' : 'reexport',
-                    symbols: syms.sort(),
-                })
-            }
+            const site = extractStatementDepSite(s, rel, sf, pkg)
+            if (site) recordSite(site)
         }
 
-        const walkDynamic = (n: ts.Node) => {
-            if (
-                ts.isCallExpression(n)
-                && n.expression.kind === ts.SyntaxKind.ImportKeyword
-                && n.arguments[0]
-                && ts.isStringLiteral(n.arguments[0])
-                && matchesPackage(n.arguments[0].text, pkg)
-            ) {
-                addSym('<dynamic>')
-                filesHit.add(rel)
-                sites.push({
-                    file: rel,
-                    line: lineOf(n.getStart(sf)),
-                    spec: n.arguments[0].text,
-                    kind: 'dynamic',
-                    symbols: ['<dynamic>'],
-                })
-            }
-            ts.forEachChild(n, walkDynamic)
-        }
-        walkDynamic(sf)
+        const dynSites: DependencyImportSite[] = []
+        collectDynamicDepSites(sf, rel, pkg, dynSites)
+        for (const site of dynSites) recordSite(site)
     }
 
     const symbolCounts = [...symCounts.entries()]

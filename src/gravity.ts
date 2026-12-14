@@ -384,44 +384,60 @@ interface DriftEdge {
     jaccard: number
 }
 
-function detectParallelDriftClusters(
+function indexSharedClonesByPair(
     prodFileSet: ReadonlySet<string>,
-    gitHistory: GitHistoryReport | undefined,
     dupes: DupeReport | undefined,
-    fixCommitsByFile: ReadonlyMap<string, number>,
-    config: Required<Pick<GravityConfig, 'driftMinCoChanges' | 'driftMinJaccard' | 'driftMinClusterSize'>>,
-): ParallelDriftCluster[] {
-    if (!gitHistory || gitHistory.hiddenCoChanges.length === 0) return []
-
-    // Count cross-file clone groups shared per pair of production files
+): { sharedClonesByPair: Map<string, number>, cloneGroupsByFile: Map<string, Set<string>> } {
     const sharedClonesByPair = new Map<string, number>()
     const cloneGroupsByFile = new Map<string, Set<string>>()
-    if (dupes) {
-        for (const group of dupes.groups) {
-            const uniqueFiles = new Set<string>()
-            for (const inst of group.instances) {
-                if (prodFileSet.has(inst.file)) uniqueFiles.add(inst.file)
+    if (!dupes) return { sharedClonesByPair, cloneGroupsByFile }
+
+    for (const group of dupes.groups) {
+        const uniqueFiles = new Set<string>()
+        for (const inst of group.instances) {
+            if (prodFileSet.has(inst.file)) uniqueFiles.add(inst.file)
+        }
+        if (uniqueFiles.size < 2) continue
+        const sorted = [...uniqueFiles].sort()
+        for (const f of sorted) {
+            let set = cloneGroupsByFile.get(f)
+            if (!set) {
+                set = new Set()
+                cloneGroupsByFile.set(f, set)
             }
-            if (uniqueFiles.size < 2) continue
-            const sorted = [...uniqueFiles].sort()
-            for (const f of sorted) {
-                let set = cloneGroupsByFile.get(f)
-                if (!set) {
-                    set = new Set()
-                    cloneGroupsByFile.set(f, set)
-                }
-                set.add(group.id)
-            }
-            for (let i = 0; i < sorted.length; i++) {
-                for (let j = i + 1; j < sorted.length; j++) {
-                    const key = pairKey(sorted[i], sorted[j])
-                    sharedClonesByPair.set(key, (sharedClonesByPair.get(key) ?? 0) + 1)
-                }
+            set.add(group.id)
+        }
+        for (let i = 0; i < sorted.length; i++) {
+            for (let j = i + 1; j < sorted.length; j++) {
+                const key = pairKey(sorted[i], sorted[j])
+                sharedClonesByPair.set(key, (sharedClonesByPair.get(key) ?? 0) + 1)
             }
         }
     }
+    return { sharedClonesByPair, cloneGroupsByFile }
+}
 
-    // Build undirected drift graph
+function addUndirectedEdge(adj: Map<string, Set<string>>, a: string, b: string): void {
+    let setA = adj.get(a)
+    if (!setA) {
+        setA = new Set()
+        adj.set(a, setA)
+    }
+    setA.add(b)
+    let setB = adj.get(b)
+    if (!setB) {
+        setB = new Set()
+        adj.set(b, setB)
+    }
+    setB.add(a)
+}
+
+function buildDriftGraph(
+    prodFileSet: ReadonlySet<string>,
+    gitHistory: GitHistoryReport,
+    sharedClonesByPair: ReadonlyMap<string, number>,
+    config: Required<Pick<GravityConfig, 'driftMinCoChanges' | 'driftMinJaccard' | 'driftMinClusterSize'>>,
+): { adj: Map<string, Set<string>>, driftEdges: Map<string, DriftEdge> } {
     const adj = new Map<string, Set<string>>()
     const driftEdges = new Map<string, DriftEdge>()
 
@@ -440,111 +456,132 @@ function detectParallelDriftClusters(
             dirsRelated(a, b)
             && count >= config.driftMinCoChanges
             && jaccard >= config.driftMinJaccard
-        const qualifiesByCloneAndCoChange =
-            sharedClones >= 2
-            && count >= 2
+        const qualifiesByCloneAndCoChange = sharedClones >= 2 && count >= 2
 
         if (!qualifiesBySiblingCoChange && !qualifiesByCloneAndCoChange) continue
 
         if (!driftEdges.has(key)) {
             driftEdges.set(key, { a, b, count, jaccard })
         }
-        let setA = adj.get(a)
-        if (!setA) {
-            setA = new Set()
-            adj.set(a, setA)
+        addUndirectedEdge(adj, a, b)
+    }
+    return { adj, driftEdges }
+}
+
+function collectConnectedComponent(
+    start: string,
+    adj: ReadonlyMap<string, ReadonlySet<string>>,
+    visited: Set<string>,
+): string[] {
+    const comp: string[] = []
+    const queue: string[] = [start]
+    visited.add(start)
+    while (queue.length > 0) {
+        const cur = queue.pop()!
+        comp.push(cur)
+        const neighbors = adj.get(cur)
+        if (!neighbors) continue
+        for (const nxt of neighbors) {
+            if (!visited.has(nxt)) {
+                visited.add(nxt)
+                queue.push(nxt)
+            }
         }
-        setA.add(b)
-        let setB = adj.get(b)
-        if (!setB) {
-            setB = new Set()
-            adj.set(b, setB)
+    }
+    return comp
+}
+
+function countSharedCloneGroupsForCluster(
+    comp: readonly string[],
+    cloneGroupsByFile: ReadonlyMap<string, ReadonlySet<string>>,
+): number {
+    const groupHitCount = new Map<string, number>()
+    for (const f of comp) {
+        const gids = cloneGroupsByFile.get(f)
+        if (!gids) continue
+        for (const gid of gids) {
+            groupHitCount.set(gid, (groupHitCount.get(gid) ?? 0) + 1)
         }
-        setB.add(a)
+    }
+    let sharedCloneGroups = 0
+    for (const hits of groupHitCount.values()) {
+        if (hits >= 2) sharedCloneGroups++
+    }
+    return sharedCloneGroups
+}
+
+function buildDriftCluster(
+    comp: string[],
+    driftEdges: ReadonlyMap<string, DriftEdge>,
+    fixCommitsByFile: ReadonlyMap<string, number>,
+    cloneGroupsByFile: ReadonlyMap<string, ReadonlySet<string>>,
+    usedIds: Map<string, number>,
+): ParallelDriftCluster {
+    comp.sort()
+    let coChangeCommits = 0
+    let jaccardSum = 0
+    let edgeCount = 0
+    for (let i = 0; i < comp.length; i++) {
+        for (let j = i + 1; j < comp.length; j++) {
+            const e = driftEdges.get(pairKey(comp[i], comp[j]))
+            if (!e) continue
+            coChangeCommits += e.count
+            jaccardSum += e.jaccard
+            edgeCount++
+        }
     }
 
-    // Find connected components >= driftMinClusterSize
+    let totalFixCommits = 0
+    for (const f of comp) totalFixCommits += fixCommitsByFile.get(f) ?? 0
+
+    const sharedCloneGroups = countSharedCloneGroupsForCluster(comp, cloneGroupsByFile)
+    const avgJaccard = edgeCount > 0 ? round2(jaccardSum / edgeCount) : 0
+    const prefix = commonDirPrefix(comp) || dirnamePosix(comp[0]) || comp[0]
+    const baseId = `drift:${prefix}`
+    const seen = usedIds.get(baseId) ?? 0
+    usedIds.set(baseId, seen + 1)
+    const id = seen === 0 ? baseId : `${baseId}#${seen + 1}`
+
+    const parts = [
+        `${comp.length} parallel files co-changed across ${coChangeCommits} paired commits`,
+        `avg Jaccard ${avgJaccard.toFixed(2)}`,
+    ]
+    if (totalFixCommits > 0) parts.push(`${totalFixCommits} fix commits`)
+    if (sharedCloneGroups > 0) parts.push(`${sharedCloneGroups} shared clone groups`)
+
+    return {
+        id,
+        files: comp,
+        coChangeCommits,
+        avgJaccard,
+        totalFixCommits,
+        sharedCloneGroups,
+        detail: parts.join(', '),
+        fix: 'Extract the shared lifecycle/protocol core into a common module and narrow each parallel implementation to thin, declarative adapter hooks.',
+    }
+}
+
+function detectParallelDriftClusters(
+    prodFileSet: ReadonlySet<string>,
+    gitHistory: GitHistoryReport | undefined,
+    dupes: DupeReport | undefined,
+    fixCommitsByFile: ReadonlyMap<string, number>,
+    config: Required<Pick<GravityConfig, 'driftMinCoChanges' | 'driftMinJaccard' | 'driftMinClusterSize'>>,
+): ParallelDriftCluster[] {
+    if (!gitHistory || gitHistory.hiddenCoChanges.length === 0) return []
+
+    const { sharedClonesByPair, cloneGroupsByFile } = indexSharedClonesByPair(prodFileSet, dupes)
+    const { adj, driftEdges } = buildDriftGraph(prodFileSet, gitHistory, sharedClonesByPair, config)
+
     const visited = new Set<string>()
     const clusters: ParallelDriftCluster[] = []
     const usedIds = new Map<string, number>()
 
     for (const start of adj.keys()) {
         if (visited.has(start)) continue
-        const comp: string[] = []
-        const queue: string[] = [start]
-        visited.add(start)
-        while (queue.length > 0) {
-            const cur = queue.pop()!
-            comp.push(cur)
-            const neighbors = adj.get(cur)
-            if (!neighbors) continue
-            for (const nxt of neighbors) {
-                if (!visited.has(nxt)) {
-                    visited.add(nxt)
-                    queue.push(nxt)
-                }
-            }
-        }
-
+        const comp = collectConnectedComponent(start, adj, visited)
         if (comp.length < config.driftMinClusterSize) continue
-        comp.sort()
-
-        let coChangeCommits = 0
-        let jaccardSum = 0
-        let edgeCount = 0
-        for (let i = 0; i < comp.length; i++) {
-            for (let j = i + 1; j < comp.length; j++) {
-                const e = driftEdges.get(pairKey(comp[i], comp[j]))
-                if (!e) continue
-                coChangeCommits += e.count
-                jaccardSum += e.jaccard
-                edgeCount++
-            }
-        }
-
-        let totalFixCommits = 0
-        for (const f of comp) {
-            totalFixCommits += fixCommitsByFile.get(f) ?? 0
-        }
-
-        // Count distinct clone groups spanning >=2 files in this cluster
-        const groupHitCount = new Map<string, number>()
-        for (const f of comp) {
-            const gids = cloneGroupsByFile.get(f)
-            if (!gids) continue
-            for (const gid of gids) {
-                groupHitCount.set(gid, (groupHitCount.get(gid) ?? 0) + 1)
-            }
-        }
-        let sharedCloneGroups = 0
-        for (const hits of groupHitCount.values()) {
-            if (hits >= 2) sharedCloneGroups++
-        }
-
-        const avgJaccard = edgeCount > 0 ? round2(jaccardSum / edgeCount) : 0
-        const prefix = commonDirPrefix(comp) || dirnamePosix(comp[0]) || comp[0]
-        const baseId = `drift:${prefix}`
-        const seen = usedIds.get(baseId) ?? 0
-        usedIds.set(baseId, seen + 1)
-        const id = seen === 0 ? baseId : `${baseId}#${seen + 1}`
-
-        const parts = [
-            `${comp.length} parallel files co-changed across ${coChangeCommits} paired commits`,
-            `avg Jaccard ${avgJaccard.toFixed(2)}`,
-        ]
-        if (totalFixCommits > 0) parts.push(`${totalFixCommits} fix commits`)
-        if (sharedCloneGroups > 0) parts.push(`${sharedCloneGroups} shared clone groups`)
-
-        clusters.push({
-            id,
-            files: comp,
-            coChangeCommits,
-            avgJaccard,
-            totalFixCommits,
-            sharedCloneGroups,
-            detail: parts.join(', '),
-            fix: 'Extract the shared lifecycle/protocol core into a common module and narrow each parallel implementation to thin, declarative adapter hooks.',
-        })
+        clusters.push(buildDriftCluster(comp, driftEdges, fixCommitsByFile, cloneGroupsByFile, usedIds))
     }
 
     clusters.sort((a, b) =>
@@ -687,13 +724,7 @@ function extractUnionFromTypeNode(
     return null
 }
 
-function extractFileDiscriminantFacts(file: string, content: string): FileDiscriminantFacts {
-    const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, false, scriptKindFor(file))
-    const definedUnions: string[][] = []
-    const branchLiterals = new Set<string>()
-    const objectKeySets: Set<string>[] = []
-
-    // Pre-collect `const X = ['a', 'b', 'c'] as const` arrays for `(typeof X)[number]` unions
+function collectConstStringArrays(sf: ts.SourceFile): Map<string, string[]> {
     const constStringArrays = new Map<string, string[]>()
     for (const stmt of sf.statements) {
         if (!ts.isVariableStatement(stmt)) continue
@@ -714,9 +745,16 @@ function extractFileDiscriminantFacts(file: string, content: string): FileDiscri
             if (allStrings) constStringArrays.set(decl.name.text, elems)
         }
     }
+    return constStringArrays
+}
 
-    // Check whether the file is purely static metadata / lookup declarations (no runtime logic)
+function collectDefinedUnionsAndRuntimeFlag(
+    sf: ts.SourceFile,
+    constStringArrays: ReadonlyMap<string, string[]>,
+): { definedUnions: string[][], hasRuntimeLogic: boolean } {
+    const definedUnions: string[][] = []
     let hasRuntimeLogic = false
+
     for (const stmt of sf.statements) {
         if (
             ts.isImportDeclaration(stmt)
@@ -742,12 +780,41 @@ function extractFileDiscriminantFacts(file: string, content: string): FileDiscri
         hasRuntimeLogic = true
     }
 
+    return { definedUnions, hasRuntimeLogic }
+}
+
+function extractObjectDomainKeys(node: ts.ObjectLiteralExpression): Set<string> | null {
+    if (node.properties.length < 3) return null
+    const keys = new Set<string>()
+    for (const prop of node.properties) {
+        if (
+            ts.isPropertyAssignment(prop)
+            || ts.isMethodDeclaration(prop)
+            || ts.isGetAccessorDeclaration(prop)
+            || ts.isSetAccessorDeclaration(prop)
+            || ts.isShorthandPropertyAssignment(prop)
+        ) {
+            const key = extractPropertyKey(prop.name)
+            if (key !== null && DOMAIN_LITERAL_RE.test(key)) {
+                keys.add(key)
+            }
+        }
+    }
+    return keys.size >= 3 ? keys : null
+}
+
+function collectBranchAndObjectFacts(sf: ts.SourceFile): { branchLiterals: Set<string>, objectKeySets: Set<string>[] } {
+    const branchLiterals = new Set<string>()
+    const objectKeySets: Set<string>[] = []
+
+    const addIfDomainLiteral = (expr: ts.Expression) => {
+        const lit = extractStringLiteral(expr)
+        if (lit !== null && DOMAIN_LITERAL_RE.test(lit)) branchLiterals.add(lit)
+    }
+
     const visit = (node: ts.Node) => {
         if (ts.isCaseClause(node)) {
-            const lit = extractStringLiteral(node.expression)
-            if (lit !== null && DOMAIN_LITERAL_RE.test(lit)) {
-                branchLiterals.add(lit)
-            }
+            addIfDomainLiteral(node.expression)
         }
         else if (ts.isBinaryExpression(node)) {
             const op = node.operatorToken.kind
@@ -757,43 +824,26 @@ function extractFileDiscriminantFacts(file: string, content: string): FileDiscri
                 || op === ts.SyntaxKind.EqualsEqualsToken
                 || op === ts.SyntaxKind.ExclamationEqualsToken
             ) {
-                const leftLit = extractStringLiteral(node.left)
-                if (leftLit !== null && DOMAIN_LITERAL_RE.test(leftLit)) {
-                    branchLiterals.add(leftLit)
-                }
-                const rightLit = extractStringLiteral(node.right)
-                if (rightLit !== null && DOMAIN_LITERAL_RE.test(rightLit)) {
-                    branchLiterals.add(rightLit)
-                }
+                addIfDomainLiteral(node.left)
+                addIfDomainLiteral(node.right)
             }
         }
         else if (ts.isObjectLiteralExpression(node)) {
-            if (node.properties.length >= 3) {
-                const keys = new Set<string>()
-                for (const prop of node.properties) {
-                    if (
-                        ts.isPropertyAssignment(prop)
-                        || ts.isMethodDeclaration(prop)
-                        || ts.isGetAccessorDeclaration(prop)
-                        || ts.isSetAccessorDeclaration(prop)
-                        || ts.isShorthandPropertyAssignment(prop)
-                    ) {
-                        const key = extractPropertyKey(prop.name)
-                        if (key !== null && DOMAIN_LITERAL_RE.test(key)) {
-                            keys.add(key)
-                        }
-                    }
-                }
-                if (keys.size >= 3) {
-                    objectKeySets.push(keys)
-                }
-            }
+            const keys = extractObjectDomainKeys(node)
+            if (keys) objectKeySets.push(keys)
         }
         ts.forEachChild(node, visit)
     }
 
     visit(sf)
+    return { branchLiterals, objectKeySets }
+}
 
+function extractFileDiscriminantFacts(file: string, content: string): FileDiscriminantFacts {
+    const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, false, scriptKindFor(file))
+    const constStringArrays = collectConstStringArrays(sf)
+    const { definedUnions, hasRuntimeLogic } = collectDefinedUnionsAndRuntimeFlag(sf, constStringArrays)
+    const { branchLiterals, objectKeySets } = collectBranchAndObjectFacts(sf)
     const pureMetadataLookup = !hasRuntimeLogic || METADATA_PATH_RE.test(file)
 
     return {
@@ -821,14 +871,36 @@ function readSourceContent(
     }
 }
 
-function detectShotgunSpreads(
+interface RawSpread {
+    values: string[]
+    valueSet: Set<string>
+    files: string[]
+    fileSet: Set<string>
+}
+
+function countSetMatchesAtLeast(set: ReadonlySet<string>, values: readonly string[], threshold: number): boolean {
+    let count = 0
+    for (const v of values) {
+        if (set.has(v) && ++count >= threshold) return true
+    }
+    return false
+}
+
+function fileMatchesDiscriminantUnion(facts: FileDiscriminantFacts, values: readonly string[]): boolean {
+    // Control-flow branching (`case 'v':`, `=== 'v'`, `!== 'v'`)
+    if (countSetMatchesAtLeast(facts.branchLiterals, values, 3)) return true
+    // Object literal dispatch/lookup tables (excluding pure i18n/icon/metadata tables)
+    if (facts.pureMetadataLookup) return false
+    return facts.objectKeySets.some(keySet => countSetMatchesAtLeast(keySet, values, 3))
+}
+
+function collectDiscriminantCandidates(
     files: readonly string[],
     fileContents: ReadonlyMap<string, string> | undefined,
     repoRoot: string | undefined,
-    shotgunMinFiles: number,
-): ShotgunSpreadEntry[] {
+): { allFacts: FileDiscriminantFacts[], candidateMap: Map<string, { values: string[], defFiles: Set<string> }> } {
     const allFacts: FileDiscriminantFacts[] = []
-    const candidateMap = new Map<string, { values: string[]; defFiles: Set<string> }>()
+    const candidateMap = new Map<string, { values: string[], defFiles: Set<string> }>()
 
     for (const file of files) {
         if (isTestOnlyFile(file)) continue
@@ -848,57 +920,41 @@ function detectShotgunSpreads(
             entry.defFiles.add(file)
         }
     }
+    return { allFacts, candidateMap }
+}
 
+function suppressShadowedSpreads(rawSpreads: readonly RawSpread[]): RawSpread[] {
+    return rawSpreads.filter((item, idx) => {
+        for (let j = 0; j < rawSpreads.length; j++) {
+            if (j === idx) continue
+            const other = rawSpreads[j]
+            if (other.values.length <= item.values.length) continue
+            if (!item.values.every(v => other.valueSet.has(v))) continue
+            if (item.files.every(f => other.fileSet.has(f))) return false
+        }
+        return true
+    })
+}
+
+function detectShotgunSpreads(
+    files: readonly string[],
+    fileContents: ReadonlyMap<string, string> | undefined,
+    repoRoot: string | undefined,
+    shotgunMinFiles: number,
+): ShotgunSpreadEntry[] {
+    const { allFacts, candidateMap } = collectDiscriminantCandidates(files, fileContents, repoRoot)
     if (candidateMap.size === 0) return []
 
-    interface RawSpread {
-        values: string[]
-        valueSet: Set<string>
-        files: string[]
-        fileSet: Set<string>
-    }
     const rawSpreads: RawSpread[] = []
-
     for (const candidate of candidateMap.values()) {
         const matchingFiles: string[] = []
         for (const facts of allFacts) {
             // Exclude the union's own definition file(s)
             if (candidate.defFiles.has(facts.file)) continue
-
-            // Control-flow branching (`case 'v':`, `=== 'v'`, `!== 'v'`)
-            let controlMatches = 0
-            for (const v of candidate.values) {
-                if (facts.branchLiterals.has(v)) {
-                    controlMatches++
-                    if (controlMatches >= 3) break
-                }
-            }
-            if (controlMatches >= 3) {
-                matchingFiles.push(facts.file)
-                continue
-            }
-
-            // Object literal dispatch/lookup tables (excluding pure i18n/icon/metadata tables)
-            if (facts.pureMetadataLookup) continue
-            let hasObjectBranch = false
-            for (const keySet of facts.objectKeySets) {
-                let objMatches = 0
-                for (const v of candidate.values) {
-                    if (keySet.has(v)) {
-                        objMatches++
-                        if (objMatches >= 3) break
-                    }
-                }
-                if (objMatches >= 3) {
-                    hasObjectBranch = true
-                    break
-                }
-            }
-            if (hasObjectBranch) {
+            if (fileMatchesDiscriminantUnion(facts, candidate.values)) {
                 matchingFiles.push(facts.file)
             }
         }
-
         if (matchingFiles.length >= shotgunMinFiles) {
             matchingFiles.sort()
             rawSpreads.push({
@@ -910,20 +966,7 @@ function detectShotgunSpreads(
         }
     }
 
-    // Suppress strict subset unions that are completely shadowed by a larger union on the same files
-    const filtered = rawSpreads.filter((item, idx) => {
-        for (let j = 0; j < rawSpreads.length; j++) {
-            if (j === idx) continue
-            const other = rawSpreads[j]
-            if (other.values.length <= item.values.length) continue
-            const valuesSubset = item.values.every(v => other.valueSet.has(v))
-            if (!valuesSubset) continue
-            const filesSubset = item.files.every(f => other.fileSet.has(f))
-            if (filesSubset) return false
-        }
-        return true
-    })
-
+    const filtered = suppressShadowedSpreads(rawSpreads)
     const results: ShotgunSpreadEntry[] = filtered.map(item => {
         const preview = item.values.length <= 6
             ? item.values.join(' | ')

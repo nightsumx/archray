@@ -422,14 +422,25 @@ export interface CallContractResolvedFile {
     hasReexportOut: boolean
 }
 
-export function detectConstantParameters(
+interface IndexedFnContract {
+    file: string
+    fn: FnContractFact
+    open: boolean
+}
+
+interface ResolvedCallRecord {
+    file: string
+    line: number
+    hasSpread: boolean
+    args: (string | null)[]
+}
+
+function indexContractFunctions(
     files: readonly CallContractResolvedFile[],
-    resolveSymbolTarget: (file: string, symName: string) => { file: string, name: string } | null,
     testImported: TestImportedSymbols,
-    entrypoints: ReadonlySet<string> = EMPTY_ENTRYPOINTS,
-): ConstantParameterFinding[] {
-    // Index candidate functions by `${file}::${fnName}`
-    const fnById = new Map<string, { file: string, fn: FnContractFact, open: boolean }>()
+    entrypoints: ReadonlySet<string>,
+): { fnById: Map<string, IndexedFnContract>, localFnNamesByFile: Map<string, Set<string>> } {
+    const fnById = new Map<string, IndexedFnContract>()
     const localFnNamesByFile = new Map<string, Set<string>>()
 
     for (const f of files) {
@@ -452,37 +463,46 @@ export function detectConstantParameters(
         localFnNamesByFile.set(f.file, names)
     }
 
-    const resolveCallee = (
-        fromFile: string,
-        imports: ReadonlyMap<string, { target: string, importedName: string, isNamespace: boolean }>,
-        ident: string,
-    ): string | null => {
-        if (localFnNamesByFile.get(fromFile)?.has(ident)) {
-            return `${fromFile}::${ident}`
-        }
-        const imp = imports.get(ident)
-        if (!imp || imp.isNamespace || imp.importedName === 'default') return null
-        const canon = resolveSymbolTarget(imp.target, imp.importedName)
-        if (canon) {
-            const id = `${canon.file}::${canon.name}`
-            if (fnById.has(id)) return id
-        }
-        const direct = `${imp.target}::${imp.importedName}`
-        return fnById.has(direct) ? direct : null
-    }
+    return { fnById, localFnNamesByFile }
+}
 
-    // Mark value escapes as open (abstain)
-    const callsByFn = new Map<string, { file: string, line: number, hasSpread: boolean, args: (string | null)[] }[]>()
+function resolveContractCallee(
+    fromFile: string,
+    imports: ReadonlyMap<string, { target: string, importedName: string, isNamespace: boolean }>,
+    ident: string,
+    localFnNamesByFile: ReadonlyMap<string, ReadonlySet<string>>,
+    fnById: ReadonlyMap<string, IndexedFnContract>,
+    resolveSymbolTarget: (file: string, symName: string) => { file: string, name: string } | null,
+): string | null {
+    if (localFnNamesByFile.get(fromFile)?.has(ident)) {
+        return `${fromFile}::${ident}`
+    }
+    const imp = imports.get(ident)
+    if (!imp || imp.isNamespace || imp.importedName === 'default') return null
+    const canon = resolveSymbolTarget(imp.target, imp.importedName)
+    if (canon) {
+        const id = `${canon.file}::${canon.name}`
+        if (fnById.has(id)) return id
+    }
+    const direct = `${imp.target}::${imp.importedName}`
+    return fnById.has(direct) ? direct : null
+}
+
+function collectResolvedCallsAndEscapes(
+    files: readonly CallContractResolvedFile[],
+    fnById: Map<string, IndexedFnContract>,
+    localFnNamesByFile: ReadonlyMap<string, ReadonlySet<string>>,
+    resolveSymbolTarget: (file: string, symName: string) => { file: string, name: string } | null,
+): Map<string, ResolvedCallRecord[]> {
+    const callsByFn = new Map<string, ResolvedCallRecord[]>()
     for (const f of files) {
         for (const esc of f.facts.valueEscapes) {
-            const id = resolveCallee(f.file, f.imports, esc)
-            if (id) {
-                const entry = fnById.get(id)
-                if (entry) entry.open = true
-            }
+            const id = resolveContractCallee(f.file, f.imports, esc, localFnNamesByFile, fnById, resolveSymbolTarget)
+            const entry = id ? fnById.get(id) : undefined
+            if (entry) entry.open = true
         }
         for (const call of f.facts.calls) {
-            const id = resolveCallee(f.file, f.imports, call.calleeName)
+            const id = resolveContractCallee(f.file, f.imports, call.calleeName, localFnNamesByFile, fnById, resolveSymbolTarget)
             if (!id) continue
             let list = callsByFn.get(id)
             if (!list) {
@@ -492,6 +512,38 @@ export function detectConstantParameters(
             list.push({ file: f.file, line: call.line, hasSpread: call.hasSpread, args: call.args })
         }
     }
+    return callsByFn
+}
+
+function findUniformConstantArg(calls: readonly ResolvedCallRecord[], paramIndex: number): string | null {
+    let allOmitted = true
+    let commonLit: string | undefined
+
+    for (const c of calls) {
+        if (paramIndex >= c.args.length) {
+            if (commonLit !== undefined && commonLit !== '<omitted>') return null
+            commonLit = '<omitted>'
+            continue
+        }
+        allOmitted = false
+        const v = c.args[paramIndex]
+        if (v === null) return null
+        if (commonLit === undefined) commonLit = v
+        else if (commonLit !== v) return null
+    }
+
+    if (commonLit === undefined) return null
+    return allOmitted ? '<always omitted>' : commonLit
+}
+
+export function detectConstantParameters(
+    files: readonly CallContractResolvedFile[],
+    resolveSymbolTarget: (file: string, symName: string) => { file: string, name: string } | null,
+    testImported: TestImportedSymbols,
+    entrypoints: ReadonlySet<string> = EMPTY_ENTRYPOINTS,
+): ConstantParameterFinding[] {
+    const { fnById, localFnNamesByFile } = indexContractFunctions(files, testImported, entrypoints)
+    const callsByFn = collectResolvedCallsAndEscapes(files, fnById, localFnNamesByFile, resolveSymbolTarget)
 
     const findings: ConstantParameterFinding[] = []
     for (const [id, { file, fn, open }] of fnById) {
@@ -504,49 +556,20 @@ export function detectConstantParameters(
             const param = fn.params[i]
             if (param.isRest || param.name.startsWith('_')) continue
 
-            let allOmitted = true
-            let commonLit: string | undefined
-            let uniform = true
+            const constantValue = findUniformConstantArg(calls, i)
+            if (constantValue === null) continue
 
-            for (const c of calls) {
-                if (i >= c.args.length) {
-                    if (commonLit !== undefined && commonLit !== '<omitted>') {
-                        uniform = false
-                        break
-                    }
-                    commonLit = '<omitted>'
-                }
-                else {
-                    allOmitted = false
-                    const v = c.args[i]
-                    if (v === null) {
-                        uniform = false
-                        break
-                    }
-                    if (commonLit === undefined) {
-                        commonLit = v
-                    }
-                    else if (commonLit !== v) {
-                        uniform = false
-                        break
-                    }
-                }
-            }
-
-            if (uniform && commonLit !== undefined) {
-                // Skip omitted optional/default params only when ALL calls omit them? Actually reporting always-omitted optional params is very useful!
-                const sampleCallers = [...new Set(calls.map(c => `${c.file}:${c.line}`))].sort().slice(0, 4)
-                findings.push({
-                    file,
-                    fnName: fn.name,
-                    line: fn.line,
-                    paramName: param.name,
-                    paramIndex: i,
-                    constantValue: allOmitted ? '<always omitted>' : commonLit,
-                    callCount: calls.length,
-                    sampleCallers,
-                })
-            }
+            const sampleCallers = [...new Set(calls.map(c => `${c.file}:${c.line}`))].sort().slice(0, 4)
+            findings.push({
+                file,
+                fnName: fn.name,
+                line: fn.line,
+                paramName: param.name,
+                paramIndex: i,
+                constantValue,
+                callCount: calls.length,
+                sampleCallers,
+            })
         }
     }
 

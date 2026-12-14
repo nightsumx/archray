@@ -622,6 +622,127 @@ function normalizeTableRow(node: ts.Expression, sf: ts.SourceFile): string {
     return out
 }
 
+type AssertionRecord =
+    | { kind: 'expect', matcher: string, negated: boolean, subjectIsCallbackDouble: boolean }
+    | { kind: 'other' }
+
+interface TestBodyScanState {
+    assertions: AssertionRecord[]
+    localDoubles: Set<string>
+    localValues: Set<string>
+    clockVars: Set<string>
+    elapsedVars: Set<string>
+    realTimerWait: string | null
+    advancesTimers: boolean
+    wallClockPerf: string | null
+    tautology: string | null
+    hasSubtests: boolean
+}
+
+function isOrderingComparisonOp(op: ts.SyntaxKind): boolean {
+    return (
+        op === ts.SyntaxKind.LessThanToken
+        || op === ts.SyntaxKind.LessThanEqualsToken
+        || op === ts.SyntaxKind.GreaterThanToken
+        || op === ts.SyntaxKind.GreaterThanEqualsToken
+    )
+}
+
+function isWallClockAssertArg(
+    arg: ts.Expression,
+    clockVars: ReadonlySet<string>,
+    elapsedVars: ReadonlySet<string>,
+): boolean {
+    const first = unwrap(arg)
+    if (!ts.isBinaryExpression(first)) return false
+    if (!isOrderingComparisonOp(first.operatorToken.kind)) return false
+    return isTimeDifference(first.left, clockVars, elapsedVars)
+        || isTimeDifference(first.right, clockVars, elapsedVars)
+}
+
+function recordVarDeclInTestBody(
+    n: ts.VariableDeclaration,
+    doubleFactories: ReadonlySet<string>,
+    state: TestBodyScanState,
+): void {
+    if (!ts.isIdentifier(n.name) || !n.initializer) return
+    if (isClockRead(n.initializer, state.clockVars)) state.clockVars.add(n.name.text)
+    else if (isElapsedSubtraction(n.initializer, state.clockVars)) state.elapsedVars.add(n.name.text)
+    if (isFunctionDouble(n.initializer, doubleFactories)) state.localDoubles.add(n.name.text)
+    else state.localValues.add(n.name.text)
+}
+
+function isOtherAssertionCall(
+    call: ts.CallExpression,
+    lname: string | null,
+    contextParam: string | undefined,
+    assertionHelpers: ReadonlySet<string>,
+    assertImports: ReadonlySet<string>,
+): boolean {
+    if (isCustomAssertionHelperCall(call)) return true
+    if (lname !== null && assertionHelpers.has(lname)) return true
+    const chain = collectMemberChain(call.expression)
+    if (!chain) return false
+    if (assertImports.has(chain[0]) || chain.includes('should')) return true
+    return Boolean(contextParam && chain.length >= 2 && chain[0] === contextParam && !CONTEXT_NON_ASSERTION.has(chain[1]))
+}
+
+function processTestBodyCallExpr(
+    n: ts.CallExpression,
+    contextParam: string | undefined,
+    assertionHelpers: ReadonlySet<string>,
+    assertImports: ReadonlySet<string>,
+    isCallbackDoubleName: (name: string) => boolean,
+    sf: ts.SourceFile,
+    state: TestBodyScanState,
+): boolean {
+    const nestedKind = classifyTestCall(n)
+    if (nestedKind && (nestedKind.kind === 'test' || nestedKind.kind === 'suite' || nestedKind.kind === 'skipped')) {
+        return false
+    }
+    if (contextParam) {
+        const chain = collectMemberChain(n.expression)
+        if (chain && chain.length === 2 && chain[0] === contextParam && chain[1] === 'test') {
+            state.hasSubtests = true
+            return false
+        }
+    }
+
+    const lname = lastCalleeName(n.expression)
+    if (lname && TIMER_ADVANCE_NAMES.has(lname)) state.advancesTimers = true
+    if (!state.realTimerWait) state.realTimerWait = detectDirectRealTimerCall(n)
+
+    const parsed = parseExpectCall(n)
+    if (parsed) {
+        if (!state.wallClockPerf && ORDERING_MATCHERS.has(parsed.matcher) && parsed.subject && isTimeDifference(parsed.subject, state.clockVars, state.elapsedVars)) {
+            state.wallClockPerf = parsed.matcher
+        }
+        if (!state.tautology) state.tautology = isTautologyExpect(parsed, sf)
+        const subj = parsed.subject ? unwrap(parsed.subject) : undefined
+        const subjectIsCallbackDouble = Boolean(subj && ts.isIdentifier(subj) && isCallbackDoubleName(subj.text))
+        state.assertions.push({
+            kind: 'expect',
+            matcher: parsed.matcher,
+            negated: parsed.negated,
+            subjectIsCallbackDouble,
+        })
+        return true
+    }
+
+    if (isAssertCall(n)) {
+        if (!state.wallClockPerf && n.arguments[0] && isWallClockAssertArg(n.arguments[0], state.clockVars, state.elapsedVars)) {
+            state.wallClockPerf = 'assert'
+        }
+        state.assertions.push({ kind: 'other' })
+        return true
+    }
+
+    if (isOtherAssertionCall(n, lname, contextParam, assertionHelpers, assertImports)) {
+        state.assertions.push({ kind: 'other' })
+    }
+    return true
+}
+
 export function analyzeTestFileLowSignal(rel: string, text: string): LowSignalTestFinding[] {
     const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true)
     const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
@@ -736,10 +857,6 @@ export function analyzeTestFileLowSignal(rel: string, text: string): LowSignalTe
         }
     }
 
-    type AssertionRecord =
-        | { kind: 'expect', matcher: string, negated: boolean, subjectIsCallbackDouble: boolean }
-        | { kind: 'other' }
-
     const analyzeTestBody = (call: ts.CallExpression, eachTable: ts.ArrayLiteralExpression | null) => {
         const cb = extractCallback(call)
         if (!cb) return
@@ -749,106 +866,50 @@ export function analyzeTestFileLowSignal(rel: string, text: string): LowSignalTe
         if (eachTable) checkDuplicateTable(eachTable, fullTitle)
 
         const bodyReceived = collectReceivedNames(cb.body, false)
-        const assertions: AssertionRecord[] = []
-        const localDoubles = new Set<string>()
-        const localValues = new Set<string>()
-        const clockVars = new Set<string>()
-        const elapsedVars = new Set<string>()
-        let realTimerWait: string | null = null
-        let advancesTimers = false
-        let wallClockPerf: string | null = null
-        let tautology: string | null = null
-        let hasSubtests = false
+        const state: TestBodyScanState = {
+            assertions: [],
+            localDoubles: new Set<string>(),
+            localValues: new Set<string>(),
+            clockVars: new Set<string>(),
+            elapsedVars: new Set<string>(),
+            realTimerWait: null,
+            advancesTimers: false,
+            wallClockPerf: null,
+            tautology: null,
+            hasSubtests: false,
+        }
 
         const isCallbackDoubleName = (name: string): boolean => {
-            if (localDoubles.has(name)) return bodyReceived.has(name)
-            return !localValues.has(name)
+            if (state.localDoubles.has(name)) return bodyReceived.has(name)
+            return !state.localValues.has(name)
                 && callbackDoubles.has(name)
                 && (fileReceived.has(name) || bodyReceived.has(name))
         }
 
         const walkBody = (n: ts.Node) => {
-            if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
-                if (isClockRead(n.initializer, clockVars)) clockVars.add(n.name.text)
-                else if (isElapsedSubtraction(n.initializer, clockVars)) elapsedVars.add(n.name.text)
-                if (isFunctionDouble(n.initializer, doubleFactories)) localDoubles.add(n.name.text)
-                else localValues.add(n.name.text)
+            if (ts.isVariableDeclaration(n)) {
+                recordVarDeclInTestBody(n, doubleFactories, state)
             }
             else if (ts.isAwaitExpression(n)) {
-                if (!realTimerWait) realTimerWait = detectAwaitedRealTimer(n.expression)
+                if (!state.realTimerWait) state.realTimerWait = detectAwaitedRealTimer(n.expression)
             }
             else if (ts.isCallExpression(n)) {
-                const nestedKind = classifyTestCall(n)
-                if (nestedKind && (nestedKind.kind === 'test' || nestedKind.kind === 'suite' || nestedKind.kind === 'skipped')) {
-                    return
-                }
-                if (cb.contextParam) {
-                    const chain = collectMemberChain(n.expression)
-                    if (chain && chain.length === 2 && chain[0] === cb.contextParam && chain[1] === 'test') {
-                        hasSubtests = true
-                        return
-                    }
-                }
-                const lname = lastCalleeName(n.expression)
-                if (lname && TIMER_ADVANCE_NAMES.has(lname)) advancesTimers = true
-                if (!realTimerWait) realTimerWait = detectDirectRealTimerCall(n)
-
-                const parsed = parseExpectCall(n)
-                if (parsed) {
-                    if (!wallClockPerf && ORDERING_MATCHERS.has(parsed.matcher) && parsed.subject && isTimeDifference(parsed.subject, clockVars, elapsedVars)) {
-                        wallClockPerf = parsed.matcher
-                    }
-                    if (!tautology) {
-                        tautology = isTautologyExpect(parsed, sf)
-                    }
-                    const subj = parsed.subject ? unwrap(parsed.subject) : undefined
-                    const subjectIsCallbackDouble = Boolean(subj && ts.isIdentifier(subj) && isCallbackDoubleName(subj.text))
-                    assertions.push({
-                        kind: 'expect',
-                        matcher: parsed.matcher,
-                        negated: parsed.negated,
-                        subjectIsCallbackDouble,
-                    })
-                    ts.forEachChild(n, walkBody)
-                    return
-                }
-
-                if (isAssertCall(n)) {
-                    if (!wallClockPerf && n.arguments[0]) {
-                        const first = unwrap(n.arguments[0])
-                        if (ts.isBinaryExpression(first)) {
-                            const op = first.operatorToken.kind
-                            if (
-                                (op === ts.SyntaxKind.LessThanToken
-                                    || op === ts.SyntaxKind.LessThanEqualsToken
-                                    || op === ts.SyntaxKind.GreaterThanToken
-                                    || op === ts.SyntaxKind.GreaterThanEqualsToken)
-                                && (isTimeDifference(first.left, clockVars, elapsedVars)
-                                    || isTimeDifference(first.right, clockVars, elapsedVars))
-                            ) {
-                                wallClockPerf = 'assert'
-                            }
-                        }
-                    }
-                    assertions.push({ kind: 'other' })
-                    ts.forEachChild(n, walkBody)
-                    return
-                }
-
-                const chain = collectMemberChain(n.expression)
-                if (
-                    isCustomAssertionHelperCall(n)
-                    || (lname !== null && assertionHelpers.has(lname))
-                    || (chain && assertImports.has(chain[0]))
-                    || (chain && cb.contextParam && chain.length >= 2 && chain[0] === cb.contextParam && !CONTEXT_NON_ASSERTION.has(chain[1]))
-                    || (chain && chain.includes('should'))
-                ) {
-                    assertions.push({ kind: 'other' })
-                }
+                const shouldRecurse = processTestBodyCallExpr(
+                    n,
+                    cb.contextParam,
+                    assertionHelpers,
+                    assertImports,
+                    isCallbackDoubleName,
+                    sf,
+                    state,
+                )
+                if (!shouldRecurse) return
             }
             ts.forEachChild(n, walkBody)
         }
         walkBody(cb.body)
+
+        const { assertions, realTimerWait, advancesTimers, wallClockPerf, tautology, hasSubtests } = state
 
         // Type-assertion comment inside test span
         const callStart = call.getStart(sf)

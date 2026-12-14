@@ -54,6 +54,9 @@ import type {
 import type { ReactHealthReport } from './reactHealth'
 import type { ReactiveStormReport } from './reactiveStorm'
 import type { ArchReport, FileRule, ModuleCycleInfo, RootCauseHub, SymbolCycleInfo, Violation } from './rules'
+import type { GateEvaluation } from './gates'
+import type { PoiSemanticReport } from './poiSemantic'
+import type { ScarReport } from './semanticFacts'
 import type { ShallowDirEntry } from './shallowDirs'
 import type { StateIrReport } from './stateIr'
 import type { TestHygieneReport } from './testHygiene'
@@ -69,9 +72,12 @@ import type {
     NodeMetrics,
     ResolvedScope,
     RuleFilter,
+    ScopedView,
     SymbolInspection,
+    WeightedDep,
 } from './drilldown'
 import { formatDeltaReceipt } from './delta'
+import { formatGateDashboard, formatGatePillBar } from './gates'
 import {
     computeInternalSccMinCut,
     expandDirTreeByBudget,
@@ -197,6 +203,10 @@ export function printSummaryTable(report: ArchReport, elapsedMs: number) {
         console.log(`  ${fmt('lifecycleLeak', s.lifecycleLeak ?? 0)}    ${fmt('platformHygiene', s.platformHygiene ?? 0)}`)
         console.log(`  ${fmt('asyncRace', s.asyncRace ?? 0)}    ${fmt('keepAliveLeak', s.keepAliveLeak ?? 0)}`)
         console.log(`  ${fmt('ioResilience', s.ioResilience ?? 0)}    ${fmt('testHygiene', s.testHygiene ?? 0)}`)
+        console.log(`  ${fmt('poiSemantic', s.poiSemantic ?? 0)}    ${fmt('unusedIgnore', s.unusedIgnore ?? 0)}`)
+    }
+    if (report.gates) {
+        console.log(`  ${formatGatePillBar(report.gates)}`)
     }
 }
 
@@ -206,6 +216,14 @@ export function printCompactSummary(report: ArchReport, elapsedMs: number) {
     console.log(
         `\nFunction–State Architecture Fitness (${report.fileCount} files, ${report.symbolCount} symbols, ${elapsedMs}ms${fastTag}, preset: ${report.config.preset})`,
     )
+    if (report.gates) {
+        console.log(`  ${formatGatePillBar(report.gates)}`)
+        if (report.gates.firstFail) {
+            const fg = report.gates.byId[report.gates.firstFail]
+            const maskTag = fg.maskedCount > 0 ? `, ${fg.maskedCount} masked` : ''
+            console.log(`  First fail: ${fg.order}.${fg.id} (${fg.label}) — ${fg.rootCount} root(s), ${fg.divergedCount} diverged${maskTag}`)
+        }
+    }
 
     const metrics: Array<{ label: string, value: number }> = [
         { label: 'boundaryViolation', value: s.boundaryViolation },
@@ -253,6 +271,8 @@ export function printCompactSummary(report: ArchReport, elapsedMs: number) {
         { label: 'keepAliveLeak', value: s.keepAliveLeak ?? 0 },
         { label: 'ioResilience', value: s.ioResilience ?? 0 },
         { label: 'testHygiene', value: s.testHygiene ?? 0 },
+        { label: 'poiSemantic', value: s.poiSemantic ?? 0 },
+        { label: 'unusedIgnore', value: s.unusedIgnore ?? 0 },
     )
 
     const nonZero = metrics.filter(m => m.value > 0)
@@ -325,6 +345,66 @@ function formatMetricsBadges(m: NodeMetrics): string {
     return tags.join(', ')
 }
 
+function printReactComponentSplits(splits: readonly ReactComponentSplit[], showFile: boolean, maxPerKind?: number) {
+    if (splits.length === 0) return
+    const cap = maxPerKind ?? splits.length
+    console.log(`\nLow-Cohesion React Components (React LCOM4 > 2, ${splits.length}):`)
+    for (const s of splits.slice(0, cap)) {
+        const loc = showFile ? `${s.file}:${s.line}` : `:${s.line}`
+        console.log(`  LCOM4=${s.lcom4} (${s.totalStates} states)  ${loc}  ${s.component}`)
+        for (const [i, c] of s.clusters.entries()) {
+            const behs = c.behaviors.slice(0, 4).join(', ') + (c.behaviors.length > 4 ? `, +${c.behaviors.length - 4}` : '')
+            console.log(`    C${i + 1}: state[${c.states.join(', ')}]${behs ? `  beh[${behs}]` : ''}`)
+        }
+    }
+    if (splits.length > cap) console.log(`  ... (+${splits.length - cap} more; run \`--rule reactGraph\`)`)
+}
+
+function printReactEffectCycles(effectCycles: readonly ReactEffectCycle[], showFile: boolean, maxPerKind?: number) {
+    if (effectCycles.length === 0) return
+    const cap = maxPerKind ?? effectCycles.length
+    console.log(`\nReact Effect Feedback Cycles (${effectCycles.length}):`)
+    for (const ec of effectCycles.slice(0, cap)) {
+        const loc = showFile ? `${ec.file}:${ec.line}` : `:${ec.line}`
+        console.log(`  ${loc}  ${ec.component}: ${ec.effects.map(e => e.name).join(' <-> ')} over [${ec.states.join(', ')}]`)
+    }
+    if (effectCycles.length > cap) console.log(`  ... (+${effectCycles.length - cap} more)`)
+}
+
+function printReactDerivedEffects(derivedEffects: readonly ReactDerivedStateEffect[], showFile: boolean, maxPerKind?: number) {
+    if (derivedEffects.length === 0) return
+    const cap = maxPerKind ?? derivedEffects.length
+    console.log(`\nReact Derived-State-in-Effect (${derivedEffects.length}):`)
+    for (const de of derivedEffects.slice(0, cap)) {
+        const loc = showFile ? `${de.file}:${de.line}` : `:${de.line}`
+        console.log(`  ${loc}  ${de.component} ${de.effectName}  deps=[${de.deps.join(', ')}] -> writes=[${de.writtenStates.join(', ')}]`)
+    }
+    if (derivedEffects.length > cap) console.log(`  ... (+${derivedEffects.length - cap} more)`)
+}
+
+function printReactStateMultiWriters(stateMultiWriters: readonly ReactStateMultiWriter[], showFile: boolean, maxPerKind?: number) {
+    if (stateMultiWriters.length === 0) return
+    const cap = maxPerKind ?? stateMultiWriters.length
+    console.log(`\nReact Component Multi-Writer State (${stateMultiWriters.length}):`)
+    for (const mw of stateMultiWriters.slice(0, cap)) {
+        const loc = showFile ? `${mw.file}:${mw.line}` : `:${mw.line}`
+        const sample = mw.writers.slice(0, 6).join(', ') + (mw.writers.length > 6 ? `, +${mw.writers.length - 6}` : '')
+        console.log(`  ${String(mw.writerCount).padStart(2)}w  ${loc}  ${mw.component}.${mw.state}  (${sample})`)
+    }
+    if (stateMultiWriters.length > cap) console.log(`  ... (+${stateMultiWriters.length - cap} more)`)
+}
+
+function printReactWideSubscriptions(wideSubscriptions: readonly ReactWideSubscription[], showFile: boolean, maxPerKind?: number) {
+    if (wideSubscriptions.length === 0) return
+    const cap = maxPerKind ?? wideSubscriptions.length
+    console.log(`\nReact Wide Store Subscriptions (missing selector, ${wideSubscriptions.length}):`)
+    for (const ws of wideSubscriptions.slice(0, cap)) {
+        const loc = showFile ? `${ws.file}:${ws.line}` : `:${ws.line}`
+        console.log(`  ${loc}  ${ws.component}  ${ws.hookName}()  (${ws.selectorCallSites} selector call sites elsewhere)`)
+    }
+    if (wideSubscriptions.length > cap) console.log(`  ... (+${wideSubscriptions.length - cap} more)`)
+}
+
 function printReactGraphFindings(
     splits: readonly ReactComponentSplit[],
     effectCycles: readonly ReactEffectCycle[],
@@ -334,56 +414,11 @@ function printReactGraphFindings(
     showFile: boolean,
     maxPerKind?: number,
 ) {
-    if (splits.length > 0) {
-        const cap = maxPerKind ?? splits.length
-        console.log(`\nLow-Cohesion React Components (React LCOM4 > 2, ${splits.length}):`)
-        for (const s of splits.slice(0, cap)) {
-            const loc = showFile ? `${s.file}:${s.line}` : `:${s.line}`
-            console.log(`  LCOM4=${s.lcom4} (${s.totalStates} states)  ${loc}  ${s.component}`)
-            for (const [i, c] of s.clusters.entries()) {
-                const behs = c.behaviors.slice(0, 4).join(', ') + (c.behaviors.length > 4 ? `, +${c.behaviors.length - 4}` : '')
-                console.log(`    C${i + 1}: state[${c.states.join(', ')}]${behs ? `  beh[${behs}]` : ''}`)
-            }
-        }
-        if (splits.length > cap) console.log(`  ... (+${splits.length - cap} more; run \`--rule reactGraph\`)`)
-    }
-    if (effectCycles.length > 0) {
-        const cap = maxPerKind ?? effectCycles.length
-        console.log(`\nReact Effect Feedback Cycles (${effectCycles.length}):`)
-        for (const ec of effectCycles.slice(0, cap)) {
-            const loc = showFile ? `${ec.file}:${ec.line}` : `:${ec.line}`
-            console.log(`  ${loc}  ${ec.component}: ${ec.effects.map(e => e.name).join(' <-> ')} over [${ec.states.join(', ')}]`)
-        }
-        if (effectCycles.length > cap) console.log(`  ... (+${effectCycles.length - cap} more)`)
-    }
-    if (derivedEffects.length > 0) {
-        const cap = maxPerKind ?? derivedEffects.length
-        console.log(`\nReact Derived-State-in-Effect (${derivedEffects.length}):`)
-        for (const de of derivedEffects.slice(0, cap)) {
-            const loc = showFile ? `${de.file}:${de.line}` : `:${de.line}`
-            console.log(`  ${loc}  ${de.component} ${de.effectName}  deps=[${de.deps.join(', ')}] -> writes=[${de.writtenStates.join(', ')}]`)
-        }
-        if (derivedEffects.length > cap) console.log(`  ... (+${derivedEffects.length - cap} more)`)
-    }
-    if (stateMultiWriters.length > 0) {
-        const cap = maxPerKind ?? stateMultiWriters.length
-        console.log(`\nReact Component Multi-Writer State (${stateMultiWriters.length}):`)
-        for (const mw of stateMultiWriters.slice(0, cap)) {
-            const loc = showFile ? `${mw.file}:${mw.line}` : `:${mw.line}`
-            const sample = mw.writers.slice(0, 6).join(', ') + (mw.writers.length > 6 ? `, +${mw.writers.length - 6}` : '')
-            console.log(`  ${String(mw.writerCount).padStart(2)}w  ${loc}  ${mw.component}.${mw.state}  (${sample})`)
-        }
-        if (stateMultiWriters.length > cap) console.log(`  ... (+${stateMultiWriters.length - cap} more)`)
-    }
-    if (wideSubscriptions.length > 0) {
-        const cap = maxPerKind ?? wideSubscriptions.length
-        console.log(`\nReact Wide Store Subscriptions (missing selector, ${wideSubscriptions.length}):`)
-        for (const ws of wideSubscriptions.slice(0, cap)) {
-            const loc = showFile ? `${ws.file}:${ws.line}` : `:${ws.line}`
-            console.log(`  ${loc}  ${ws.component}  ${ws.hookName}()  (${ws.selectorCallSites} selector call sites elsewhere)`)
-        }
-        if (wideSubscriptions.length > cap) console.log(`  ... (+${wideSubscriptions.length - cap} more)`)
-    }
+    printReactComponentSplits(splits, showFile, maxPerKind)
+    printReactEffectCycles(effectCycles, showFile, maxPerKind)
+    printReactDerivedEffects(derivedEffects, showFile, maxPerKind)
+    printReactStateMultiWriters(stateMultiWriters, showFile, maxPerKind)
+    printReactWideSubscriptions(wideSubscriptions, showFile, maxPerKind)
 }
 
 function compactDetail(detail: string, maxLen: number = 96): string {
@@ -407,6 +442,19 @@ function compactChain(nodes: readonly string[], sep: string = ' -> ', maxNodes: 
     return `${nodes[0]}${sep}…(${nodes.length - 2} hops)…${sep}${nodes[nodes.length - 1]}`
 }
 
+function printFrontendSection<T>(
+    title: string,
+    items: readonly T[],
+    maxPerKind: number | undefined,
+    formatRow: (item: T) => string,
+) {
+    if (items.length === 0) return
+    const cap = maxPerKind ?? items.length
+    console.log(`\n${title} (${items.length}):`)
+    for (const item of items.slice(0, cap)) console.log(`  ${formatRow(item)}`)
+    if (items.length > cap) console.log(`  ... (+${items.length - cap} more; run \`--rule frontend\`)`)
+}
+
 function printFrontendFindings(
     renderBugs: readonly FrontendRenderBug[],
     memoLeaks: readonly FrontendMemoLeak[],
@@ -417,41 +465,78 @@ function printFrontendFindings(
     compact: boolean = false,
 ) {
     const fmtDetail = (d: string) => (compact ? compactDetail(d) : d)
-    if (renderBugs.length > 0) {
-        const cap = maxPerKind ?? renderBugs.length
-        console.log(`\nReact Render & Reconciliation Bugs (${renderBugs.length}):`)
-        for (const r of renderBugs.slice(0, cap)) {
-            const loc = showFile ? `${r.file}:${r.line}` : `:${r.line}`
-            console.log(`  [${r.kind}]  ${loc}  ${r.component}  — ${fmtDetail(r.detail)}`)
-        }
-        if (renderBugs.length > cap) console.log(`  ... (+${renderBugs.length - cap} more; run \`--rule frontend\`)`)
+    const locOf = (f: { file: string, line: number }) => (showFile ? `${f.file}:${f.line}` : `:${f.line}`)
+    printFrontendSection(
+        'React Render & Reconciliation Bugs',
+        renderBugs,
+        maxPerKind,
+        r => `[${r.kind}]  ${locOf(r)}  ${r.component}  — ${fmtDetail(r.detail)}`,
+    )
+    printFrontendSection(
+        'React Memoization & Stability Leaks',
+        memoLeaks,
+        maxPerKind,
+        m => `[${m.kind}]  ${locOf(m)}  ${m.component}  — ${fmtDetail(m.detail)}`,
+    )
+    printFrontendSection(
+        'React Effect Concurrency & Cleanup Hazards',
+        effectHazards,
+        maxPerKind,
+        e => `[${e.kind}]  ${locOf(e)}  ${e.component}  — ${fmtDetail(e.detail)}`,
+    )
+    printFrontendSection(
+        'Browser Pipeline, A11y & Bundle Split Hazards',
+        perfBugs,
+        maxPerKind,
+        p => `[${p.kind}]  ${locOf(p)}  — ${fmtDetail(p.detail)}`,
+    )
+}
+
+function formatSubscriptionEntry(
+    s: ReactComponentAnatomy['subscriptions'][number],
+    storeShallowMap: Readonly<Record<string, boolean>>,
+): string {
+    const eqTag = Object.prototype.hasOwnProperty.call(storeShallowMap, s.hookName)
+        ? (storeShallowMap[s.hookName] || s.usesExternalShallow ? '[shallow]' : '[strict]')
+        : ''
+    const args = s.isIdentitySelector
+        ? '(s=>s!)'
+        : s.selectedFields.length > 0
+            ? `(${s.selectedFields.slice(0, 4).join(',')}${s.selectedFields.length > 4 ? ',…' : ''})`
+            : s.hasSelector ? '(sel)' : '()'
+    return `${s.hookName}${eqTag}${args}`
+}
+
+function printSingleComponentAnatomy(
+    a: ReactComponentAnatomy,
+    storeShallowMap: Readonly<Record<string, boolean>>,
+) {
+    const activeStates = a.states.filter(s => !s.isDomRef).length
+    const domRefs = a.states.filter(s => s.isDomRef).length
+    const effects = a.behaviors.filter(b => b.kind === 'effect' || b.kind === 'layoutEffect').length
+    const domTag = domRefs > 0 ? `, ${domRefs} domRef` : ''
+    const memoTag = a.memoKind && a.memoKind !== 'none' ? ` | memo:${a.memoKind}` : ''
+    const blastTag = (a.renderBlastRadius ?? 0) > 0 ? ` | blast:${a.renderBlastRadius} fibers` : ''
+    console.log(`  :${a.line} ${a.name}  [LCOM4=${a.lcom4} | ${activeStates} state/ref${domTag} | ${effects} effect(s) | ${a.subscriptions.length} sub(s)${memoTag}${blastTag}]`)
+    if (a.inlinedHooks && a.inlinedHooks.length > 0) {
+        console.log(`    inlinedHooks: ${a.inlinedHooks.join(', ')} (share parent Fiber)`)
     }
-    if (memoLeaks.length > 0) {
-        const cap = maxPerKind ?? memoLeaks.length
-        console.log(`\nReact Memoization & Stability Leaks (${memoLeaks.length}):`)
-        for (const m of memoLeaks.slice(0, cap)) {
-            const loc = showFile ? `${m.file}:${m.line}` : `:${m.line}`
-            console.log(`  [${m.kind}]  ${loc}  ${m.component}  — ${fmtDetail(m.detail)}`)
-        }
-        if (memoLeaks.length > cap) console.log(`  ... (+${memoLeaks.length - cap} more; run \`--rule frontend\`)`)
+    const subClusters = a.clusters.filter(c => c.substantive)
+    for (const [i, c] of subClusters.slice(0, 5).entries()) {
+        const behs = c.behaviors.slice(0, 4).join(', ') + (c.behaviors.length > 4 ? `, +${c.behaviors.length - 4}` : '')
+        console.log(`    C${i + 1}: state[${c.states.join(', ')}]${behs ? `  beh[${behs}]` : ''}`)
     }
-    if (effectHazards.length > 0) {
-        const cap = maxPerKind ?? effectHazards.length
-        console.log(`\nReact Effect Concurrency & Cleanup Hazards (${effectHazards.length}):`)
-        for (const e of effectHazards.slice(0, cap)) {
-            const loc = showFile ? `${e.file}:${e.line}` : `:${e.line}`
-            console.log(`  [${e.kind}]  ${loc}  ${e.component}  — ${fmtDetail(e.detail)}`)
-        }
-        if (effectHazards.length > cap) console.log(`  ... (+${effectHazards.length - cap} more; run \`--rule frontend\`)`)
+    if (a.subscriptions.length > 0) {
+        const subs = a.subscriptions.slice(0, 6).map(s => formatSubscriptionEntry(s, storeShallowMap)).join(', ')
+        console.log(`    subs: ${subs}${a.subscriptions.length > 6 ? `, +${a.subscriptions.length - 6}` : ''}`)
     }
-    if (perfBugs.length > 0) {
-        const cap = maxPerKind ?? perfBugs.length
-        console.log(`\nBrowser Pipeline, A11y & Bundle Split Hazards (${perfBugs.length}):`)
-        for (const p of perfBugs.slice(0, cap)) {
-            const loc = showFile ? `${p.file}:${p.line}` : `:${p.line}`
-            console.log(`  [${p.kind}]  ${loc}  — ${fmtDetail(p.detail)}`)
-        }
-        if (perfBugs.length > cap) console.log(`  ... (+${perfBugs.length - cap} more; run \`--rule frontend\`)`)
+    if (a.effectWaterfalls && a.effectWaterfalls.length > 0) {
+        const wf = a.effectWaterfalls.slice(0, 3).map(w => `${w.from}->${w.to}(via ${w.via})`).join(', ')
+        console.log(`    waterfalls: ${wf}${a.effectWaterfalls.length > 3 ? `, +${a.effectWaterfalls.length - 3}` : ''}`)
+    }
+    if (a.renderedChildren.length > 0) {
+        const kids = a.renderedChildren.slice(0, 8).join(', ')
+        console.log(`    renders: ${kids}${a.renderedChildren.length > 8 ? `, +${a.renderedChildren.length - 8}` : ''}`)
     }
 }
 
@@ -463,43 +548,7 @@ function printReactComponentAnatomies(
     if (interesting.length === 0) return
     console.log(`\nReact Fiber X-Ray (${interesting.length} stateful/subscribed component(s)):`)
     for (const a of interesting.slice(0, 6)) {
-        const activeStates = a.states.filter(s => !s.isDomRef).length
-        const domRefs = a.states.filter(s => s.isDomRef).length
-        const effects = a.behaviors.filter(b => b.kind === 'effect' || b.kind === 'layoutEffect').length
-        const domTag = domRefs > 0 ? `, ${domRefs} domRef` : ''
-        const memoTag = a.memoKind && a.memoKind !== 'none' ? ` | memo:${a.memoKind}` : ''
-        const blastTag = (a.renderBlastRadius ?? 0) > 0 ? ` | blast:${a.renderBlastRadius} fibers` : ''
-        console.log(`  :${a.line} ${a.name}  [LCOM4=${a.lcom4} | ${activeStates} state/ref${domTag} | ${effects} effect(s) | ${a.subscriptions.length} sub(s)${memoTag}${blastTag}]`)
-        if (a.inlinedHooks && a.inlinedHooks.length > 0) {
-            console.log(`    inlinedHooks: ${a.inlinedHooks.join(', ')} (share parent Fiber)`)
-        }
-        const subClusters = a.clusters.filter(c => c.substantive)
-        for (const [i, c] of subClusters.slice(0, 5).entries()) {
-            const behs = c.behaviors.slice(0, 4).join(', ') + (c.behaviors.length > 4 ? `, +${c.behaviors.length - 4}` : '')
-            console.log(`    C${i + 1}: state[${c.states.join(', ')}]${behs ? `  beh[${behs}]` : ''}`)
-        }
-        if (a.subscriptions.length > 0) {
-            const subs = a.subscriptions.slice(0, 6).map((s) => {
-                const eqTag = Object.prototype.hasOwnProperty.call(storeShallowMap, s.hookName)
-                    ? (storeShallowMap[s.hookName] || s.usesExternalShallow ? '[shallow]' : '[strict]')
-                    : ''
-                const args = s.isIdentitySelector
-                    ? '(s=>s!)'
-                    : s.selectedFields.length > 0
-                        ? `(${s.selectedFields.slice(0, 4).join(',')}${s.selectedFields.length > 4 ? ',…' : ''})`
-                        : s.hasSelector ? '(sel)' : '()'
-                return `${s.hookName}${eqTag}${args}`
-            }).join(', ')
-            console.log(`    subs: ${subs}${a.subscriptions.length > 6 ? `, +${a.subscriptions.length - 6}` : ''}`)
-        }
-        if (a.effectWaterfalls && a.effectWaterfalls.length > 0) {
-            const wf = a.effectWaterfalls.slice(0, 3).map(w => `${w.from}->${w.to}(via ${w.via})`).join(', ')
-            console.log(`    waterfalls: ${wf}${a.effectWaterfalls.length > 3 ? `, +${a.effectWaterfalls.length - 3}` : ''}`)
-        }
-        if (a.renderedChildren.length > 0) {
-            const kids = a.renderedChildren.slice(0, 8).join(', ')
-            console.log(`    renders: ${kids}${a.renderedChildren.length > 8 ? `, +${a.renderedChildren.length - 8}` : ''}`)
-        }
+        printSingleComponentAnatomy(a, storeShallowMap)
     }
     if (interesting.length > 6) console.log(`  ... (+${interesting.length - 6} more components in file)`)
 }
@@ -998,6 +1047,25 @@ function printMultiWriterItem(mw: SharedStateWriters, verbose: boolean) {
     }
 }
 
+function formatViolationSymTag(report: ArchReport | undefined, v: Violation, maxSyms: number, prefix: string): string {
+    if (!report) return ''
+    const syms = extractFilePairSymbols(report, v.from, v.to)
+    if (syms.length === 0) return ''
+    return `${prefix}${syms.slice(0, maxSyms).join(', ')}${prefix === '(' ? ')' : ''}`
+}
+
+function printCompactViolationGroups(groups: readonly [string, Violation[]][], report?: ArchReport) {
+    const maxGroups = 12
+    for (const [key, list] of groups.slice(0, maxGroups)) {
+        const sample = list.slice(0, 2).map(v => `${v.from}:${v.line}${formatViolationSymTag(report, v, 2, '(')}`).join(', ')
+        const more = list.length > 2 ? ` +${list.length - 2}` : ''
+        console.log(`  ${String(list.length).padStart(3)}  <- ${key}  [${sample}${more}]`)
+    }
+    if (groups.length > maxGroups) {
+        console.log(`  ... (+${groups.length - maxGroups} more targets; zoom into a subdir for exact lines)`)
+    }
+}
+
 function printGroupedViolations(
     title: string,
     items: readonly Violation[],
@@ -1010,38 +1078,17 @@ function printGroupedViolations(
     const groups = by === 'target' ? groupByTarget(items) : groupBySource(items)
 
     if (compactSummary && items.length > 18) {
-        const maxGroups = 12
-        for (const [key, list] of groups.slice(0, maxGroups)) {
-            const sample = list.slice(0, 2).map(v => {
-                const syms = report ? extractFilePairSymbols(report, v.from, v.to) : []
-                const symTag = syms.length > 0 ? `(${syms.slice(0, 2).join(', ')})` : ''
-                return `${v.from}:${v.line}${symTag}`
-            }).join(', ')
-            const more = list.length > 2 ? ` +${list.length - 2}` : ''
-            console.log(`  ${String(list.length).padStart(3)}  <- ${key}  [${sample}${more}]`)
-        }
-        if (groups.length > maxGroups) {
-            console.log(`  ... (+${groups.length - maxGroups} more targets; zoom into a subdir for exact lines)`)
-        }
+        printCompactViolationGroups(groups, report)
         return
     }
 
     for (const [key, list] of groups) {
-        if (by === 'target') {
-            console.log(`  <- ${key} (${list.length})`)
-            for (const v of list) {
-                const syms = report ? extractFilePairSymbols(report, v.from, v.to) : []
-                const symTag = syms.length > 0 ? `  fn: ${syms.slice(0, 3).join(', ')}` : ''
-                console.log(`     ${v.from}:${v.line} [${v.rule}/${v.kind}]${symTag}`)
-            }
-        }
-        else {
-            console.log(`  -> from ${key} (${list.length})`)
-            for (const v of list) {
-                const syms = report ? extractFilePairSymbols(report, v.from, v.to) : []
-                const symTag = syms.length > 0 ? `  fn: ${syms.slice(0, 3).join(', ')}` : ''
-                console.log(`     :${v.line} -> ${v.to} [${v.rule}/${v.kind}]${symTag}`)
-            }
+        const header = by === 'target' ? `  <- ${key} (${list.length})` : `  -> from ${key} (${list.length})`
+        console.log(header)
+        for (const v of list) {
+            const symTag = formatViolationSymTag(report, v, 3, '  fn: ')
+            const loc = by === 'target' ? `${v.from}:${v.line}` : `:${v.line} -> ${v.to}`
+            console.log(`     ${loc} [${v.rule}/${v.kind}]${symTag}`)
         }
     }
 }
@@ -1288,6 +1335,31 @@ function printGlobalRuntimeOverview(report: ArchReport, cmd: string, cap: number
             cap,
         )
     }
+
+    // 10. POI Semantic State Checks (errors only in L0; warns/masked via --rule poiSemantic or --gates)
+    const poiErrors = report.poiSemantic.findings
+        .filter(f => f.severity === 'error')
+        .sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+    if (poiErrors.length > 0) {
+        printCappedLines(
+            'POI Semantic State Defects',
+            poiErrors.map(f => `[${f.kind}] ${f.file}:${f.line}  ${f.container}.${f.symbol} — ${compactDetail(f.detail)}`),
+            'poiSemantic',
+            cmd,
+            cap,
+        )
+    }
+
+    // 11. Unused @archray-ignore directives
+    if (report.scars.unusedIgnores.length > 0) {
+        printCappedLines(
+            'Unused @archray-ignore Directives',
+            report.scars.unusedIgnores.map(u => `[unused-archray-ignore] ${u.file}:${u.line}  ${u.snippet}`),
+            'scars',
+            cmd,
+            cap,
+        )
+    }
 }
 
 export interface OverviewReportOptions {
@@ -1295,33 +1367,7 @@ export interface OverviewReportOptions {
     radar?: boolean
 }
 
-export function printOverviewReport(
-    report: ArchReport,
-    elapsedMs: number,
-    delta?: DeltaReceipt | null,
-    opts?: OverviewReportOptions,
-) {
-    const verbose = opts?.verbose ?? false
-    const radar = opts?.radar ?? false
-    const cmd = report.config.commandName
-    if (verbose) {
-        printContract(report.config)
-        printSummaryTable(report, elapsedMs)
-    }
-    else {
-        printCompactSummary(report, elapsedMs)
-    }
-    printDelta(delta)
-    if (radar) printDiagnosticRadar(report)
-
-    const hubs = computeRootCauseHubs(report)
-    const hubFiles = new Set(hubs.slice(0, 12).map(h => h.file))
-    const tree = expandDirTreeByBudget(report, '', { maxLines: 28, maxChildrenPerDir: 6, hubFiles })
-    if (tree.length > 0) {
-        console.log(`\nDirectory Health Tree (budget-expanded; ★ = root-cause hub; zoom: \`${cmd} <dir|file>\`):`)
-        renderBudgetTree(tree)
-    }
-
+function printOverviewCyclesAndContainers(report: ArchReport, cmd: string) {
     const fileCycles: CycleWithEdges[] = [
         ...report.staticFileCycles.map(files => ({ kind: 'static' as const, files, edges: extractCycleEdges(report, files) })),
         ...report.dynamicFileCycles.map(files => ({ kind: 'dynamic' as const, files, edges: extractCycleEdges(report, files) })),
@@ -1374,7 +1420,46 @@ export function printOverviewReport(
             console.log(`  ... (+${sorted.length - cap} more; run \`${cmd} --rule containerSplit\`)`)
         }
     }
+}
 
+function printOverviewImmediateDead(report: ArchReport, cmd: string) {
+    if (report.dead.unusedFiles.length === 0 && report.dead.unusedDeps.length === 0) return
+    console.log(`\nImmediate Dead Files (${report.dead.unusedFiles.length}) & Deps (${report.dead.unusedDeps.length}):`)
+    for (const f of report.dead.unusedFiles.slice(0, 6)) console.log(`  - unused file: ${f}`)
+    if (report.dead.unusedFiles.length > 6) {
+        console.log(`  - ... (+${report.dead.unusedFiles.length - 6} more unused files; run \`${cmd} --rule dead\`)`)
+    }
+    for (const d of report.dead.unusedDeps) console.log(`  - unused dep:  ${d.name} (${d.file}${d.line ? `:${d.line}` : ''})`)
+}
+
+export function printOverviewReport(
+    report: ArchReport,
+    elapsedMs: number,
+    delta?: DeltaReceipt | null,
+    opts?: OverviewReportOptions,
+) {
+    const verbose = opts?.verbose ?? false
+    const radar = opts?.radar ?? false
+    const cmd = report.config.commandName
+    if (verbose) {
+        printContract(report.config)
+        printSummaryTable(report, elapsedMs)
+    }
+    else {
+        printCompactSummary(report, elapsedMs)
+    }
+    printDelta(delta)
+    if (radar) printDiagnosticRadar(report)
+
+    const hubs = computeRootCauseHubs(report)
+    const hubFiles = new Set(hubs.slice(0, 12).map(h => h.file))
+    const tree = expandDirTreeByBudget(report, '', { maxLines: 28, maxChildrenPerDir: 6, hubFiles })
+    if (tree.length > 0) {
+        console.log(`\nDirectory Health Tree (budget-expanded; ★ = root-cause hub; zoom: \`${cmd} <dir|file>\`):`)
+        renderBudgetTree(tree)
+    }
+
+    printOverviewCyclesAndContainers(report, cmd)
     printReactGraphFindings(
         report.reactGraph.componentSplits,
         report.reactGraph.effectCycles,
@@ -1394,16 +1479,7 @@ export function printOverviewReport(
         true,
     )
     printGlobalRuntimeOverview(report, cmd, 5)
-
-    if (report.dead.unusedFiles.length > 0 || report.dead.unusedDeps.length > 0) {
-        console.log(`\nImmediate Dead Files (${report.dead.unusedFiles.length}) & Deps (${report.dead.unusedDeps.length}):`)
-        for (const f of report.dead.unusedFiles.slice(0, 6)) console.log(`  - unused file: ${f}`)
-        if (report.dead.unusedFiles.length > 6) {
-            console.log(`  - ... (+${report.dead.unusedFiles.length - 6} more unused files; run \`${cmd} --rule dead\`)`)
-        }
-        for (const d of report.dead.unusedDeps) console.log(`  - unused dep:  ${d.name} (${d.file}${d.line ? `:${d.line}` : ''})`)
-    }
-
+    printOverviewImmediateDead(report, cmd)
     printHubs(hubs, 8, true)
 
     if (radar) {
@@ -1420,6 +1496,96 @@ export function printOverviewReport(
 // ============================================================================
 // L1: Directory / Module Zoom (`bun run arch <dir>`)
 // ============================================================================
+function printDirCyclesSection(report: ArchReport, view: ScopedView, dirLabel: string, isCoarseDir: boolean) {
+    printFileCycles(view.fileCycles)
+
+    if (view.crossFileSymbolCycles.length > 0) {
+        console.log(`\nCross-File Function Cycles (${view.crossFileSymbolCycles.length}):`)
+        for (const c of view.crossFileSymbolCycles) console.log(`  - [${c.symbols.length}] ${c.symbols.join(' <-> ')}`)
+    }
+
+    if (view.internalSymbolCycles.length > 0) {
+        console.log(`\nInternal Symbol Hairballs (${view.internalSymbolCycles.length}):`)
+        for (const { cycle, anatomy } of view.internalSymbolCycles) {
+            console.log(`  - ${cycle.file} (${cycle.symbols.length} symbols):`)
+            printOptimalSccCut(report, cycle)
+            printInternalAnatomy(cycle.file!, anatomy, isCoarseDir ? 5 : undefined, report.config.commandName)
+        }
+    }
+
+    if (view.moduleCycles.length > 0) {
+        console.log(`\nModule Cycles Involving ${dirLabel}/ (${view.moduleCycles.length}):`)
+        for (const mc of view.moduleCycles) printModuleCycle(mc, false)
+    }
+}
+
+function printDirStateAndContainersSection(view: ScopedView, isCoarseDir: boolean, hasSubdirs: boolean) {
+    if (view.multiWriters.length > 0) {
+        const cap = isCoarseDir ? 8 : view.multiWriters.length
+        console.log(`\nMulti-Writer Mutable State (${view.multiWriters.length}):`)
+        for (const mw of view.multiWriters.slice(0, cap)) printMultiWriterItem(mw, false)
+        if (view.multiWriters.length > cap) {
+            console.log(`  ... (+${view.multiWriters.length - cap} more; zoom into subdir/file for writer/reader lines)`)
+        }
+    }
+
+    if (view.splitContainers.length > 0) {
+        console.log(`\nLow-Cohesion Classes/Stores (${view.splitContainers.length}):`)
+        for (const c of view.splitContainers) printContainerDetail(c)
+    }
+
+    if (view.splitExports.length > 0) {
+        console.log(`\nMulti-API Disjoint Export Files (${view.splitExports.length}):`)
+        for (const e of view.splitExports) printExportSplitDetail(e, !hasSubdirs)
+    }
+}
+
+function printDirBudgetSection(view: ScopedView, isCoarseDir: boolean) {
+    if (view.fanOut.length > 0) {
+        const cap = isCoarseDir ? 8 : view.fanOut.length
+        console.log(`\nFan-Out Over Budget (${view.fanOut.length}):`)
+        for (const f of view.fanOut.slice(0, cap)) console.log(`  ${String(f.count).padStart(3)}/${f.limit}  ${f.file}`)
+        if (view.fanOut.length > cap) console.log(`  ... (+${view.fanOut.length - cap} more; zoom deeper)`)
+    }
+
+    if (view.hotFunctions.length > 0) {
+        const cap = isCoarseDir ? 8 : view.hotFunctions.length
+        console.log(`\nCognitive Complexity > ${COGNITIVE_LIMIT} (${view.hotFunctions.length}):`)
+        for (const fn of view.hotFunctions.slice(0, cap)) {
+            const hot = isCoarseDir ? '' : formatHotLines(fn, 3)
+            const exp = formatExpandedTag(fn, 2)
+            console.log(`  cog=${String(fn.cognitive).padStart(3)} (cc=${String(fn.cyclomatic).padStart(3)})  ${fn.file}:${fn.line}  ${fn.name}${hot}${exp}`)
+        }
+        if (view.hotFunctions.length > cap) console.log(`  ... (+${view.hotFunctions.length - cap} more; zoom deeper)`)
+    }
+
+    const dirReactOnly = view.reactHotComponents.filter(f => f.cognitive <= COGNITIVE_LIMIT)
+    printReactHotComponents(dirReactOnly, isCoarseDir ? 5 : 10, true)
+    printExpandedHotFunctions(view.expandedHotFunctions.filter(f => f.cognitive <= COGNITIVE_LIMIT), isCoarseDir ? 5 : 10, true)
+    printLogicClones(view.clones, isCoarseDir ? 5 : 10)
+    printHiddenCoChanges(view.hiddenCoChanges, isCoarseDir ? 5 : 10)
+    printShallowDirs(view.shallowDirs, isCoarseDir ? 4 : 8)
+    printUntestedHotspots(view.untestedHotspots, isCoarseDir ? 5 : 8, true)
+}
+
+function printDirDeadSection(
+    report: ArchReport,
+    view: ScopedView,
+    dirLabel: string,
+    isCoarseDir: boolean,
+    hasSubdirs: boolean,
+) {
+    const hasDead = view.deadFiles.length > 0
+        || view.duplicateExports.length > 0
+        || view.deadExports.length > 0
+        || view.deadTypes.length > 0
+    if (!hasDead) return
+    console.log(`\nDead Code in ${dirLabel}/:`)
+    for (const f of view.deadFiles) console.log(`  - unused file: ${f}`)
+    for (const d of view.duplicateExports) console.log(`  - duplicate export: ${d.file}${d.line ? `:${d.line}` : ''} [${d.names.join(' | ')}]`)
+    printDeadByFile(view.deadExports, view.deadTypes, isCoarseDir ? 10 : hasSubdirs ? 20 : undefined, report.config.commandName)
+}
+
 export function printDirReport(report: ArchReport, scope: ResolvedScope, elapsedMs: number, delta?: DeltaReceipt | null) {
     const view = scopeReport(report, scope)
     const dirLabel = scope.path || '.'
@@ -1448,46 +1614,8 @@ export function printDirReport(report: ArchReport, scope: ResolvedScope, elapsed
     }
 
     printHubs(view.hubs, isCoarseDir ? 6 : 10, isCoarseDir)
-    printFileCycles(view.fileCycles)
-
-    if (view.crossFileSymbolCycles.length > 0) {
-        console.log(`\nCross-File Function Cycles (${view.crossFileSymbolCycles.length}):`)
-        for (const c of view.crossFileSymbolCycles) console.log(`  - [${c.symbols.length}] ${c.symbols.join(' <-> ')}`)
-    }
-
-    if (view.internalSymbolCycles.length > 0) {
-        console.log(`\nInternal Symbol Hairballs (${view.internalSymbolCycles.length}):`)
-        for (const { cycle, anatomy } of view.internalSymbolCycles) {
-            console.log(`  - ${cycle.file} (${cycle.symbols.length} symbols):`)
-            printOptimalSccCut(report, cycle)
-            printInternalAnatomy(cycle.file!, anatomy, isCoarseDir ? 5 : undefined, report.config.commandName)
-        }
-    }
-
-    if (view.moduleCycles.length > 0) {
-        console.log(`\nModule Cycles Involving ${dirLabel}/ (${view.moduleCycles.length}):`)
-        for (const mc of view.moduleCycles) printModuleCycle(mc, false)
-    }
-
-    if (view.multiWriters.length > 0) {
-        const cap = isCoarseDir ? 8 : view.multiWriters.length
-        console.log(`\nMulti-Writer Mutable State (${view.multiWriters.length}):`)
-        for (const mw of view.multiWriters.slice(0, cap)) printMultiWriterItem(mw, false)
-        if (view.multiWriters.length > cap) {
-            console.log(`  ... (+${view.multiWriters.length - cap} more; zoom into subdir/file for writer/reader lines)`)
-        }
-    }
-
-    if (view.splitContainers.length > 0) {
-        console.log(`\nLow-Cohesion Classes/Stores (${view.splitContainers.length}):`)
-        for (const c of view.splitContainers) printContainerDetail(c)
-    }
-
-    if (view.splitExports.length > 0) {
-        console.log(`\nMulti-API Disjoint Export Files (${view.splitExports.length}):`)
-        for (const e of view.splitExports) printExportSplitDetail(e, !hasSubdirs)
-    }
-
+    printDirCyclesSection(report, view, dirLabel, isCoarseDir)
+    printDirStateAndContainersSection(view, isCoarseDir, hasSubdirs)
     printReactGraphFindings(
         view.reactSplits,
         view.reactEffectCycles,
@@ -1505,47 +1633,10 @@ export function printDirReport(report: ArchReport, scope: ResolvedScope, elapsed
         true,
         isCoarseDir ? 5 : undefined,
     )
-
     printGroupedViolations(`Outgoing Violations from ${dirLabel}/`, view.violationsOut, 'target', report, isCoarseDir)
     printGroupedViolations(`Incoming Violations into ${dirLabel}/`, view.violationsIn, 'target', report, isCoarseDir)
-
-    if (view.fanOut.length > 0) {
-        const cap = isCoarseDir ? 8 : view.fanOut.length
-        console.log(`\nFan-Out Over Budget (${view.fanOut.length}):`)
-        for (const f of view.fanOut.slice(0, cap)) console.log(`  ${String(f.count).padStart(3)}/${f.limit}  ${f.file}`)
-        if (view.fanOut.length > cap) console.log(`  ... (+${view.fanOut.length - cap} more; zoom deeper)`)
-    }
-
-    if (view.hotFunctions.length > 0) {
-        const cap = isCoarseDir ? 8 : view.hotFunctions.length
-        console.log(`\nCognitive Complexity > ${COGNITIVE_LIMIT} (${view.hotFunctions.length}):`)
-        for (const fn of view.hotFunctions.slice(0, cap)) {
-            const hot = isCoarseDir ? '' : formatHotLines(fn, 3)
-            const exp = formatExpandedTag(fn, 2)
-            console.log(`  cog=${String(fn.cognitive).padStart(3)} (cc=${String(fn.cyclomatic).padStart(3)})  ${fn.file}:${fn.line}  ${fn.name}${hot}${exp}`)
-        }
-        if (view.hotFunctions.length > cap) console.log(`  ... (+${view.hotFunctions.length - cap} more; zoom deeper)`)
-    }
-
-    const dirReactOnly = view.reactHotComponents.filter(f => f.cognitive <= COGNITIVE_LIMIT)
-    printReactHotComponents(dirReactOnly, isCoarseDir ? 5 : 10, true)
-    printExpandedHotFunctions(view.expandedHotFunctions.filter(f => f.cognitive <= COGNITIVE_LIMIT), isCoarseDir ? 5 : 10, true)
-    printLogicClones(view.clones, isCoarseDir ? 5 : 10)
-    printHiddenCoChanges(view.hiddenCoChanges, isCoarseDir ? 5 : 10)
-    printShallowDirs(view.shallowDirs, isCoarseDir ? 4 : 8)
-    printUntestedHotspots(view.untestedHotspots, isCoarseDir ? 5 : 8, true)
-
-    if (
-        view.deadFiles.length > 0
-        || view.duplicateExports.length > 0
-        || view.deadExports.length > 0
-        || view.deadTypes.length > 0
-    ) {
-        console.log(`\nDead Code in ${dirLabel}/:`)
-        for (const f of view.deadFiles) console.log(`  - unused file: ${f}`)
-        for (const d of view.duplicateExports) console.log(`  - duplicate export: ${d.file}${d.line ? `:${d.line}` : ''} [${d.names.join(' | ')}]`)
-        printDeadByFile(view.deadExports, view.deadTypes, isCoarseDir ? 10 : hasSubdirs ? 20 : undefined, report.config.commandName)
-    }
+    printDirBudgetSection(view, isCoarseDir)
+    printDirDeadSection(report, view, dirLabel, isCoarseDir, hasSubdirs)
 
     const nextTargets = tree.filter(n => !n.foldedCount).slice(0, 4).map(n => n.path)
     if (nextTargets.length > 0) {
@@ -1556,6 +1647,139 @@ export function printDirReport(report: ArchReport, scope: ResolvedScope, elapsed
 // ============================================================================
 // L2: File / Function–State Scalpel View (`bun run arch <file>`)
 // ============================================================================
+function printFileCleanReport(report: ArchReport, file: string, view: ScopedView) {
+    for (const si of view.storeInsights) printStoreInsight(si)
+    printFileStateXRay(report, file)
+    printReactComponentAnatomies(view.reactAnatomies, report.reactGraph.storeShallowMap)
+    printReactHotComponents(view.reactHotComponents, undefined, false)
+    printExpandedHotFunctions(view.expandedHotFunctions, undefined, false)
+    printLogicClones(view.clones, 8, file)
+    printHiddenCoChanges(view.hiddenCoChanges, 8, file)
+    printUntestedHotspots(view.untestedHotspots, 6, false)
+    printTestImpact(report.testImpact.get(file))
+    console.log(`\nPASS (${file}): zero architecture & dead-code issues in this file.`)
+}
+
+function printFileCyclesAndStateSection(report: ArchReport, file: string, view: ScopedView) {
+    printGroupedViolations('Outgoing Violations', view.violationsOut, 'source', report)
+    printGroupedViolations('Incoming Violations (illegal callers)', view.violationsIn, 'target', report)
+    printFileCycles(view.fileCycles)
+
+    if (view.crossFileSymbolCycles.length > 0) {
+        console.log(`\nCross-File Function Cycles (${view.crossFileSymbolCycles.length}):`)
+        for (const c of view.crossFileSymbolCycles) console.log(`  - [${c.symbols.length}] ${c.symbols.join(' <-> ')}`)
+    }
+
+    for (const { cycle, anatomy } of view.internalSymbolCycles) {
+        console.log(`\nInternal Symbol Hairball (${cycle.symbols.length} symbols in SCC — sorted by coupling degree):`)
+        printOptimalSccCut(report, cycle)
+        printInternalAnatomy(file, anatomy)
+    }
+
+    if (view.multiWriters.length > 0) {
+        console.log(`\nMulti-Writer Mutable State (${view.multiWriters.length}):`)
+        for (const mw of view.multiWriters) printMultiWriterItem(mw, true)
+    }
+
+    if (view.splitContainers.length > 0) {
+        console.log(`\nLow-Cohesion Classes/Stores (${view.splitContainers.length}):`)
+        for (const c of view.splitContainers) printContainerDetail(c)
+    }
+
+    for (const si of view.storeInsights) printStoreInsight(si)
+    printFileStateXRay(report, file)
+}
+
+function printFileComplexityAndDeadSection(file: string, view: ScopedView) {
+    if (view.splitExports.length > 0) {
+        console.log(`\nMulti-API Disjoint Export Clusters (${view.splitExports.length}):`)
+        for (const e of view.splitExports) printExportSplitDetail(e, true)
+    }
+
+    if (view.hotFunctions.length > 0) {
+        console.log(`\nCognitive Complexity > ${COGNITIVE_LIMIT} (${view.hotFunctions.length}):`)
+        for (const fn of view.hotFunctions) {
+            console.log(`  cog=${String(fn.cognitive).padStart(3)} (cc=${String(fn.cyclomatic).padStart(3)})  :${fn.line}  ${fn.name}${formatHotLines(fn, 4)}${formatReactTag(fn)}${formatExpandedTag(fn, 3)}`)
+        }
+    }
+
+    printReactHotComponents(view.reactHotComponents.filter(f => f.cognitive <= COGNITIVE_LIMIT), undefined, false)
+    printExpandedHotFunctions(view.expandedHotFunctions.filter(f => f.cognitive <= COGNITIVE_LIMIT), undefined, false)
+    printLogicClones(view.clones, 10, file)
+    printHiddenCoChanges(view.hiddenCoChanges, 10, file)
+    printUntestedHotspots(view.untestedHotspots, 6, false)
+
+    const hasDead = view.deadFiles.length > 0
+        || view.duplicateExports.length > 0
+        || view.deadExports.length > 0
+        || view.deadTypes.length > 0
+    if (hasDead) {
+        console.log('\nDead Code:')
+        if (view.deadFiles.length > 0) console.log('  - Entire file is unused (no reachable entry imports it)')
+        for (const d of view.duplicateExports) console.log(`  - duplicate export :${d.line ?? '?'} [${d.names.join(' | ')}]`)
+        if (view.deadExports.length > 0) console.log(`  - unused exports (${view.deadExports.length}): ${view.deadExports.map(e => `${e.name}${e.line ? `:${e.line}` : ''}`).join(', ')}`)
+        if (view.deadTypes.length > 0) console.log(`  - unused types (${view.deadTypes.length}): ${view.deadTypes.map(e => `${e.name}${e.line ? `:${e.line}` : ''}`).join(', ')}`)
+    }
+}
+
+function formatWeightedDep(d: WeightedDep): string {
+    if (d.kind === 'dynamic') return `${d.to} (dynamic)`
+    if (d.symbols.length === 0) return d.to
+    if (d.symbols.includes('*')) return `${d.to} (*)`
+    const symList = d.symbols.length <= 2 ? d.symbols.join(',') : `${d.symbols.slice(0, 2).join(',')},+${d.symbols.length - 2}`
+    return `${d.to} (${d.symbols.length}: ${symList})`
+}
+
+function printFileDependenciesSection(
+    weightedDeps: readonly WeightedDep[],
+    fanLimit: number,
+    incomingImporters: readonly string[],
+) {
+    if (weightedDeps.length > 0) {
+        if (weightedDeps.length > fanLimit) {
+            const thin = weightedDeps.filter(d => d.symbolCount > 0 && d.symbolCount <= 2)
+            if (thin.length > 0) {
+                console.log(`\nThin Dependencies (1–2 symbols — cheapest fanOut cuts, ${thin.length} of ${weightedDeps.length}):`)
+                for (const d of thin.slice(0, 12)) console.log(`  - ${formatWeightedDep(d)}`)
+                if (thin.length > 12) console.log(`  - ... (+${thin.length - 12} more thin deps)`)
+            }
+        }
+
+        const byMod = new Map<string, WeightedDep[]>()
+        for (const dep of weightedDeps) {
+            const list = byMod.get(dep.module) ?? []
+            list.push(dep)
+            byMod.set(dep.module, list)
+        }
+        console.log(`\nRuntime Dependencies (${weightedDeps.length} across ${byMod.size} modules, weighted by imported symbols):`)
+        for (const [m, deps] of [...byMod.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))) {
+            const sorted = [...deps].sort((a, b) => a.symbolCount - b.symbolCount || a.to.localeCompare(b.to))
+            console.log(`  ${m.padEnd(24)} (${deps.length}): ${sorted.map(formatWeightedDep).join(', ')}`)
+        }
+    }
+
+    if (incomingImporters.length > 0) {
+        const shown = incomingImporters.slice(0, 15)
+        const more = incomingImporters.length > 15 ? ` (+${incomingImporters.length - 15} more)` : ''
+        console.log(`\nIncoming Importers (${incomingImporters.length}): ${shown.join(', ')}${more}`)
+    }
+}
+
+function printFileL3Hints(file: string, view: ScopedView, cmd: string) {
+    const l3Hints: string[] = []
+    if (view.multiWriters[0]) {
+        const mw = view.multiWriters[0]
+        const sym = mw.container ? `${mw.container}.${mw.stateName}` : mw.stateName
+        l3Hints.push(`\`${cmd} ${file}::${sym}\``)
+    }
+    if (view.hotFunctions[0]) {
+        l3Hints.push(`\`${cmd} ${file}:${view.hotFunctions[0].line}\``)
+    }
+    if (l3Hints.length > 0) {
+        console.log(`\nL3 Symbol Zoom: ${l3Hints.join(' | ')}`)
+    }
+}
+
 export function printFileReport(report: ArchReport, scope: ResolvedScope, elapsedMs: number, delta?: DeltaReceipt | null) {
     const file = scope.path
     const view = scopeReport(report, scope)
@@ -1577,51 +1801,11 @@ export function printFileReport(report: ArchReport, scope: ResolvedScope, elapse
     printDelta(delta)
 
     if (!view.hasIssues) {
-        if (view.storeInsights.length > 0) {
-            for (const si of view.storeInsights) printStoreInsight(si)
-        }
-        printFileStateXRay(report, file)
-        printReactComponentAnatomies(view.reactAnatomies, report.reactGraph.storeShallowMap)
-        printReactHotComponents(view.reactHotComponents, undefined, false)
-        printExpandedHotFunctions(view.expandedHotFunctions, undefined, false)
-        printLogicClones(view.clones, 8, file)
-        printHiddenCoChanges(view.hiddenCoChanges, 8, file)
-        printUntestedHotspots(view.untestedHotspots, 6, false)
-        printTestImpact(report.testImpact.get(file))
-        console.log(`\nPASS (${file}): zero architecture & dead-code issues in this file.`)
+        printFileCleanReport(report, file, view)
         return
     }
 
-    printGroupedViolations('Outgoing Violations', view.violationsOut, 'source', report)
-    printGroupedViolations('Incoming Violations (illegal callers)', view.violationsIn, 'target', report)
-    printFileCycles(view.fileCycles)
-
-    if (view.crossFileSymbolCycles.length > 0) {
-        console.log(`\nCross-File Function Cycles (${view.crossFileSymbolCycles.length}):`)
-        for (const c of view.crossFileSymbolCycles) console.log(`  - [${c.symbols.length}] ${c.symbols.join(' <-> ')}`)
-    }
-
-    if (view.internalSymbolCycles.length > 0) {
-        for (const { cycle, anatomy } of view.internalSymbolCycles) {
-            console.log(`\nInternal Symbol Hairball (${cycle.symbols.length} symbols in SCC — sorted by coupling degree):`)
-            printOptimalSccCut(report, cycle)
-            printInternalAnatomy(file, anatomy)
-        }
-    }
-
-    if (view.multiWriters.length > 0) {
-        console.log(`\nMulti-Writer Mutable State (${view.multiWriters.length}):`)
-        for (const mw of view.multiWriters) printMultiWriterItem(mw, true)
-    }
-
-    if (view.splitContainers.length > 0) {
-        console.log(`\nLow-Cohesion Classes/Stores (${view.splitContainers.length}):`)
-        for (const c of view.splitContainers) printContainerDetail(c)
-    }
-
-    for (const si of view.storeInsights) printStoreInsight(si)
-    printFileStateXRay(report, file)
-
+    printFileCyclesAndStateSection(report, file, view)
     printReactGraphFindings(
         view.reactSplits,
         view.reactEffectCycles,
@@ -1638,94 +1822,10 @@ export function printFileReport(report: ArchReport, scope: ResolvedScope, elapse
         false,
     )
     printReactComponentAnatomies(view.reactAnatomies, report.reactGraph.storeShallowMap)
-
-    if (view.splitExports.length > 0) {
-        console.log(`\nMulti-API Disjoint Export Clusters (${view.splitExports.length}):`)
-        for (const e of view.splitExports) printExportSplitDetail(e, true)
-    }
-
-    if (view.hotFunctions.length > 0) {
-        console.log(`\nCognitive Complexity > ${COGNITIVE_LIMIT} (${view.hotFunctions.length}):`)
-        for (const fn of view.hotFunctions) {
-            console.log(`  cog=${String(fn.cognitive).padStart(3)} (cc=${String(fn.cyclomatic).padStart(3)})  :${fn.line}  ${fn.name}${formatHotLines(fn, 4)}${formatReactTag(fn)}${formatExpandedTag(fn, 3)}`)
-        }
-    }
-
-    const fileReactExtra = view.reactHotComponents.filter(f => f.cognitive <= COGNITIVE_LIMIT)
-    printReactHotComponents(fileReactExtra, undefined, false)
-    const fileExpandedExtra = view.expandedHotFunctions.filter(f => f.cognitive <= COGNITIVE_LIMIT)
-    printExpandedHotFunctions(fileExpandedExtra, undefined, false)
-    printLogicClones(view.clones, 10, file)
-    printHiddenCoChanges(view.hiddenCoChanges, 10, file)
-    printUntestedHotspots(view.untestedHotspots, 6, false)
-
-    if (
-        view.deadFiles.length > 0
-        || view.duplicateExports.length > 0
-        || view.deadExports.length > 0
-        || view.deadTypes.length > 0
-    ) {
-        console.log('\nDead Code:')
-        if (view.deadFiles.length > 0) console.log('  - Entire file is unused (no reachable entry imports it)')
-        for (const d of view.duplicateExports) console.log(`  - duplicate export :${d.line ?? '?'} [${d.names.join(' | ')}]`)
-        if (view.deadExports.length > 0) console.log(`  - unused exports (${view.deadExports.length}): ${view.deadExports.map(e => `${e.name}${e.line ? `:${e.line}` : ''}`).join(', ')}`)
-        if (view.deadTypes.length > 0) console.log(`  - unused types (${view.deadTypes.length}): ${view.deadTypes.map(e => `${e.name}${e.line ? `:${e.line}` : ''}`).join(', ')}`)
-    }
-
-    if (weightedDeps.length > 0) {
-        const formatDep = (d: typeof weightedDeps[number]) => {
-            if (d.kind === 'dynamic') return `${d.to} (dynamic)`
-            if (d.symbols.length === 0) return d.to
-            if (d.symbols.includes('*')) return `${d.to} (*)`
-            const symList = d.symbols.length <= 2 ? d.symbols.join(',') : `${d.symbols.slice(0, 2).join(',')},+${d.symbols.length - 2}`
-            return `${d.to} (${d.symbols.length}: ${symList})`
-        }
-
-        if (weightedDeps.length > fanLimit) {
-            const thin = weightedDeps.filter(d => d.symbolCount > 0 && d.symbolCount <= 2)
-            if (thin.length > 0) {
-                console.log(`\nThin Dependencies (1–2 symbols — cheapest fanOut cuts, ${thin.length} of ${weightedDeps.length}):`)
-                for (const d of thin.slice(0, 12)) {
-                    console.log(`  - ${formatDep(d)}`)
-                }
-                if (thin.length > 12) console.log(`  - ... (+${thin.length - 12} more thin deps)`)
-            }
-        }
-
-        const byMod = new Map<string, typeof weightedDeps>()
-        for (const dep of weightedDeps) {
-            const list = byMod.get(dep.module) ?? []
-            list.push(dep)
-            byMod.set(dep.module, list)
-        }
-        console.log(`\nRuntime Dependencies (${weightedDeps.length} across ${byMod.size} modules, weighted by imported symbols):`)
-        for (const [m, deps] of [...byMod.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))) {
-            const sorted = [...deps].sort((a, b) => a.symbolCount - b.symbolCount || a.to.localeCompare(b.to))
-            console.log(`  ${m.padEnd(24)} (${deps.length}): ${sorted.map(formatDep).join(', ')}`)
-        }
-    }
-
-    if (incomingImporters.length > 0) {
-        const shown = incomingImporters.slice(0, 15)
-        const more = incomingImporters.length > 15 ? ` (+${incomingImporters.length - 15} more)` : ''
-        console.log(`\nIncoming Importers (${incomingImporters.length}): ${shown.join(', ')}${more}`)
-    }
-
+    printFileComplexityAndDeadSection(file, view)
+    printFileDependenciesSection(weightedDeps, fanLimit, incomingImporters)
     printTestImpact(report.testImpact.get(file))
-
-    const cmd = report.config.commandName
-    const l3Hints: string[] = []
-    if (view.multiWriters[0]) {
-        const mw = view.multiWriters[0]
-        const sym = mw.container ? `${mw.container}.${mw.stateName}` : mw.stateName
-        l3Hints.push(`\`${cmd} ${file}::${sym}\``)
-    }
-    if (view.hotFunctions[0]) {
-        l3Hints.push(`\`${cmd} ${file}:${view.hotFunctions[0].line}\``)
-    }
-    if (l3Hints.length > 0) {
-        console.log(`\nL3 Symbol Zoom: ${l3Hints.join(' | ')}`)
-    }
+    printFileL3Hints(file, view, report.config.commandName)
 }
 
 // ============================================================================
@@ -1744,20 +1844,7 @@ export function symbolHasIssues(info: SymbolInspection): boolean {
     )
 }
 
-export function printSymbolReport(
-    info: SymbolInspection,
-    elapsedMs: number,
-    delta?: DeltaReceipt | null,
-    config?: ResolvedArchrayConfig,
-) {
-    const cls = classifyFile(info.file, config)
-    const mutTag = info.mutable ? ':mut' : ''
-    const expTag = info.exported ? 'exported' : 'local'
-    const range = info.endLine > info.line ? `:${info.line}-${info.endLine}` : `:${info.line}`
-    console.log(`\nSymbol Scalpel: ${info.file}::${info.name}  [${info.kind}${mutTag}, ${expTag}, ${range}] (${elapsedMs}ms)`)
-    console.log(`  Layer:  ${cls.process} | layer ${cls.layer} (${cls.layerName}) | module: ${cls.module} | matched via ${info.resolvedBy}`)
-    printDelta(delta)
-
+function printSymbolComplexitySection(info: SymbolInspection) {
     if (info.complexity) {
         const status = info.complexity.cognitive > COGNITIVE_LIMIT ? `OVER BUDGET (>${COGNITIVE_LIMIT})` : `ok (<=${COGNITIVE_LIMIT})`
         const fnTag = info.complexity.name !== info.name ? ` (${info.complexity.name} :${info.complexity.line})` : ''
@@ -1777,299 +1864,317 @@ export function printSymbolReport(
             console.log(`    cog=${String(fn.cognitive).padStart(3)} (cc=${String(fn.cyclomatic).padStart(3)})  :${fn.line}  ${fn.name}${formatHotLines(fn, 4)}`)
         }
     }
+}
 
-    if (info.writers.length > 0 || info.readers.length > 0) {
-        console.log(`\nState Access (${info.writers.length} writer(s), ${info.readers.length} reader(s)):`)
-        if (info.writers.length > 0) console.log(`  Writers: ${formatAccessSites(info.writers, 20)}`)
-        if (info.readers.length > 0) console.log(`  Readers: ${formatAccessSites(info.readers, 20)}`)
-    }
-
-    if (info.fieldWrites.length > 0 || info.fieldReads.length > 0) {
-        console.log(`\nFields Touched (${info.fieldWrites.length} write(s), ${info.fieldReads.length} read(s)):`)
-        if (info.fieldWrites.length > 0) console.log(`  Writes: ${formatAccessSites(info.fieldWrites, 24)}`)
-        if (info.fieldReads.length > 0) console.log(`  Reads:  ${formatAccessSites(info.fieldReads, 24)}`)
-    }
-
-    if (info.stateIr) {
-        const s = info.stateIr
-        if (s.entity) {
-            console.log(`\nUnified State Entity [${s.entity.library}] ${s.entity.name} (${s.readers.length} reader(s), ${s.writers.length} writer(s)):`)
-            if (s.readers.length > 0) {
-                console.log(`  Readers: ${s.readers.slice(0, 10).map(r => `${r.file}:${r.line}(${r.symbol})`).join(', ')}${s.readers.length > 10 ? ` +${s.readers.length - 10}` : ''}`)
-            }
-            if (s.writers.length > 0) {
-                console.log(`  Writers: ${s.writers.slice(0, 10).map(w => `${w.file}:${w.line}(${w.symbol}:${w.kind})`).join(', ')}${s.writers.length > 10 ? ` +${s.writers.length - 10}` : ''}`)
-            }
-            if (s.derivedFrom.length > 0) {
-                console.log(`  Derived From: ${s.derivedFrom.slice(0, 8).map(d => `${d.fromEntityId}(${d.via})`).join(', ')}`)
-            }
-            if (s.derivedTo.length > 0) {
-                console.log(`  Feeds Into:   ${s.derivedTo.slice(0, 8).map(d => `${d.toEntityId}(${d.via})`).join(', ')}`)
-            }
+function printSymbolStateIrSection(s: NonNullable<SymbolInspection['stateIr']>) {
+    if (s.entity) {
+        console.log(`\nUnified State Entity [${s.entity.library}] ${s.entity.name} (${s.readers.length} reader(s), ${s.writers.length} writer(s)):`)
+        if (s.readers.length > 0) {
+            console.log(`  Readers: ${s.readers.slice(0, 10).map(r => `${r.file}:${r.line}(${r.symbol})`).join(', ')}${s.readers.length > 10 ? ` +${s.readers.length - 10}` : ''}`)
         }
-        if (s.readsEntities.length > 0 || s.writesEntities.length > 0) {
-            console.log(`\nUnified State Touched (reads=${s.readsEntities.length}, writes=${s.writesEntities.length}):`)
-            if (s.readsEntities.length > 0) {
-                console.log(`  Reads:  ${s.readsEntities.slice(0, 10).map(r => `[${r.entity.library}] ${r.entity.name}:${r.site.line}`).join(', ')}`)
-            }
-            if (s.writesEntities.length > 0) {
-                console.log(`  Writes: ${s.writesEntities.slice(0, 10).map(w => `[${w.entity.library}] ${w.entity.name}:${w.site.line}(${w.site.kind})`).join(', ')}`)
-            }
+        if (s.writers.length > 0) {
+            console.log(`  Writers: ${s.writers.slice(0, 10).map(w => `${w.file}:${w.line}(${w.symbol}:${w.kind})`).join(', ')}${s.writers.length > 10 ? ` +${s.writers.length - 10}` : ''}`)
+        }
+        if (s.derivedFrom.length > 0) {
+            console.log(`  Derived From: ${s.derivedFrom.slice(0, 8).map(d => `${d.fromEntityId}(${d.via})`).join(', ')}`)
+        }
+        if (s.derivedTo.length > 0) {
+            console.log(`  Feeds Into:   ${s.derivedTo.slice(0, 8).map(d => `${d.toEntityId}(${d.via})`).join(', ')}`)
         }
     }
-
-    if (info.internalCycle) {
-        const ic = info.internalCycle
-        console.log(`\nInternal SCC Hairball (${ic.size} symbols; in=${ic.inCount}, out=${ic.outCount}):`)
-        console.log(`  Peers: ${ic.peers.join(', ')}`)
+    if (s.readsEntities.length > 0 || s.writesEntities.length > 0) {
+        console.log(`\nUnified State Touched (reads=${s.readsEntities.length}, writes=${s.writesEntities.length}):`)
+        if (s.readsEntities.length > 0) {
+            console.log(`  Reads:  ${s.readsEntities.slice(0, 10).map(r => `[${r.entity.library}] ${r.entity.name}:${r.site.line}`).join(', ')}`)
+        }
+        if (s.writesEntities.length > 0) {
+            console.log(`  Writes: ${s.writesEntities.slice(0, 10).map(w => `[${w.entity.library}] ${w.entity.name}:${w.site.line}(${w.site.kind})`).join(', ')}`)
+        }
     }
+}
 
-    if (info.crossFileCycles.length > 0) {
-        console.log(`\nCross-File Function Cycles (${info.crossFileCycles.length}):`)
-        for (const c of info.crossFileCycles) console.log(`  - [${c.symbols.length}] ${c.symbols.join(' <-> ')}`)
+function printSymbolCallersSection(info: SymbolInspection, skipEmptyFieldRefs: boolean) {
+    if (info.callers.length === 0) {
+        if (!skipEmptyFieldRefs) console.log('\nCallers / References In (0): none')
+        return
     }
-
-    if (info.deadStatus.length > 0) {
-        console.log(`\nDead Status: ${info.deadStatus.join(', ')}`)
+    console.log(`\nCallers / References In (${info.callers.length}):`)
+    for (const c of info.callers.slice(0, 30)) {
+        const loc = c.file === info.file ? '(same file)' : c.file
+        const lines = c.callLines.length > 0 ? c.callLines.slice(0, 4).map(l => `:${l}`).join(',') : `:${c.targetLine}`
+        const tag = c.via ? `via ${c.via}` : (c.mutable ? `${c.kind}:mut` : c.kind)
+        console.log(`  <- ${loc} ${lines.padEnd(14)} ${c.name} [${tag}]`)
     }
+    if (info.callers.length > 30) console.log(`  ... (+${info.callers.length - 30} more callers)`)
+}
 
+function printSymbolCalleesSection(info: SymbolInspection, skipEmptyFieldRefs: boolean) {
+    if (info.callees.length === 0) {
+        if (!skipEmptyFieldRefs) console.log('\nCallees / References Out (0): none')
+        return
+    }
+    console.log(`\nCallees / References Out (${info.callees.length}):`)
+    for (const c of info.callees.slice(0, 30)) {
+        const loc = c.file === info.file ? `:${c.targetLine}` : `${c.file}:${c.targetLine}`
+        const at = c.callLines.length > 0 ? `@${c.callLines.slice(0, 3).map(l => `:${l}`).join(',')}` : ''
+        const mut = c.mutable ? `${c.kind}:mut` : c.kind
+        console.log(`  -> ${at.padEnd(14)} ${c.name} [${mut}]  (${loc})`)
+    }
+    if (info.callees.length > 30) console.log(`  ... (+${info.callees.length - 30} more callees)`)
+}
+
+function printSymbolCallersAndCallees(info: SymbolInspection) {
     const skipEmptyFieldRefs = info.kind === 'field' && (info.writers.length > 0 || info.readers.length > 0)
-    if (info.callers.length > 0) {
-        console.log(`\nCallers / References In (${info.callers.length}):`)
-        for (const c of info.callers.slice(0, 30)) {
-            const loc = c.file === info.file ? '(same file)' : c.file
-            const lines = c.callLines.length > 0 ? c.callLines.slice(0, 4).map(l => `:${l}`).join(',') : `:${c.targetLine}`
-            const tag = c.via ? `via ${c.via}` : (c.mutable ? `${c.kind}:mut` : c.kind)
-            console.log(`  <- ${loc} ${lines.padEnd(14)} ${c.name} [${tag}]`)
-        }
-        if (info.callers.length > 30) console.log(`  ... (+${info.callers.length - 30} more callers)`)
-    }
-    else if (!skipEmptyFieldRefs) {
-        console.log('\nCallers / References In (0): none')
-    }
+    printSymbolCallersSection(info, skipEmptyFieldRefs)
+    printSymbolCalleesSection(info, skipEmptyFieldRefs)
+}
 
-    if (info.callees.length > 0) {
-        console.log(`\nCallees / References Out (${info.callees.length}):`)
-        for (const c of info.callees.slice(0, 30)) {
-            const loc = c.file === info.file ? `:${c.targetLine}` : `${c.file}:${c.targetLine}`
-            const at = c.callLines.length > 0 ? `@${c.callLines.slice(0, 3).map(l => `:${l}`).join(',')}` : ''
-            const mut = c.mutable ? `${c.kind}:mut` : c.kind
-            console.log(`  -> ${at.padEnd(14)} ${c.name} [${mut}]  (${loc})`)
-        }
-        if (info.callees.length > 30) console.log(`  ... (+${info.callees.length - 30} more callees)`)
-    }
-    else if (!skipEmptyFieldRefs) {
-        console.log('\nCallees / References Out (0): none')
-    }
-
+function printSymbolFooterSections(info: SymbolInspection) {
     if (info.relatedViolations.length > 0) {
         console.log(`\nRelated File Violations (${info.relatedViolations.length}):`)
         for (const v of info.relatedViolations.slice(0, 15)) {
             console.log(`  - ${v.from}:${v.line} -> ${v.to} [${v.rule}/${v.kind}]`)
         }
     }
-
     if (info.clones.length > 0) {
         printLogicClones(info.clones, 8, info.file)
     }
-
     if (info.testReachability === 'none') {
         const crapTag = info.crapScore !== undefined ? ` (CRAP=${info.crapScore})` : ''
         console.log(`\nTest Reachability: none (0 direct/1-hop test imports)${crapTag}`)
     }
     printTestImpact(info.tests)
+}
+
+export function printSymbolReport(
+    info: SymbolInspection,
+    elapsedMs: number,
+    delta?: DeltaReceipt | null,
+    config?: ResolvedArchrayConfig,
+) {
+    const cls = classifyFile(info.file, config)
+    const mutTag = info.mutable ? ':mut' : ''
+    const expTag = info.exported ? 'exported' : 'local'
+    const range = info.endLine > info.line ? `:${info.line}-${info.endLine}` : `:${info.line}`
+    console.log(`\nSymbol Scalpel: ${info.file}::${info.name}  [${info.kind}${mutTag}, ${expTag}, ${range}] (${elapsedMs}ms)`)
+    console.log(`  Layer:  ${cls.process} | layer ${cls.layer} (${cls.layerName}) | module: ${cls.module} | matched via ${info.resolvedBy}`)
+    printDelta(delta)
+    printSymbolComplexitySection(info)
+
+    if (info.writers.length > 0 || info.readers.length > 0) {
+        console.log(`\nState Access (${info.writers.length} writer(s), ${info.readers.length} reader(s)):`)
+        if (info.writers.length > 0) console.log(`  Writers: ${formatAccessSites(info.writers, 20)}`)
+        if (info.readers.length > 0) console.log(`  Readers: ${formatAccessSites(info.readers, 20)}`)
+    }
+    if (info.fieldWrites.length > 0 || info.fieldReads.length > 0) {
+        console.log(`\nFields Touched (${info.fieldWrites.length} write(s), ${info.fieldReads.length} read(s)):`)
+        if (info.fieldWrites.length > 0) console.log(`  Writes: ${formatAccessSites(info.fieldWrites, 24)}`)
+        if (info.fieldReads.length > 0) console.log(`  Reads:  ${formatAccessSites(info.fieldReads, 24)}`)
+    }
+    if (info.stateIr) printSymbolStateIrSection(info.stateIr)
+    if (info.internalCycle) {
+        console.log(`\nInternal SCC Hairball (${info.internalCycle.size} symbols; in=${info.internalCycle.inCount}, out=${info.internalCycle.outCount}):`)
+        console.log(`  Peers: ${info.internalCycle.peers.join(', ')}`)
+    }
+    if (info.crossFileCycles.length > 0) {
+        console.log(`\nCross-File Function Cycles (${info.crossFileCycles.length}):`)
+        for (const c of info.crossFileCycles) console.log(`  - [${c.symbols.length}] ${c.symbols.join(' <-> ')}`)
+    }
+    if (info.deadStatus.length > 0) {
+        console.log(`\nDead Status: ${info.deadStatus.join(', ')}`)
+    }
+
+    printSymbolCallersAndCallees(info)
+    printSymbolFooterSections(info)
     console.log(`\nZoom out: \`${config?.commandName ?? 'archray'} ${info.file}\``)
 }
 
 // ============================================================================
 // Horizontal Rule Slice (`bun run arch --rule <name>`)
 // ============================================================================
-export function printRuleReport(report: ArchReport, rule: RuleFilter, elapsedMs: number): boolean {
-    console.log(`\nRule Slice: ${rule} (${elapsedMs}ms)`)
-    let count = 0
+function printDeadCodeDetails(dead: ArchReport['dead']): number {
+    const count = dead.unusedFiles.length
+        + dead.unusedDeps.length
+        + dead.duplicateExports.length
+        + dead.unusedExports.length
+        + dead.unusedTypes.length
+    if (dead.unusedFiles.length > 0) {
+        console.log(`  Unused files (${dead.unusedFiles.length}):`)
+        for (const f of dead.unusedFiles) console.log(`    - ${f}`)
+    }
+    if (dead.unusedDeps.length > 0) {
+        console.log(`  Unused deps (${dead.unusedDeps.length}):`)
+        for (const d of dead.unusedDeps) console.log(`    - ${d.name} (${d.file}${d.line ? `:${d.line}` : ''})`)
+    }
+    if (dead.duplicateExports.length > 0) {
+        console.log(`  Duplicate exports (${dead.duplicateExports.length}):`)
+        for (const d of dead.duplicateExports) console.log(`    - ${d.file}${d.line ? `:${d.line}` : ''} [${d.names.join(' | ')}]`)
+    }
+    printDeadByFile(dead.unusedExports, dead.unusedTypes)
+    return count
+}
 
-    if ((FILE_RULES as readonly string[]).includes(rule)) {
-        const items = report.violations.filter(v => v.rule === rule)
-        count = items.length
-        printGroupedViolations(rule, items, 'target', report)
+function printReactGraphRuleSlice(report: ArchReport): number {
+    const rg: ReactGraphReport = report.reactGraph
+    const count = rg.componentSplits.length
+        + rg.effectCycles.length
+        + rg.derivedStateEffects.length
+        + rg.stateMultiWriters.length
+        + rg.wideSubscriptions.length
+    console.log(`\nReact Function–State Graph (${rg.componentsAnalyzed} components, ${rg.hooksAnalyzed} hooks):`)
+    printReactGraphFindings(
+        rg.componentSplits,
+        rg.effectCycles,
+        rg.derivedStateEffects,
+        rg.stateMultiWriters,
+        rg.wideSubscriptions,
+        true,
+    )
+    return count
+}
+
+function printCochangeRuleSlice(report: ArchReport): number {
+    if (report.git.topHotspots.length > 0) {
+        console.log(`\nTop Git Churn Hotspots (12m, ${report.git.commitsAnalyzed} commits analyzed, ${report.git.commitsSkipped} bulk skipped):`)
+        for (const h of report.git.topHotspots.slice(0, 20)) {
+            console.log(`  ${String(h.commits).padStart(4)} commits  churn=${String(h.weightedChurn.toFixed(1)).padStart(5)}  ${h.file}`)
+        }
     }
-    else if (rule === 'staticFileCycle') {
-        count = report.staticFileCycles.length
+    printHiddenCoChanges(report.git.hiddenCoChanges)
+    return report.git.hiddenCoChanges.length
+}
+
+const RULE_SLICE_PRINTERS: Readonly<Partial<Record<RuleFilter, (report: ArchReport) => number>>> = {
+    staticFileCycle: (report) => {
         printFileCycles(report.staticFileCycles.map(files => ({ kind: 'static', files, edges: extractCycleEdges(report, files) })))
-    }
-    else if (rule === 'dynamicFileCycle') {
-        count = report.dynamicFileCycles.length
+        return report.staticFileCycles.length
+    },
+    dynamicFileCycle: (report) => {
         printFileCycles(report.dynamicFileCycles.map(files => ({ kind: 'dynamic', files, edges: extractCycleEdges(report, files) })))
-    }
-    else if (rule === 'crossFileSymbolCycle') {
-        count = report.crossFileSymbolCycles.length
+        return report.dynamicFileCycles.length
+    },
+    crossFileSymbolCycle: (report) => {
         for (const c of report.crossFileSymbolCycles) console.log(`  - [${c.symbols.length}] ${c.symbols.join(' <-> ')}`)
-    }
-    else if (rule === 'internalSymbolCycle') {
-        count = report.internalSymbolCycles.length
+        return report.crossFileSymbolCycles.length
+    },
+    internalSymbolCycle: (report) => {
         for (const c of report.internalSymbolCycles) {
             console.log(`  - ${c.file} (${c.symbols.length} symbols):`)
             printOptimalSccCut(report, c)
             printInternalAnatomy(c.file!, extractInternalCycleAnatomy(report, c))
         }
-    }
-    else if (rule === 'moduleCycle') {
-        count = report.moduleCycles.length
+        return report.internalSymbolCycles.length
+    },
+    moduleCycle: (report) => {
         for (const mc of report.moduleCycles) printModuleCycle(mc, true)
-    }
-    else if (rule === 'fanOut') {
-        count = report.fanOut.length
+        return report.moduleCycles.length
+    },
+    fanOut: (report) => {
         for (const f of report.fanOut) console.log(`  ${String(f.count).padStart(3)}/${f.limit}  ${f.file}`)
-    }
-    else if (rule === 'cognitive') {
-        count = report.hotFunctions.length
+        return report.fanOut.length
+    },
+    cognitive: (report) => {
         for (const fn of report.hotFunctions) {
             console.log(`  cog=${String(fn.cognitive).padStart(3)} (cc=${String(fn.cyclomatic).padStart(3)})  ${fn.file}:${fn.line}  ${fn.name}${formatExpandedTag(fn, 2)}`)
         }
-    }
-    else if (rule === 'react') {
-        count = report.reactHotComponents.length
+        return report.hotFunctions.length
+    },
+    react: (report) => {
         printReactHotComponents(report.reactHotComponents, undefined, true)
-    }
-    else if (rule === 'reactGraph') {
-        const rg: ReactGraphReport = report.reactGraph
-        count = rg.componentSplits.length
-            + rg.effectCycles.length
-            + rg.derivedStateEffects.length
-            + rg.stateMultiWriters.length
-            + rg.wideSubscriptions.length
-        console.log(`\nReact Function–State Graph (${rg.componentsAnalyzed} components, ${rg.hooksAnalyzed} hooks):`)
-        printReactGraphFindings(
-            rg.componentSplits,
-            rg.effectCycles,
-            rg.derivedStateEffects,
-            rg.stateMultiWriters,
-            rg.wideSubscriptions,
-            true,
-        )
-    }
-    else if (rule === 'frontend') {
+        return report.reactHotComponents.length
+    },
+    reactGraph: printReactGraphRuleSlice,
+    frontend: (report) => {
         const fe = report.frontend
-        count = fe.renderBugs.length + fe.memoLeaks.length + fe.effectHazards.length + fe.perfBugs.length
         console.log(`\nFrontend Grandmaster Audit (${report.reactGraph.componentsAnalyzed} components, ${report.reactGraph.hooksAnalyzed} hooks, ${fe.eagerEntryFiles.length} SPA entry):`)
         printFrontendFindings(fe.renderBugs, fe.memoLeaks, fe.effectHazards, fe.perfBugs, true)
-    }
-    else if (rule === 'bootLeak') {
-        count = printBootLeakReport(report.bootLeak)
-    }
-    else if (rule === 'reactiveStorm') {
-        count = printReactiveStormReport(report.reactiveStorm)
-    }
-    else if (rule === 'contracts') {
-        count = printContractsReport(report.contracts)
-    }
-    else if (rule === 'gravity') {
-        count = printGravityReport(report.gravity)
-    }
-    else if (rule === 'lifecycleLeak') {
-        count = printLifecycleLeakReport(report.lifecycleLeak)
-    }
-    else if (rule === 'platformHygiene') {
-        count = printPlatformHygieneReport(report.platformHygiene)
-    }
-    else if (rule === 'asyncRace') {
-        count = printAsyncRaceReport(report.asyncRace)
-    }
-    else if (rule === 'keepAliveLeak') {
-        count = printKeepAliveLeakReport(report.keepAliveLeak)
-    }
-    else if (rule === 'ioResilience') {
-        count = printIoResilienceReport(report.ioResilience)
-    }
-    else if (rule === 'testHygiene') {
-        count = printTestHygieneReport(report.testHygiene)
-    }
-    else if (rule === 'stateIr') {
-        count = printStateIrReport(report.stateIr)
-    }
-    else if (rule === 'expanded') {
-        count = report.expandedHotFunctions.length
+        return fe.renderBugs.length + fe.memoLeaks.length + fe.effectHazards.length + fe.perfBugs.length
+    },
+    bootLeak: report => printBootLeakReport(report.bootLeak),
+    reactiveStorm: report => printReactiveStormReport(report.reactiveStorm),
+    contracts: report => printContractsReport(report.contracts),
+    gravity: report => printGravityReport(report.gravity),
+    lifecycleLeak: report => printLifecycleLeakReport(report.lifecycleLeak),
+    platformHygiene: report => printPlatformHygieneReport(report.platformHygiene),
+    asyncRace: report => printAsyncRaceReport(report.asyncRace),
+    keepAliveLeak: report => printKeepAliveLeakReport(report.keepAliveLeak),
+    ioResilience: report => printIoResilienceReport(report.ioResilience),
+    testHygiene: report => printTestHygieneReport(report.testHygiene),
+    poiSemantic: report => printPoiSemanticReport(report.poiSemantic),
+    scars: report => printScarsReport(report.scars),
+    gates: (report) => {
+        console.log(formatGateDashboard(report.gates, report.config.commandName))
+        return report.gates.totalRoots
+    },
+    stateIr: report => printStateIrReport(report.stateIr),
+    expanded: (report) => {
         printExpandedHotFunctions(report.expandedHotFunctions, undefined, true)
-    }
-    else if (rule === 'dupes') {
-        count = report.dupes.groups.length
+        return report.expandedHotFunctions.length
+    },
+    dupes: (report) => {
         printLogicClones(report.dupes.groups)
-    }
-    else if (rule === 'cochange') {
-        count = report.git.hiddenCoChanges.length
-        if (report.git.topHotspots.length > 0) {
-            console.log(`\nTop Git Churn Hotspots (12m, ${report.git.commitsAnalyzed} commits analyzed, ${report.git.commitsSkipped} bulk skipped):`)
-            for (const h of report.git.topHotspots.slice(0, 20)) {
-                console.log(`  ${String(h.commits).padStart(4)} commits  churn=${String(h.weightedChurn.toFixed(1)).padStart(5)}  ${h.file}`)
-            }
-        }
-        printHiddenCoChanges(report.git.hiddenCoChanges)
-    }
-    else if (rule === 'shallow') {
-        count = report.shallowDirs.length
+        return report.dupes.groups.length
+    },
+    cochange: printCochangeRuleSlice,
+    shallow: (report) => {
         printShallowDirs(report.shallowDirs)
-    }
-    else if (rule === 'untested') {
-        count = report.untestedHotspots.length
+        return report.shallowDirs.length
+    },
+    untested: (report) => {
         printUntestedHotspots(report.untestedHotspots, undefined, true)
-    }
-    else if (rule === 'lowSignalTests') {
-        count = report.lowSignalTests.findings.length
+        return report.untestedHotspots.length
+    },
+    lowSignalTests: (report) => {
         printLowSignalTests(report.lowSignalTests)
-    }
-    else if (rule === 'reactArch') {
+        return report.lowSignalTests.findings.length
+    },
+    reactArch: (report) => {
         const rh = report.reactHealth
-        count = rh.propDrilling.length + rh.thinWrappers.length + rh.unusedProps.length + rh.unrenderedComponents.length
         printReactHealth(rh)
-    }
-    else if (rule === 'apiHygiene') {
-        count = report.apiHygiene.constantParams.length + report.apiHygiene.testOnlyExports.length
+        return rh.propDrilling.length + rh.thinWrappers.length + rh.unusedProps.length + rh.unrenderedComponents.length
+    },
+    apiHygiene: (report) => {
         printApiHygiene(report.apiHygiene)
-    }
-    else if (rule === 'testPortability') {
-        count = report.testPortability.whiteBoxCount + report.testPortability.mixedCount
+        return report.apiHygiene.constantParams.length + report.apiHygiene.testOnlyExports.length
+    },
+    testPortability: (report) => {
         printTestPortability(report.testPortability)
-    }
-    else if (rule === 'killSignals') {
-        count = report.killSignals.filter(k => k.signal === 'rewrite-candidate' || k.signal === 'local-replace').length
+        return report.testPortability.whiteBoxCount + report.testPortability.mixedCount
+    },
+    killSignals: (report) => {
         printKillSignals(report.killSignals)
-    }
-    else if (rule === 'multiWriter') {
-        count = report.multiWriters.length
+        return report.killSignals.filter(k => k.signal === 'rewrite-candidate' || k.signal === 'local-replace').length
+    },
+    multiWriter: (report) => {
         for (const mw of report.multiWriters) {
             const label = mw.container ? `${mw.container}.${mw.stateName}` : mw.stateName
             console.log(`  ${String(mw.writers.length).padStart(2)}w [${mw.scope.padEnd(6)}] ${mw.file}:${mw.line}  ${label}  (${mw.writers.join(', ')})`)
         }
-    }
-    else if (rule === 'containerSplit') {
-        count = report.splitContainers.length
+        return report.multiWriters.length
+    },
+    containerSplit: (report) => {
         for (const c of report.splitContainers) printContainerDetail(c)
-    }
-    else if (rule === 'exportSplit') {
-        count = report.splitExports.length
+        return report.splitContainers.length
+    },
+    exportSplit: (report) => {
         for (const e of report.splitExports) printExportSplitDetail(e, true)
-    }
-    else if (rule === 'dead') {
-        count = report.dead.unusedFiles.length
-            + report.dead.unusedDeps.length
-            + report.dead.duplicateExports.length
-            + report.dead.unusedExports.length
-            + report.dead.unusedTypes.length
-        if (report.dead.unusedFiles.length > 0) {
-            console.log(`  Unused files (${report.dead.unusedFiles.length}):`)
-            for (const f of report.dead.unusedFiles) console.log(`    - ${f}`)
-        }
-        if (report.dead.unusedDeps.length > 0) {
-            console.log(`  Unused deps (${report.dead.unusedDeps.length}):`)
-            for (const d of report.dead.unusedDeps) console.log(`    - ${d.name} (${d.file}${d.line ? `:${d.line}` : ''})`)
-        }
-        if (report.dead.duplicateExports.length > 0) {
-            console.log(`  Duplicate exports (${report.dead.duplicateExports.length}):`)
-            for (const d of report.dead.duplicateExports) console.log(`    - ${d.file}${d.line ? `:${d.line}` : ''} [${d.names.join(' | ')}]`)
-        }
-        printDeadByFile(report.dead.unusedExports, report.dead.unusedTypes)
-    }
+        return report.splitExports.length
+    },
+    dead: report => printDeadCodeDetails(report.dead),
+}
 
+export function printRuleReport(report: ArchReport, rule: RuleFilter, elapsedMs: number): boolean {
+    console.log(`\nRule Slice: ${rule} (${elapsedMs}ms)`)
+    let count = 0
+    if ((FILE_RULES as readonly string[]).includes(rule)) {
+        const items = report.violations.filter(v => v.rule === rule)
+        count = items.length
+        printGroupedViolations(rule, items, 'target', report)
+    }
+    else {
+        const printer = RULE_SLICE_PRINTERS[rule]
+        if (printer) count = printer(report)
+    }
     if (count === 0) console.log(`PASS (--rule ${rule}): 0 issues.`)
     return count > 0
 }
@@ -2077,18 +2182,11 @@ export function printRuleReport(report: ArchReport, rule: RuleFilter, elapsedMs:
 // ============================================================================
 // Full Flat Dump (`bun run arch --all`)
 // ============================================================================
-export function printFullReport(report: ArchReport, elapsedMs: number, delta?: DeltaReceipt | null) {
-    printContract(report.config)
-    printSummaryTable(report, elapsedMs)
-    printDelta(delta)
-    printDiagnosticRadar(report)
-    printHubs(computeRootCauseHubs(report))
-
+function printFullCyclesAndState(report: ArchReport) {
     if (report.crossFileSymbolCycles.length > 0) {
         console.log(`\nCross-File Function Cycles (${report.crossFileSymbolCycles.length}):`)
         for (const c of report.crossFileSymbolCycles) console.log(`  - [${c.symbols.length} symbols] ${c.symbols.join(' <-> ')}`)
     }
-
     if (report.internalSymbolCycles.length > 0) {
         console.log(`\nInternal Symbol Hairballs (${report.internalSymbolCycles.length}):`)
         for (const c of report.internalSymbolCycles) {
@@ -2097,17 +2195,14 @@ export function printFullReport(report: ArchReport, elapsedMs: number, delta?: D
             printInternalAnatomy(c.file!, extractInternalCycleAnatomy(report, c))
         }
     }
-
     printFileCycles([
         ...report.staticFileCycles.map(files => ({ kind: 'static' as const, files, edges: extractCycleEdges(report, files) })),
         ...report.dynamicFileCycles.map(files => ({ kind: 'dynamic' as const, files, edges: extractCycleEdges(report, files) })),
     ])
-
     if (report.moduleCycles.length > 0) {
         console.log(`\nModule Cycles (${report.moduleCycles.length} SCCs, ${report.summary.moduleCycleNodes} modules):`)
         for (const c of report.moduleCycles) printModuleCycle(c, true)
     }
-
     if (report.multiWriters.length > 0) {
         console.log(`\nMulti-Writer Mutable State (${report.multiWriters.length}):`)
         for (const mw of report.multiWriters) {
@@ -2115,12 +2210,78 @@ export function printFullReport(report: ArchReport, elapsedMs: number, delta?: D
             console.log(`  ${String(mw.writers.length).padStart(2)}w [${mw.scope.padEnd(6)}] ${mw.file}:${mw.line}  ${label}  (${mw.writers.join(', ')})`)
         }
     }
-
     if (report.splitContainers.length > 0) {
         console.log(`\nLow-Cohesion Classes/Stores (LCOM4 > ${CONTAINER_LCOM4_LIMIT}, ${report.splitContainers.length}):`)
         for (const c of report.splitContainers) printContainerDetail(c)
     }
+}
 
+function printFullGlobalRuntime(report: ArchReport) {
+    if (report.bootLeak.vendorLeaks.length > 0 || report.bootLeak.lazyBarrelLeaks.length > 0 || report.bootLeak.startupWaterfalls.length > 0) {
+        printBootLeakReport(report.bootLeak)
+    }
+    if (
+        report.reactiveStorm.unbatchedWrites.length > 0
+        || report.reactiveStorm.broadcastInList.length > 0
+        || report.reactiveStorm.selectorCollectionLeaks.length > 0
+    ) {
+        printReactiveStormReport(report.reactiveStorm)
+    }
+    if (report.contracts.deadEndpoints.length > 0 || report.contracts.parityGaps.length > 0) {
+        printContractsReport(report.contracts)
+    }
+    if (report.lifecycleLeak.findings.length > 0) printLifecycleLeakReport(report.lifecycleLeak)
+    if (report.platformHygiene.findings.length > 0) printPlatformHygieneReport(report.platformHygiene)
+    if (report.asyncRace.staleWrites > 0 || report.asyncRace.wallClockRaces > 0) printAsyncRaceReport(report.asyncRace)
+    if (report.keepAliveLeak.unguardedEffects > 0) printKeepAliveLeakReport(report.keepAliveLeak)
+    if (report.ioResilience.errorCount > 0) printIoResilienceReport(report.ioResilience)
+    if (report.testHygiene.errorCount > 0) printTestHygieneReport(report.testHygiene)
+}
+
+function printFullBudgetsAndDead(report: ArchReport) {
+    if (report.splitExports.length > 0) {
+        console.log(`\nMulti-API Disjoint Export Files (${report.splitExports.length}):`)
+        for (const e of report.splitExports) printExportSplitDetail(e, true)
+    }
+    for (const rule of FILE_RULES as readonly FileRule[]) {
+        const items = report.violations.filter(v => v.rule === rule)
+        printGroupedViolations(rule, items, 'target')
+    }
+    if (report.fanOut.length > 0) {
+        console.log(`\nFan-Out Over Budget (${report.fanOut.length}):`)
+        for (const f of report.fanOut) console.log(`  ${String(f.count).padStart(3)}/${f.limit}  ${f.file}`)
+    }
+    if (report.hotFunctions.length > 0) {
+        console.log(`\nCognitive Complexity > ${COGNITIVE_LIMIT} (${report.hotFunctions.length}):`)
+        for (const fn of report.hotFunctions) {
+            console.log(`  cog=${String(fn.cognitive).padStart(3)} (cc=${String(fn.cyclomatic).padStart(3)})  ${fn.file}:${fn.line}  ${fn.name}${formatExpandedTag(fn, 2)}`)
+        }
+    }
+    printReactHotComponents(report.reactHotComponents, undefined, true)
+    printExpandedHotFunctions(report.expandedHotFunctions, undefined, true)
+    printLogicClones(report.dupes.groups)
+    printHiddenCoChanges(report.git.hiddenCoChanges)
+    printShallowDirs(report.shallowDirs)
+    printUntestedHotspots(report.untestedHotspots, 30, true)
+
+    const hasDead = report.dead.unusedFiles.length > 0
+        || report.dead.unusedDeps.length > 0
+        || report.dead.duplicateExports.length > 0
+        || report.dead.unusedExports.length > 0
+        || report.dead.unusedTypes.length > 0
+    if (hasDead) {
+        console.log('\nDead Code (Knip):')
+        printDeadCodeDetails(report.dead)
+    }
+}
+
+export function printFullReport(report: ArchReport, elapsedMs: number, delta?: DeltaReceipt | null) {
+    printContract(report.config)
+    printSummaryTable(report, elapsedMs)
+    printDelta(delta)
+    printDiagnosticRadar(report)
+    printHubs(computeRootCauseHubs(report))
+    printFullCyclesAndState(report)
     printReactGraphFindings(
         report.reactGraph.componentSplits,
         report.reactGraph.effectCycles,
@@ -2136,101 +2297,14 @@ export function printFullReport(report: ArchReport, elapsedMs: number, delta?: D
         report.frontend.perfBugs,
         true,
     )
-    if (report.bootLeak.vendorLeaks.length > 0 || report.bootLeak.lazyBarrelLeaks.length > 0 || report.bootLeak.startupWaterfalls.length > 0) {
-        printBootLeakReport(report.bootLeak)
-    }
-    if (
-        report.reactiveStorm.unbatchedWrites.length > 0
-        || report.reactiveStorm.broadcastInList.length > 0
-        || report.reactiveStorm.selectorCollectionLeaks.length > 0
-    ) {
-        printReactiveStormReport(report.reactiveStorm)
-    }
-    if (report.contracts.deadEndpoints.length > 0 || report.contracts.parityGaps.length > 0) {
-        printContractsReport(report.contracts)
-    }
-    if (report.lifecycleLeak.findings.length > 0) {
-        printLifecycleLeakReport(report.lifecycleLeak)
-    }
-    if (report.platformHygiene.findings.length > 0) {
-        printPlatformHygieneReport(report.platformHygiene)
-    }
-    if (report.asyncRace.staleWrites > 0 || report.asyncRace.wallClockRaces > 0) {
-        printAsyncRaceReport(report.asyncRace)
-    }
-    if (report.keepAliveLeak.unguardedEffects > 0) {
-        printKeepAliveLeakReport(report.keepAliveLeak)
-    }
-    if (report.ioResilience.errorCount > 0) {
-        printIoResilienceReport(report.ioResilience)
-    }
-    if (report.testHygiene.errorCount > 0) {
-        printTestHygieneReport(report.testHygiene)
-    }
-
-    if (report.splitExports.length > 0) {
-        console.log(`\nMulti-API Disjoint Export Files (${report.splitExports.length}):`)
-        for (const e of report.splitExports) printExportSplitDetail(e, true)
-    }
-
-    for (const rule of FILE_RULES as readonly FileRule[]) {
-        const items = report.violations.filter(v => v.rule === rule)
-        printGroupedViolations(rule, items, 'target')
-    }
-
-    if (report.fanOut.length > 0) {
-        console.log(`\nFan-Out Over Budget (${report.fanOut.length}):`)
-        for (const f of report.fanOut) console.log(`  ${String(f.count).padStart(3)}/${f.limit}  ${f.file}`)
-    }
-
-    if (report.hotFunctions.length > 0) {
-        console.log(`\nCognitive Complexity > ${COGNITIVE_LIMIT} (${report.hotFunctions.length}):`)
-        for (const fn of report.hotFunctions) {
-            console.log(`  cog=${String(fn.cognitive).padStart(3)} (cc=${String(fn.cyclomatic).padStart(3)})  ${fn.file}:${fn.line}  ${fn.name}${formatExpandedTag(fn, 2)}`)
-        }
-    }
-
-    printReactHotComponents(report.reactHotComponents, undefined, true)
-    printExpandedHotFunctions(report.expandedHotFunctions, undefined, true)
-    printLogicClones(report.dupes.groups)
-    printHiddenCoChanges(report.git.hiddenCoChanges)
-    printShallowDirs(report.shallowDirs)
-    printUntestedHotspots(report.untestedHotspots, 30, true)
-
-    if (
-        report.dead.unusedFiles.length > 0
-        || report.dead.unusedDeps.length > 0
-        || report.dead.duplicateExports.length > 0
-        || report.dead.unusedExports.length > 0
-        || report.dead.unusedTypes.length > 0
-    ) {
-        console.log('\nDead Code (Knip):')
-        if (report.dead.unusedFiles.length > 0) {
-            console.log(`  Unused files (${report.dead.unusedFiles.length}):`)
-            for (const f of report.dead.unusedFiles) console.log(`    - ${f}`)
-        }
-        if (report.dead.unusedDeps.length > 0) {
-            console.log(`  Unused deps (${report.dead.unusedDeps.length}):`)
-            for (const d of report.dead.unusedDeps) console.log(`    - ${d.name} (${d.file}${d.line ? `:${d.line}` : ''})`)
-        }
-        if (report.dead.duplicateExports.length > 0) {
-            console.log(`  Duplicate exports (${report.dead.duplicateExports.length}):`)
-            for (const d of report.dead.duplicateExports) console.log(`    - ${d.file}${d.line ? `:${d.line}` : ''} [${d.names.join(' | ')}]`)
-        }
-        printDeadByFile(report.dead.unusedExports, report.dead.unusedTypes)
-    }
+    printFullGlobalRuntime(report)
+    printFullBudgetsAndDead(report)
 }
 
 // ============================================================================
 // Diff Audit (`bun run arch --diff [base]` / `--rule diff`)
 // ============================================================================
-export function printDiffAuditReport(audit: DiffAuditReport, elapsedMs: number): boolean {
-    if (!audit.available) {
-        console.log(`\nDiff Audit (vs ${audit.base}, ${elapsedMs}ms): git diff unavailable.`)
-        return false
-    }
-    console.log(`\nDiff Audit (vs ${audit.base}, ${audit.filesChanged} changed file(s), ${elapsedMs}ms)`)
-
+function printDiffTestAndSuppressionSections(audit: DiffAuditReport) {
     if (audit.weakenedTests.length > 0) {
         console.log(`\nTest Changes (${audit.weakenedTests.length}):`)
         for (const w of audit.weakenedTests) {
@@ -2238,28 +2312,27 @@ export function printDiffAuditReport(audit: DiffAuditReport, elapsedMs: number):
             console.log(`  [${tag}] ${w.fact}`)
         }
     }
-
     if (audit.introducedLowSignalTests.length > 0) {
         console.log(`\nIntroduced Low-Signal Tests (${audit.introducedLowSignalTests.length}):`)
         for (const f of audit.introducedLowSignalTests) {
             console.log(`  [${f.category.padEnd(20)}] ${f.file}:${f.line}  "${f.testTitle}"  (${f.evidence})`)
         }
     }
-
     if (audit.addedSuppressions.length > 0) {
         console.log(`\nAdded Suppressions (${audit.addedSuppressions.length}):`)
         for (const s of audit.addedSuppressions) {
             console.log(`  [${s.kind.padEnd(15)}] ${s.file}:${s.line}  ${s.snippet}`)
         }
     }
-
     if (audit.clearedComplexity.length > 0) {
         console.log(`\nCleared Complexity vs ${audit.base} (${audit.clearedComplexity.length}):`)
         for (const c of audit.clearedComplexity) {
             console.log(`  - ${c.fact}`)
         }
     }
+}
 
+function printDiffCloneAndCoChangeSections(audit: DiffAuditReport) {
     if (audit.divergedClones.length > 0) {
         console.log(`\nDiverged Clone Siblings (${audit.divergedClones.length}):`)
         for (const c of audit.divergedClones) {
@@ -2270,7 +2343,6 @@ export function printDiffAuditReport(audit: DiffAuditReport, elapsedMs: number):
             console.log(`  [${String(c.lines).padStart(2)}L, ${String(c.tokens).padStart(3)}tok, ${tag}] modified: ${touched}  |  untouched: ${untouched}${more}`)
         }
     }
-
     if (audit.coChangeGaps.length > 0) {
         console.log(`\nHidden Co-Change Gaps (${audit.coChangeGaps.length}, >=50% historical co-change):`)
         for (const g of audit.coChangeGaps) {
@@ -2278,11 +2350,19 @@ export function printDiffAuditReport(audit: DiffAuditReport, elapsedMs: number):
             console.log(`  ${pct} (${g.sharedRevisions}/${g.revisionsModified},${g.revisionsPartner})  modified: ${g.modifiedFile}  |  untouched: ${g.untouchedPartner}`)
         }
     }
-
     if (audit.exemptTestFiles.length > 0) {
         console.log(`\nExempt Test Files (${audit.exemptTestFiles.length}, co-deleted source/export or parameterized): ${audit.exemptTestFiles.join(', ')}`)
     }
+}
 
+export function printDiffAuditReport(audit: DiffAuditReport, elapsedMs: number): boolean {
+    if (!audit.available) {
+        console.log(`\nDiff Audit (vs ${audit.base}, ${elapsedMs}ms): git diff unavailable.`)
+        return false
+    }
+    console.log(`\nDiff Audit (vs ${audit.base}, ${audit.filesChanged} changed file(s), ${elapsedMs}ms)`)
+    printDiffTestAndSuppressionSections(audit)
+    printDiffCloneAndCoChangeSections(audit)
     const hasFindings = diffAuditHasFindings(audit)
     if (!hasFindings) {
         console.log(`PASS (--diff ${audit.base}): 0 diff audit findings.`)
@@ -2293,6 +2373,61 @@ export function printDiffAuditReport(audit: DiffAuditReport, elapsedMs: number):
 // ============================================================================
 // Pre-Edit Contract Guard (`bun run arch --guard <file>`)
 // ============================================================================
+function collectGuardDebtTags(debt: FileGuardReport['existingDebt']): string[] {
+    const tags: string[] = []
+    if (debt.violationsOut > 0) tags.push(`outViolations=${debt.violationsOut}`)
+    if (debt.violationsIn > 0) tags.push(`inViolations=${debt.violationsIn}`)
+    if (debt.inCycle) tags.push('inCycle=yes')
+    if (debt.hotFunctions.length > 0) {
+        const top = debt.hotFunctions.slice(0, 2).map(f => {
+            const exp = f.expandedCognitive && f.expandedCognitive > f.cognitive ? `->${f.expandedCognitive}` : ''
+            return `${f.name}:${f.line}(${f.cognitive}${exp})`
+        }).join(', ')
+        tags.push(`hotFn=${top}`)
+    }
+    if (debt.multiWriters.length > 0) {
+        tags.push(`multiWriter=${debt.multiWriters.slice(0, 2).map(m => `${m.name}(${m.writers}w/${m.limit})`).join(', ')}`)
+    }
+    if (debt.splitContainers.length > 0) {
+        tags.push(`split=${debt.splitContainers.map(c => `${c.name}(LCOM4=${c.lcom4})`).join(', ')}`)
+    }
+    return tags
+}
+
+function collectGuardReactDebtTags(debt: FileGuardReport['existingDebt']): string[] {
+    const tags: string[] = []
+    if (debt.reactSplits.length > 0) {
+        tags.push(`reactSplit=${debt.reactSplits.map(r => `${r.component}(LCOM4=${r.lcom4})`).join(', ')}`)
+    }
+    if (debt.reactStateMultiWriters.length > 0) {
+        tags.push(`reactMw=${debt.reactStateMultiWriters.map(r => `${r.component}.${r.state}(${r.writers}w)`).join(', ')}`)
+    }
+    if (debt.reactEffectIssues > 0) tags.push(`reactEffect=${debt.reactEffectIssues}`)
+    if (debt.reactWideSubscriptions.length > 0) {
+        tags.push(`reactWideSub=${debt.reactWideSubscriptions.map(r => `${r.hookName}():${r.line}`).join(', ')}`)
+    }
+    if (debt.frontendIssues.length > 0) {
+        const top = debt.frontendIssues.slice(0, 3).map(r => `${r.kind}:${r.line}`).join(', ')
+        const extra = debt.frontendIssues.length > 3 ? `,+${debt.frontendIssues.length - 3}` : ''
+        tags.push(`frontend=${top}${extra}`)
+    }
+    return tags
+}
+
+function printGuardStateSurface(stateSurface: NonNullable<FileGuardReport['stateSurface']>) {
+    const parts: string[] = []
+    if (stateSurface.owned.length > 0) {
+        parts.push(`owns ${stateSurface.owned.slice(0, 3).map(e => `[${e.library}]${e.name}(${e.readers}r/${e.writers}w)`).join(', ')}${stateSurface.owned.length > 3 ? ` +${stateSurface.owned.length - 3}` : ''}`)
+    }
+    if (stateSurface.writes.length > 0) {
+        parts.push(`writes ${stateSurface.writes.slice(0, 3).map(w => `[${w.library}]${w.name}(${w.readers}r)`).join(', ')}${stateSurface.writes.length > 3 ? ` +${stateSurface.writes.length - 3}` : ''}`)
+    }
+    if (stateSurface.reads.length > 0) {
+        parts.push(`reads ${stateSurface.reads.slice(0, 3).map(r => `[${r.library}]${r.name}`).join(', ')}${stateSurface.reads.length > 3 ? ` +${stateSurface.reads.length - 3}` : ''}`)
+    }
+    if (parts.length > 0) console.log(`  State IR:  ${parts.join(' | ')}`)
+}
+
 export function printFileGuardReport(g: FileGuardReport, elapsedMs: number) {
     const cls = g.classification
     const featTag = cls.feature ? ` | feature:${cls.feature}` : ''
@@ -2307,45 +2442,7 @@ export function printFileGuardReport(g: FileGuardReport, elapsedMs: number) {
     console.log(`  Forbidden: ${g.forbiddenImports.join(', ')}`)
     console.log(`  Budget:    fanOut=${g.fanOut.count}/${g.fanOut.limit} (${fanTag}) | fanIn=${g.fanIn} | cognitive<=${COGNITIVE_LIMIT}`)
 
-    const debtTags: string[] = []
-    if (g.existingDebt.violationsOut > 0) debtTags.push(`outViolations=${g.existingDebt.violationsOut}`)
-    if (g.existingDebt.violationsIn > 0) debtTags.push(`inViolations=${g.existingDebt.violationsIn}`)
-    if (g.existingDebt.inCycle) debtTags.push('inCycle=yes')
-    if (g.existingDebt.hotFunctions.length > 0) {
-        const top = g.existingDebt.hotFunctions.slice(0, 2).map(f => {
-            const exp = f.expandedCognitive && f.expandedCognitive > f.cognitive ? `->${f.expandedCognitive}` : ''
-            return `${f.name}:${f.line}(${f.cognitive}${exp})`
-        }).join(', ')
-        debtTags.push(`hotFn=${top}`)
-    }
-    if (g.existingDebt.multiWriters.length > 0) {
-        const top = g.existingDebt.multiWriters.slice(0, 2).map(m => `${m.name}(${m.writers}w/${m.limit})`).join(', ')
-        debtTags.push(`multiWriter=${top}`)
-    }
-    if (g.existingDebt.splitContainers.length > 0) {
-        const top = g.existingDebt.splitContainers.map(c => `${c.name}(LCOM4=${c.lcom4})`).join(', ')
-        debtTags.push(`split=${top}`)
-    }
-    if (g.existingDebt.reactSplits.length > 0) {
-        const top = g.existingDebt.reactSplits.map(r => `${r.component}(LCOM4=${r.lcom4})`).join(', ')
-        debtTags.push(`reactSplit=${top}`)
-    }
-    if (g.existingDebt.reactStateMultiWriters.length > 0) {
-        const top = g.existingDebt.reactStateMultiWriters.map(r => `${r.component}.${r.state}(${r.writers}w)`).join(', ')
-        debtTags.push(`reactMw=${top}`)
-    }
-    if (g.existingDebt.reactEffectIssues > 0) {
-        debtTags.push(`reactEffect=${g.existingDebt.reactEffectIssues}`)
-    }
-    if (g.existingDebt.reactWideSubscriptions.length > 0) {
-        const top = g.existingDebt.reactWideSubscriptions.map(r => `${r.hookName}():${r.line}`).join(', ')
-        debtTags.push(`reactWideSub=${top}`)
-    }
-    if (g.existingDebt.frontendIssues.length > 0) {
-        const top = g.existingDebt.frontendIssues.slice(0, 3).map(r => `${r.kind}:${r.line}`).join(', ')
-        const extra = g.existingDebt.frontendIssues.length > 3 ? `,+${g.existingDebt.frontendIssues.length - 3}` : ''
-        debtTags.push(`frontend=${top}${extra}`)
-    }
+    const debtTags = [...collectGuardDebtTags(g.existingDebt), ...collectGuardReactDebtTags(g.existingDebt)]
     console.log(`  Debt:      ${debtTags.length > 0 ? debtTags.join(' | ') : 'clean (0 existing gate debt)'}`)
 
     if (g.cloneSiblings.length > 0) {
@@ -2359,19 +2456,7 @@ export function printFileGuardReport(g: FileGuardReport, elapsedMs: number) {
     if (g.untestedComplexCount > 0) {
         console.log(`  Coverage:  0 static test reachability (${g.untestedComplexCount} complex function(s))`)
     }
-    if (g.stateSurface) {
-        const parts: string[] = []
-        if (g.stateSurface.owned.length > 0) {
-            parts.push(`owns ${g.stateSurface.owned.slice(0, 3).map(e => `[${e.library}]${e.name}(${e.readers}r/${e.writers}w)`).join(', ')}${g.stateSurface.owned.length > 3 ? ` +${g.stateSurface.owned.length - 3}` : ''}`)
-        }
-        if (g.stateSurface.writes.length > 0) {
-            parts.push(`writes ${g.stateSurface.writes.slice(0, 3).map(w => `[${w.library}]${w.name}(${w.readers}r)`).join(', ')}${g.stateSurface.writes.length > 3 ? ` +${g.stateSurface.writes.length - 3}` : ''}`)
-        }
-        if (g.stateSurface.reads.length > 0) {
-            parts.push(`reads ${g.stateSurface.reads.slice(0, 3).map(r => `[${r.library}]${r.name}`).join(', ')}${g.stateSurface.reads.length > 3 ? ` +${g.stateSurface.reads.length - 3}` : ''}`)
-        }
-        if (parts.length > 0) console.log(`  State IR:  ${parts.join(' | ')}`)
-    }
+    if (g.stateSurface) printGuardStateSurface(g.stateSurface)
     console.log(`  Verify:    ${g.verifyCmd ? `\`${g.verifyCmd}\`` : '0 static test files linked (run `bun run typecheck` or add unit test)'}`)
 }
 
@@ -2466,43 +2551,41 @@ export function printKillSignals(signals: readonly KillSignalEntry[], commandNam
     printGroup('Watchlist', watches)
 }
 
-export function printDistillReport(pkg: ModuleGenePackage, elapsedMs: number) {
-    console.log(`\nModule Gene Spec: ${pkg.scopePath} (${pkg.scopeKind}, ${pkg.fileCount} files, ${pkg.totalLines} lines, ${elapsedMs}ms)`)
-    console.log(
-        `  Surface:   ${pkg.exportedSymbolCount} exports (external=${pkg.externalContractCount}, internal-only=${pkg.internalOnlyExportCount}, test-only=${pkg.testOnlyExportCount})`,
-    )
-    if (pkg.killSignal) {
-        const k = pkg.killSignal
-        console.log(
-            `  Entropy:   signal=${k.signal} | readiness=${k.readiness} | score=${k.entropyScore} | ${k.reasons.join(' ; ')}`,
-        )
-    }
+const DISTILL_ROT_FIELDS: ReadonlyArray<readonly [keyof ModuleGenePackage['v1Rot'], string]> = [
+    ['violationsOut', 'outViol'],
+    ['violationsIn', 'inViol'],
+    ['fileCycles', 'fileCycles'],
+    ['symbolCycles', 'symCycles'],
+    ['multiWriters', 'multiWriters'],
+    ['splitContainers', 'splitContainers'],
+    ['splitExports', 'splitExports'],
+    ['fanOut', 'fanOut'],
+    ['hotFunctions', 'hotFn'],
+    ['clones', 'clones'],
+    ['shallowDirs', 'shallowDir'],
+    ['reactArch', 'reactArch'],
+    ['reactGraph', 'reactGraph'],
+    ['constantParams', 'constParam'],
+]
 
-    const rotParts: string[] = []
-    if (pkg.v1Rot.violationsOut > 0) rotParts.push(`outViol=${pkg.v1Rot.violationsOut}`)
-    if (pkg.v1Rot.violationsIn > 0) rotParts.push(`inViol=${pkg.v1Rot.violationsIn}`)
-    if (pkg.v1Rot.fileCycles > 0) rotParts.push(`fileCycles=${pkg.v1Rot.fileCycles}`)
-    if (pkg.v1Rot.symbolCycles > 0) rotParts.push(`symCycles=${pkg.v1Rot.symbolCycles}`)
-    if (pkg.v1Rot.multiWriters > 0) rotParts.push(`multiWriters=${pkg.v1Rot.multiWriters}`)
-    if (pkg.v1Rot.splitContainers > 0) rotParts.push(`splitContainers=${pkg.v1Rot.splitContainers}`)
-    if (pkg.v1Rot.splitExports > 0) rotParts.push(`splitExports=${pkg.v1Rot.splitExports}`)
-    if (pkg.v1Rot.fanOut > 0) rotParts.push(`fanOut=${pkg.v1Rot.fanOut}`)
-    if (pkg.v1Rot.hotFunctions > 0) rotParts.push(`hotFn=${pkg.v1Rot.hotFunctions}`)
-    if (pkg.v1Rot.clones > 0) rotParts.push(`clones=${pkg.v1Rot.clones}`)
-    if (pkg.v1Rot.shallowDirs > 0) rotParts.push(`shallowDir=${pkg.v1Rot.shallowDirs}`)
-    if (pkg.v1Rot.reactArch > 0) rotParts.push(`reactArch=${pkg.v1Rot.reactArch}`)
-    if (pkg.v1Rot.reactGraph > 0) rotParts.push(`reactGraph=${pkg.v1Rot.reactGraph}`)
-    if (pkg.v1Rot.constantParams > 0) rotParts.push(`constParam=${pkg.v1Rot.constantParams}`)
-    console.log(`  v1 Rot:    ${rotParts.length > 0 ? rotParts.join(' | ') : 'none'}`)
+function formatDistillReactGeneLine(rg: ModuleGenePackage['reactGenes'][number]): string {
+    const propsStr = rg.props.length > 0
+        ? `props(${rg.props.slice(0, 5).join(',')}${rg.props.length > 5 ? ',…' : ''})`
+        : 'props()'
+    const subStr = rg.subscriptions.length > 0
+        ? ` subs[${rg.subscriptions.slice(0, 4).map(s => s.fields.length > 0 ? `${s.hookName}.${s.fields.slice(0, 3).join('/')}` : s.hookName).join(', ')}]`
+        : ''
+    const kidsStr = rg.renderedChildren.length > 0
+        ? ` renders[${rg.renderedChildren.slice(0, 5).join(', ')}${rg.renderedChildren.length > 5 ? ',…' : ''}]`
+        : ''
+    return `${rg.file}:${rg.line}  ${rg.name} [LCOM4=${rg.lcom4}, st=${rg.stateCount}, eff=${rg.effectCount}] ${propsStr}${subStr}${kidsStr}`
+}
+
+function printDistillReactAndStateGenes(pkg: ModuleGenePackage) {
     if (pkg.reactGenes.length > 0) {
         console.log(`\n  React Component Genes (${pkg.reactGenes.length}):`)
         for (const rg of pkg.reactGenes.slice(0, 12)) {
-            const propsStr = rg.props.length > 0 ? `props(${rg.props.slice(0, 5).join(',')}${rg.props.length > 5 ? ',…' : ''})` : 'props()'
-            const subStr = rg.subscriptions.length > 0
-                ? ` subs[${rg.subscriptions.slice(0, 4).map(s => s.fields.length > 0 ? `${s.hookName}.${s.fields.slice(0, 3).join('/')}` : s.hookName).join(', ')}]`
-                : ''
-            const kidsStr = rg.renderedChildren.length > 0 ? ` renders[${rg.renderedChildren.slice(0, 5).join(', ')}${rg.renderedChildren.length > 5 ? ',…' : ''}]` : ''
-            console.log(`    ${rg.file}:${rg.line}  ${rg.name} [LCOM4=${rg.lcom4}, st=${rg.stateCount}, eff=${rg.effectCount}] ${propsStr}${subStr}${kidsStr}`)
+            console.log(`    ${formatDistillReactGeneLine(rg)}`)
         }
         if (pkg.reactGenes.length > 12) console.log(`    ... +${pkg.reactGenes.length - 12} more`)
     }
@@ -2513,7 +2596,9 @@ export function printDistillReport(pkg: ModuleGenePackage, elapsedMs: number) {
         }
         if (pkg.stateContracts.length > 12) console.log(`    ... +${pkg.stateContracts.length - 12} more`)
     }
+}
 
+function printDistillContractsAndDeps(pkg: ModuleGenePackage) {
     console.log(`\n1. External Contracts (${pkg.externalContracts.length}, implementation bodies stripped):`)
     if (pkg.externalContracts.length === 0) {
         console.log('  (0 external production importers — entry point or isolated leaf)')
@@ -2544,31 +2629,34 @@ export function printDistillReport(pkg: ModuleGenePackage, elapsedMs: number) {
         const illegalTag = m.illegalEdgeCount > 0 ? `  [ILLEGAL: ${m.illegalEdgeCount} edge(s)]` : ''
         console.log(`  Module:   ${m.module} (${m.edgeCount} edge(s))${illegalTag}  e.g. ${m.sampleTargets.join(', ')}`)
     }
+}
 
-    console.log(`\n3. Persistence & Side-Effect Boundaries (${pkg.sideEffects.length}):`)
-    if (pkg.sideEffects.length === 0) {
+function printDistillSideEffects(sideEffects: ModuleGenePackage['sideEffects']) {
+    console.log(`\n3. Persistence & Side-Effect Boundaries (${sideEffects.length}):`)
+    if (sideEffects.length === 0) {
         console.log('  (pure logic / no fs, ipc, child_process, network, storage, or multi-writer state detected)')
+        return
     }
-    else {
-        const byKind = new Map<string, typeof pkg.sideEffects>()
-        for (const s of pkg.sideEffects) {
-            let list = byKind.get(s.kind)
-            if (!list) {
-                list = []
-                byKind.set(s.kind, list)
-            }
-            list.push(s)
+    const byKind = new Map<string, typeof sideEffects>()
+    for (const s of sideEffects) {
+        let list = byKind.get(s.kind)
+        if (!list) {
+            list = []
+            byKind.set(s.kind, list)
         }
-        for (const [kind, items] of byKind) {
-            console.log(`  [${kind}] (${items.length}):`)
-            for (const item of items.slice(0, 12)) {
-                const det = item.detail ? `  (${item.detail})` : ''
-                console.log(`    ${item.file}:${item.line}  ${item.api}${det}`)
-            }
-            if (items.length > 12) console.log(`    ... +${items.length - 12} more`)
-        }
+        list.push(s)
     }
+    for (const [kind, items] of byKind) {
+        console.log(`  [${kind}] (${items.length}):`)
+        for (const item of items.slice(0, 12)) {
+            const det = item.detail ? `  (${item.detail})` : ''
+            console.log(`    ${item.file}:${item.line}  ${item.api}${det}`)
+        }
+        if (items.length > 12) console.log(`    ... +${items.length - 12} more`)
+    }
+}
 
+function printDistillPitfallsAndSeeds(pkg: ModuleGenePackage) {
     console.log(`\n4. Historical Pitfalls (git fix commits=${pkg.fixCommits.length}/${pkg.fixCommitsScanned} scanned, external hidden co-changes=${pkg.hiddenExternalCoChanges.length}):`)
     for (const c of pkg.fixCommits) {
         console.log(`  ${c.date} ${c.sha}  ${c.subject}`)
@@ -2610,16 +2698,28 @@ export function printDistillReport(pkg: ModuleGenePackage, elapsedMs: number) {
     console.log(`  Seed Verify Cmd: ${pkg.seedTestCommand ? `\`${pkg.seedTestCommand}\`` : '(none — add black-box seed tests before replacing v1)'}`)
 }
 
-export function printGenerationCompareReport(cmp: GenerationComparison, elapsedMs: number) {
-    const scopeTag = cmp.scope ? ` [scope: ${cmp.scope}]` : ''
-    console.log(`\nGeneration Comparison (${cmp.mode}): ${cmp.v1Label} -> ${cmp.v2Label}${scopeTag} (${elapsedMs}ms)`)
-    console.log(`  ${'Metric'.padEnd(20)} ${'v1'.padStart(8)} ${'v2'.padStart(8)} ${'Delta'.padStart(10)}`)
-    for (const d of cmp.deltas) {
-        const sign = d.delta > 0 ? `+${d.delta}` : String(d.delta)
-        const pct = d.pct !== null && d.delta !== 0 ? ` (${d.pct > 0 ? '+' : ''}${d.pct}%)` : ''
-        console.log(`  ${d.name.padEnd(20)} ${String(d.v1).padStart(8)} ${String(d.v2).padStart(8)} ${(sign + pct).padStart(10)}`)
+export function printDistillReport(pkg: ModuleGenePackage, elapsedMs: number) {
+    console.log(`\nModule Gene Spec: ${pkg.scopePath} (${pkg.scopeKind}, ${pkg.fileCount} files, ${pkg.totalLines} lines, ${elapsedMs}ms)`)
+    console.log(
+        `  Surface:   ${pkg.exportedSymbolCount} exports (external=${pkg.externalContractCount}, internal-only=${pkg.internalOnlyExportCount}, test-only=${pkg.testOnlyExportCount})`,
+    )
+    if (pkg.killSignal) {
+        const k = pkg.killSignal
+        console.log(
+            `  Entropy:   signal=${k.signal} | readiness=${k.readiness} | score=${k.entropyScore} | ${k.reasons.join(' ; ')}`,
+        )
     }
+    const rotParts = DISTILL_ROT_FIELDS
+        .filter(([key]) => pkg.v1Rot[key] > 0)
+        .map(([key, label]) => `${label}=${pkg.v1Rot[key]}`)
+    console.log(`  v1 Rot:    ${rotParts.length > 0 ? rotParts.join(' | ') : 'none'}`)
+    printDistillReactAndStateGenes(pkg)
+    printDistillContractsAndDeps(pkg)
+    printDistillSideEffects(pkg.sideEffects)
+    printDistillPitfallsAndSeeds(pkg)
+}
 
+function printGenerationSeedAndTestRun(cmp: GenerationComparison) {
     if (cmp.seedTests) {
         const st = cmp.seedTests
         const sSign = st.delta > 0 ? `+${st.delta}` : String(st.delta)
@@ -2631,12 +2731,10 @@ export function printGenerationCompareReport(cmp: GenerationComparison, elapsedM
             console.log(`  Seed Verify Cmd:     \`${st.recommendedCommand}\``)
         }
     }
-
     if (cmp.missingExternalContracts.length > 0) {
         console.log(`\n  Missing External Contracts (${cmp.missingExternalContracts.length}):`)
         for (const c of cmp.missingExternalContracts.slice(0, 15)) console.log(`    - ${c}`)
     }
-
     if (cmp.testRun) {
         const tr = cmp.testRun
         console.log(
@@ -2646,7 +2744,18 @@ export function printGenerationCompareReport(cmp: GenerationComparison, elapsedM
             for (const line of tr.outputTail) console.log(`    ${line}`)
         }
     }
+}
 
+export function printGenerationCompareReport(cmp: GenerationComparison, elapsedMs: number) {
+    const scopeTag = cmp.scope ? ` [scope: ${cmp.scope}]` : ''
+    console.log(`\nGeneration Comparison (${cmp.mode}): ${cmp.v1Label} -> ${cmp.v2Label}${scopeTag} (${elapsedMs}ms)`)
+    console.log(`  ${'Metric'.padEnd(20)} ${'v1'.padStart(8)} ${'v2'.padStart(8)} ${'Delta'.padStart(10)}`)
+    for (const d of cmp.deltas) {
+        const sign = d.delta > 0 ? `+${d.delta}` : String(d.delta)
+        const pct = d.pct !== null && d.delta !== 0 ? ` (${d.pct > 0 ? '+' : ''}${d.pct}%)` : ''
+        console.log(`  ${d.name.padEnd(20)} ${String(d.v1).padStart(8)} ${String(d.v2).padStart(8)} ${(sign + pct).padStart(10)}`)
+    }
+    printGenerationSeedAndTestRun(cmp)
     if (cmp.gains.length > 0) {
         console.log(`\n  Gains (${cmp.gains.length}):`)
         for (const g of cmp.gains) console.log(`    + ${g}`)
@@ -2655,7 +2764,6 @@ export function printGenerationCompareReport(cmp: GenerationComparison, elapsedM
         console.log(`\n  Blockers (${cmp.blockers.length}):`)
         for (const b of cmp.blockers) console.log(`    ! ${b}`)
     }
-
     console.log(`\nVerdict: ${cmp.verdict}`)
 }
 
@@ -2739,6 +2847,20 @@ function printBootLeakReport(bl: BootLeakReport): number {
     return total
 }
 
+function printReactiveStoreSliceHints(hints: ReactiveStormReport['storeSliceHints']) {
+    if (hints.length === 0) return
+    console.log(`\n  Consumer-Driven Store Slicing Radar (${hints.length} large store(s)):`)
+    for (const h of hints) {
+        console.log(`    ${h.file}  ${h.storeName} (${h.totalFields} fields, ${h.subscriberCount} subs):`)
+        if (h.unusedOutsideFields.length > 0) {
+            console.log(`      unused-outside (${h.unusedOutsideFields.length}): ${h.unusedOutsideFields.slice(0, 10).join(', ')}${h.unusedOutsideFields.length > 10 ? ', ...' : ''}`)
+        }
+        for (const sl of h.singleConsumerSlices.slice(0, 6)) {
+            console.log(`      exclusive -> ${sl.consumerGroup} (${sl.fields.length}): ${sl.fields.slice(0, 8).join(', ')}${sl.fields.length > 8 ? ', ...' : ''}`)
+        }
+    }
+}
+
 function printReactiveStormReport(rs: ReactiveStormReport): number {
     const total = rs.unbatchedWrites.length + rs.broadcastInList.length + rs.selectorCollectionLeaks.length
     console.log(
@@ -2767,18 +2889,7 @@ function printReactiveStormReport(rs: ReactiveStormReport): number {
             console.log(`      fix: ${s.fix}`)
         }
     }
-    if (rs.storeSliceHints.length > 0) {
-        console.log(`\n  Consumer-Driven Store Slicing Radar (${rs.storeSliceHints.length} large store(s)):`)
-        for (const h of rs.storeSliceHints) {
-            console.log(`    ${h.file}  ${h.storeName} (${h.totalFields} fields, ${h.subscriberCount} subs):`)
-            if (h.unusedOutsideFields.length > 0) {
-                console.log(`      unused-outside (${h.unusedOutsideFields.length}): ${h.unusedOutsideFields.slice(0, 10).join(', ')}${h.unusedOutsideFields.length > 10 ? ', ...' : ''}`)
-            }
-            for (const sl of h.singleConsumerSlices.slice(0, 6)) {
-                console.log(`      exclusive -> ${sl.consumerGroup} (${sl.fields.length}): ${sl.fields.slice(0, 8).join(', ')}${sl.fields.length > 8 ? ', ...' : ''}`)
-            }
-        }
-    }
+    printReactiveStoreSliceHints(rs.storeSliceHints)
     return total
 }
 
@@ -2975,6 +3086,24 @@ function printFileStateXRay(report: ArchReport, file: string) {
     if (surface.writes.length > 8) console.log(`  ... (+${surface.writes.length - 8} more writes)`)
 }
 
+function printTopStateIrEntities(ir: StateIrReport) {
+    if (ir.entities.length === 0) return
+    const readers = new Map<string, number>()
+    const writers = new Map<string, number>()
+    for (const r of ir.reads) readers.set(r.entityId, (readers.get(r.entityId) ?? 0) + 1)
+    for (const w of ir.writes) writers.set(w.entityId, (writers.get(w.entityId) ?? 0) + 1)
+    const ranked = [...ir.entities].sort((a, b) =>
+        ((readers.get(b.id) ?? 0) + (writers.get(b.id) ?? 0))
+        - ((readers.get(a.id) ?? 0) + (writers.get(a.id) ?? 0))
+        || a.id.localeCompare(b.id),
+    )
+    console.log(`\n  Top Shared State Entities (showing ${Math.min(ranked.length, 20)} of ${ranked.length}):`)
+    for (const e of ranked.slice(0, 20)) {
+        const label = [e.library, ...(e.isDerived ? ['derived'] : []), ...(e.isServerState ? ['server'] : [])].join('/')
+        console.log(`    [${label.padEnd(14)}] ${e.file}:${e.line}  ${e.name}  (R=${readers.get(e.id) ?? 0}, W=${writers.get(e.id) ?? 0})`)
+    }
+}
+
 function printStateIrReport(ir: StateIrReport): number {
     const libs = ir.librariesDetected.length > 0 ? ir.librariesDetected.join(', ') : 'none'
     console.log(
@@ -3006,21 +3135,73 @@ function printStateIrReport(ir: StateIrReport): number {
             console.log(`    [${e.library}] ${e.file}:${e.line}  ${e.name}`)
         }
     }
-    if (ir.entities.length > 0) {
-        const readers = new Map<string, number>()
-        const writers = new Map<string, number>()
-        for (const r of ir.reads) readers.set(r.entityId, (readers.get(r.entityId) ?? 0) + 1)
-        for (const w of ir.writes) writers.set(w.entityId, (writers.get(w.entityId) ?? 0) + 1)
-        const ranked = [...ir.entities].sort((a, b) =>
-            ((readers.get(b.id) ?? 0) + (writers.get(b.id) ?? 0))
-            - ((readers.get(a.id) ?? 0) + (writers.get(a.id) ?? 0))
-            || a.id.localeCompare(b.id),
+    printTopStateIrEntities(ir)
+    return ir.crossLibraryCycles.length
+}
+
+export function printPoiSemanticReport(poi: PoiSemanticReport): number {
+    console.log(
+        `\nPOI Semantic State Analysis (${poi.filesScanned} files: ${poi.errorCount} error(s), ${poi.warnCount} warn(s), ${poi.maskedCount} masked by R8 escape)`,
+    )
+    if (poi.findings.length > 0) {
+        const sorted = [...poi.findings].sort((a, b) =>
+            Number(a.severity !== 'error') - Number(b.severity !== 'error')
+            || a.file.localeCompare(b.file)
+            || a.line - b.line,
         )
-        console.log(`\n  Top Shared State Entities (showing ${Math.min(ranked.length, 20)} of ${ranked.length}):`)
-        for (const e of ranked.slice(0, 20)) {
-            const label = [e.library, ...(e.isDerived ? ['derived'] : []), ...(e.isServerState ? ['server'] : [])].join('/')
-            console.log(`    [${label.padEnd(14)}] ${e.file}:${e.line}  ${e.name}  (R=${readers.get(e.id) ?? 0}, W=${writers.get(e.id) ?? 0})`)
+        for (const f of sorted) {
+            const peer = f.peerFile ? `  (peer: ${f.peerFile}:${f.peerLine})` : ''
+            console.log(`  [${f.severity.toUpperCase()}][${f.kind}] ${f.file}:${f.line}  ${f.container}.${f.symbol}${peer}`)
+            console.log(`    detail: ${f.detail}`)
+            console.log(`    fix:    ${f.fix}`)
         }
     }
-    return ir.crossLibraryCycles.length
+    if (poi.masked.length > 0) {
+        console.log(`\n  Locally Masked Candidates (${poi.masked.length} — R8 escape taint prevented false positives):`)
+        for (const m of poi.masked.slice(0, 20)) {
+            console.log(`    [masked:${m.maskedBy}] ${m.file}:${m.line}  ${m.container}.${m.symbol} (${m.kind})`)
+        }
+        if (poi.masked.length > 20) {
+            console.log(`    ... (+${poi.masked.length - 20} more masked)`)
+        }
+    }
+    return poi.errorCount
+}
+
+export function printScarsReport(scars: ScarReport): number {
+    const s = scars.summary
+    const parts = Object.entries(s.byKind)
+        .filter(([, v]) => v > 0)
+        .map(([k, v]) => `${k}=${v}`)
+    console.log(
+        `\nEntropy Scars Inventory (${s.total} scar(s)${parts.length > 0 ? `: ${parts.join(', ')}` : ''}; ${s.unusedIgnores} unused @archray-ignore)`,
+    )
+    if (scars.unusedIgnores.length > 0) {
+        console.log(`\n  Unused @archray-ignore Directives (${scars.unusedIgnores.length} — FAIL):`)
+        for (const u of scars.unusedIgnores) {
+            const ruleTag = u.targetRule ? ` [rule: ${u.targetRule}]` : ''
+            console.log(`    - ${u.file}:${u.line}${ruleTag}  ${u.snippet}`)
+        }
+    }
+    if (scars.items.length > 0) {
+        const byFile = Object.entries(scars.perFile).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        console.log(`\n  Top Scarred Files (${byFile.length} file(s)):`)
+        for (const [file, count] of byFile.slice(0, 15)) {
+            const fileKinds = new Map<string, number>()
+            for (const item of scars.items) {
+                if (item.file === file) fileKinds.set(item.kind, (fileKinds.get(item.kind) ?? 0) + 1)
+            }
+            const tag = [...fileKinds.entries()].map(([k, v]) => `${k}:${v}`).join(', ')
+            console.log(`    ${String(count).padStart(4)}  ${file}  (${tag})`)
+        }
+        if (byFile.length > 15) {
+            console.log(`    ... (+${byFile.length - 15} more files)`)
+        }
+    }
+    return s.unusedIgnores
+}
+
+export function printGateReport(ev: GateEvaluation, elapsedMs: number, cmd: string = 'archray'): void {
+    console.log(`\nArchray Causal Gate Dashboard (${elapsedMs}ms, mode: ${ev.mode})`)
+    console.log(formatGateDashboard(ev, cmd))
 }

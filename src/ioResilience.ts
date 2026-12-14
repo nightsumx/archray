@@ -33,6 +33,14 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import {
+    getFileImports,
+    hasExportModifier,
+    lineOf as lineOfNode,
+    lineOfPos,
+    unwrapExpr,
+} from './astUtils'
+import type { SemanticFacts } from './semanticFacts'
 
 export type IoResilienceKind =
     | 'fetch-without-timeout'
@@ -306,20 +314,6 @@ function shouldSkipFile(normFile: string, config?: IoResilienceConfig): boolean 
 
 // ─── AST Utilities ───────────────────────────────────────────────────────────
 
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
-}
-
 function unwrapUp(node: ts.Node): ts.Node {
     let cur = node
     while (
@@ -335,14 +329,6 @@ function unwrapUp(node: ts.Node): ts.Node {
         cur = cur.parent
     }
     return cur
-}
-
-function lineOfPos(sf: ts.SourceFile, pos: number): number {
-    return sf.getLineAndCharacterOfPosition(pos).line + 1
-}
-
-function lineOfNode(sf: ts.SourceFile, node: ts.Node): number {
-    return lineOfPos(sf, node.getStart(sf))
 }
 
 function getStringLiteralValue(node: ts.Node): string | null {
@@ -403,13 +389,62 @@ function isFetchHttpModule(spec: string): boolean {
     return spec.startsWith('undici/') || spec.startsWith('node-fetch/')
 }
 
-function collectScopeDeclarations(scopeNode: ts.Node, ignoreGlobalImports = false): Set<string> {
-    const names = new Set<string>()
-    const addVarDeclList = (list: ts.VariableDeclarationList) => {
-        for (const d of list.declarations) {
-            collectBindingNames(d.name, names)
+function addVarDeclListNames(list: ts.VariableDeclarationList, names: Set<string>): void {
+    for (const d of list.declarations) {
+        collectBindingNames(d.name, names)
+    }
+}
+
+function addImportDeclNames(
+    stmt: ts.ImportDeclaration,
+    ignoreGlobalImports: boolean,
+    names: Set<string>,
+): void {
+    const ic = stmt.importClause
+    if (!ic || ic.isTypeOnly) return
+    const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : ''
+
+    if (ic.name) {
+        if (!(ignoreGlobalImports && ic.name.text === 'fetch' && isFetchHttpModule(spec))) {
+            names.add(ic.name.text)
         }
     }
+    if (!ic.namedBindings) return
+    if (ts.isNamespaceImport(ic.namedBindings)) {
+        names.add(ic.namedBindings.name.text)
+        return
+    }
+    if (!ts.isNamedImports(ic.namedBindings)) return
+    for (const el of ic.namedBindings.elements) {
+        if (el.isTypeOnly) continue
+        const origName = el.propertyName ? el.propertyName.text : el.name.text
+        if (ignoreGlobalImports && origName === 'fetch' && isFetchHttpModule(spec)) {
+            continue
+        }
+        names.add(el.name.text)
+    }
+}
+
+function addStatementListDeclNames(
+    statements: ts.NodeArray<ts.Statement>,
+    ignoreGlobalImports: boolean,
+    names: Set<string>,
+): void {
+    for (const stmt of statements) {
+        if (ts.isVariableStatement(stmt)) {
+            addVarDeclListNames(stmt.declarationList, names)
+        }
+        else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+            names.add(stmt.name.text)
+        }
+        else if (ts.isImportDeclaration(stmt)) {
+            addImportDeclNames(stmt, ignoreGlobalImports, names)
+        }
+    }
+}
+
+function collectScopeDeclarations(scopeNode: ts.Node, ignoreGlobalImports = false): Set<string> {
+    const names = new Set<string>()
 
     if (isFunctionLikeNode(scopeNode)) {
         for (const p of scopeNode.parameters) {
@@ -434,46 +469,12 @@ function collectScopeDeclarations(scopeNode: ts.Node, ignoreGlobalImports = fals
         && scopeNode.initializer
         && ts.isVariableDeclarationList(scopeNode.initializer)
     ) {
-        addVarDeclList(scopeNode.initializer)
+        addVarDeclListNames(scopeNode.initializer, names)
         return names
     }
 
     if (ts.isBlock(scopeNode) || ts.isSourceFile(scopeNode) || ts.isModuleBlock(scopeNode)) {
-        for (const stmt of scopeNode.statements) {
-            if (ts.isVariableStatement(stmt)) {
-                addVarDeclList(stmt.declarationList)
-            }
-            else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-                names.add(stmt.name.text)
-            }
-            else if (ts.isClassDeclaration(stmt) && stmt.name) {
-                names.add(stmt.name.text)
-            }
-            else if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
-                const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : ''
-                const ic = stmt.importClause
-                if (ic.name) {
-                    if (!(ignoreGlobalImports && ic.name.text === 'fetch' && isFetchHttpModule(spec))) {
-                        names.add(ic.name.text)
-                    }
-                }
-                if (ic.namedBindings) {
-                    if (ts.isNamespaceImport(ic.namedBindings)) {
-                        names.add(ic.namedBindings.name.text)
-                    }
-                    else if (ts.isNamedImports(ic.namedBindings)) {
-                        for (const el of ic.namedBindings.elements) {
-                            if (el.isTypeOnly) continue
-                            const origName = el.propertyName ? el.propertyName.text : el.name.text
-                            if (ignoreGlobalImports && origName === 'fetch' && isFetchHttpModule(spec)) {
-                                continue
-                            }
-                            names.add(el.name.text)
-                        }
-                    }
-                }
-            }
-        }
+        addStatementListDeclNames(scopeNode.statements, ignoreGlobalImports, names)
     }
 
     return names
@@ -664,12 +665,6 @@ function extractAccessChain(expr: ts.Expression): string[] | null {
     return parts
 }
 
-function hasExportModifier(node: ts.Node): boolean {
-    if (!ts.canHaveModifiers(node)) return false
-    const mods = ts.getModifiers(node)
-    return Boolean(mods?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
-}
-
 // ─── Inline Suppression (`// archray-ok: <reason>`) ───────────────────────────
 
 function collectSuppressedLines(sf: ts.SourceFile, text: string): Set<number> {
@@ -766,7 +761,62 @@ interface ModuleImports {
     streamWritableDirectIds: Set<string>
 }
 
-function collectModuleImports(sf: ts.SourceFile): ModuleImports {
+function recordModuleNamespaceBinding(spec: string, local: string, imports: ModuleImports): void {
+    if (CHILD_PROCESS_MODULES.has(spec)) imports.spawnNamespaces.add(local)
+    else if (FS_MODULES.has(spec)) imports.fsNamespaces.add(local)
+    else if (FS_PROMISES_MODULES.has(spec)) imports.fsPromisesNamespaces.add(local)
+    else if (URL_MODULES.has(spec)) imports.urlNamespaces.add(local)
+    else if (STREAM_MODULES.has(spec)) imports.streamNamespaces.add(local)
+}
+
+function recordModuleNamedBinding(spec: string, orig: string, local: string, imports: ModuleImports): void {
+    if (CHILD_PROCESS_MODULES.has(spec)) {
+        if (orig === 'spawn') imports.spawnDirectIds.add(local)
+        return
+    }
+    if (FS_MODULES.has(spec)) {
+        if (orig === 'writeFile' || orig === 'writeFileSync') imports.fsWriteDirectIds.add(local)
+        else if (orig === 'createWriteStream') imports.fsCreateWriteStreamDirectIds.add(local)
+        else if (orig === 'promises') imports.fsPromisesNamespaces.add(local)
+        return
+    }
+    if (FS_PROMISES_MODULES.has(spec)) {
+        if (orig === 'writeFile') imports.fsWriteDirectIds.add(local)
+        return
+    }
+    if (URL_MODULES.has(spec)) {
+        if (orig === 'fileURLToPath') imports.urlFileURLToPathDirectIds.add(local)
+        return
+    }
+    if (STREAM_MODULES.has(spec) && STREAM_WRITABLE_CLASSES.has(orig)) {
+        imports.streamWritableDirectIds.add(local)
+    }
+}
+
+function recordRequireCallBinding(declName: ts.BindingName, modSpec: string, imports: ModuleImports): void {
+    if (ts.isIdentifier(declName)) {
+        recordModuleNamespaceBinding(modSpec, declName.text, imports)
+        return
+    }
+    if (!ts.isObjectBindingPattern(declName)) return
+    for (const el of declName.elements) {
+        if (!ts.isIdentifier(el.name)) continue
+        const propName = el.propertyName ? getPropertyNameText(el.propertyName) : el.name.text
+        if (propName) recordModuleNamedBinding(modSpec, propName, el.name.text, imports)
+    }
+}
+
+function recordRequireVarDecl(decl: ts.VariableDeclaration, imports: ModuleImports): void {
+    if (!decl.initializer) return
+    const init = unwrapExpr(decl.initializer)
+    if (!ts.isCallExpression(init) || init.arguments.length < 1) return
+    const callee = unwrapExpr(init.expression)
+    if (!ts.isIdentifier(callee) || callee.text !== 'require') return
+    const spec = getStringLiteralValue(unwrapExpr(init.arguments[0]!))
+    if (spec) recordRequireCallBinding(decl.name, spec, imports)
+}
+
+function collectModuleImports(file: string, sf: ts.SourceFile, facts?: SemanticFacts): ModuleImports {
     const imports: ModuleImports = {
         spawnDirectIds: new Set(),
         spawnNamespaces: new Set(),
@@ -780,184 +830,21 @@ function collectModuleImports(sf: ts.SourceFile): ModuleImports {
         streamWritableDirectIds: new Set(),
     }
 
-    const handleRequireCall = (declName: ts.BindingName, modSpec: string) => {
-        if (CHILD_PROCESS_MODULES.has(modSpec)) {
-            if (ts.isIdentifier(declName)) {
-                imports.spawnNamespaces.add(declName.text)
-            }
-            else if (ts.isObjectBindingPattern(declName)) {
-                for (const el of declName.elements) {
-                    const propName = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null)
-                    if (propName === 'spawn' && ts.isIdentifier(el.name)) {
-                        imports.spawnDirectIds.add(el.name.text)
-                    }
-                }
-            }
+    const fileImports = getFileImports(file, sf, facts)
+    for (const imp of fileImports.values()) {
+        if (imp.isTypeOnly) continue
+        if (imp.imported === 'default' || imp.imported === '*') {
+            recordModuleNamespaceBinding(imp.source, imp.localName, imports)
         }
-        else if (FS_MODULES.has(modSpec)) {
-            if (ts.isIdentifier(declName)) {
-                imports.fsNamespaces.add(declName.text)
-            }
-            else if (ts.isObjectBindingPattern(declName)) {
-                for (const el of declName.elements) {
-                    const propName = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null)
-                    if (!ts.isIdentifier(el.name)) continue
-                    if (propName === 'writeFile' || propName === 'writeFileSync') {
-                        imports.fsWriteDirectIds.add(el.name.text)
-                    }
-                    else if (propName === 'createWriteStream') {
-                        imports.fsCreateWriteStreamDirectIds.add(el.name.text)
-                    }
-                    else if (propName === 'promises') {
-                        imports.fsPromisesNamespaces.add(el.name.text)
-                    }
-                }
-            }
-        }
-        else if (FS_PROMISES_MODULES.has(modSpec)) {
-            if (ts.isIdentifier(declName)) {
-                imports.fsPromisesNamespaces.add(declName.text)
-            }
-            else if (ts.isObjectBindingPattern(declName)) {
-                for (const el of declName.elements) {
-                    const propName = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null)
-                    if (propName === 'writeFile' && ts.isIdentifier(el.name)) {
-                        imports.fsWriteDirectIds.add(el.name.text)
-                    }
-                }
-            }
-        }
-        else if (URL_MODULES.has(modSpec)) {
-            if (ts.isIdentifier(declName)) {
-                imports.urlNamespaces.add(declName.text)
-            }
-            else if (ts.isObjectBindingPattern(declName)) {
-                for (const el of declName.elements) {
-                    const propName = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null)
-                    if (propName === 'fileURLToPath' && ts.isIdentifier(el.name)) {
-                        imports.urlFileURLToPathDirectIds.add(el.name.text)
-                    }
-                }
-            }
-        }
-        else if (STREAM_MODULES.has(modSpec)) {
-            if (ts.isIdentifier(declName)) {
-                imports.streamNamespaces.add(declName.text)
-            }
-            else if (ts.isObjectBindingPattern(declName)) {
-                for (const el of declName.elements) {
-                    const propName = el.propertyName ? getPropertyNameText(el.propertyName) : (ts.isIdentifier(el.name) ? el.name.text : null)
-                    if (propName && STREAM_WRITABLE_CLASSES.has(propName) && ts.isIdentifier(el.name)) {
-                        imports.streamWritableDirectIds.add(el.name.text)
-                    }
-                }
-            }
+        else {
+            recordModuleNamedBinding(imp.source, imp.imported, imp.localName, imports)
         }
     }
 
     for (const stmt of sf.statements) {
-        if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            const spec = stmt.moduleSpecifier.text
-            const ic = stmt.importClause
-
-            if (CHILD_PROCESS_MODULES.has(spec)) {
-                if (ic.name) imports.spawnNamespaces.add(ic.name.text)
-                if (ic.namedBindings) {
-                    if (ts.isNamespaceImport(ic.namedBindings)) {
-                        imports.spawnNamespaces.add(ic.namedBindings.name.text)
-                    }
-                    else if (ts.isNamedImports(ic.namedBindings)) {
-                        for (const el of ic.namedBindings.elements) {
-                            if (el.isTypeOnly) continue
-                            const orig = el.propertyName ? el.propertyName.text : el.name.text
-                            if (orig === 'spawn') imports.spawnDirectIds.add(el.name.text)
-                        }
-                    }
-                }
-            }
-            else if (FS_MODULES.has(spec)) {
-                if (ic.name) imports.fsNamespaces.add(ic.name.text)
-                if (ic.namedBindings) {
-                    if (ts.isNamespaceImport(ic.namedBindings)) {
-                        imports.fsNamespaces.add(ic.namedBindings.name.text)
-                    }
-                    else if (ts.isNamedImports(ic.namedBindings)) {
-                        for (const el of ic.namedBindings.elements) {
-                            if (el.isTypeOnly) continue
-                            const orig = el.propertyName ? el.propertyName.text : el.name.text
-                            if (orig === 'writeFile' || orig === 'writeFileSync') {
-                                imports.fsWriteDirectIds.add(el.name.text)
-                            }
-                            else if (orig === 'createWriteStream') {
-                                imports.fsCreateWriteStreamDirectIds.add(el.name.text)
-                            }
-                            else if (orig === 'promises') {
-                                imports.fsPromisesNamespaces.add(el.name.text)
-                            }
-                        }
-                    }
-                }
-            }
-            else if (FS_PROMISES_MODULES.has(spec)) {
-                if (ic.name) imports.fsPromisesNamespaces.add(ic.name.text)
-                if (ic.namedBindings) {
-                    if (ts.isNamespaceImport(ic.namedBindings)) {
-                        imports.fsPromisesNamespaces.add(ic.namedBindings.name.text)
-                    }
-                    else if (ts.isNamedImports(ic.namedBindings)) {
-                        for (const el of ic.namedBindings.elements) {
-                            if (el.isTypeOnly) continue
-                            const orig = el.propertyName ? el.propertyName.text : el.name.text
-                            if (orig === 'writeFile') imports.fsWriteDirectIds.add(el.name.text)
-                        }
-                    }
-                }
-            }
-            else if (URL_MODULES.has(spec)) {
-                if (ic.name) imports.urlNamespaces.add(ic.name.text)
-                if (ic.namedBindings) {
-                    if (ts.isNamespaceImport(ic.namedBindings)) {
-                        imports.urlNamespaces.add(ic.namedBindings.name.text)
-                    }
-                    else if (ts.isNamedImports(ic.namedBindings)) {
-                        for (const el of ic.namedBindings.elements) {
-                            if (el.isTypeOnly) continue
-                            const orig = el.propertyName ? el.propertyName.text : el.name.text
-                            if (orig === 'fileURLToPath') imports.urlFileURLToPathDirectIds.add(el.name.text)
-                        }
-                    }
-                }
-            }
-            else if (STREAM_MODULES.has(spec)) {
-                if (ic.name) imports.streamNamespaces.add(ic.name.text)
-                if (ic.namedBindings) {
-                    if (ts.isNamespaceImport(ic.namedBindings)) {
-                        imports.streamNamespaces.add(ic.namedBindings.name.text)
-                    }
-                    else if (ts.isNamedImports(ic.namedBindings)) {
-                        for (const el of ic.namedBindings.elements) {
-                            if (el.isTypeOnly) continue
-                            const orig = el.propertyName ? el.propertyName.text : el.name.text
-                            if (STREAM_WRITABLE_CLASSES.has(orig)) imports.streamWritableDirectIds.add(el.name.text)
-                        }
-                    }
-                }
-            }
-        }
-        else if (ts.isVariableStatement(stmt)) {
-            for (const decl of stmt.declarationList.declarations) {
-                if (!decl.initializer) continue
-                const init = unwrapExpr(decl.initializer)
-                if (
-                    ts.isCallExpression(init)
-                    && ts.isIdentifier(unwrapExpr(init.expression))
-                    && (unwrapExpr(init.expression) as ts.Identifier).text === 'require'
-                    && init.arguments.length >= 1
-                ) {
-                    const spec = getStringLiteralValue(unwrapExpr(init.arguments[0]!))
-                    if (spec) handleRequireCall(decl.name, spec)
-                }
-            }
+        if (!ts.isVariableStatement(stmt)) continue
+        for (const decl of stmt.declarationList.declarations) {
+            recordRequireVarDecl(decl, imports)
         }
     }
 
@@ -2118,6 +2005,78 @@ function isNonArrayPushReceiver(expr: ts.Expression, anchor: ts.Node): boolean {
     return false
 }
 
+function isSelfConcatExpr(rhs: ts.Expression, key: string): boolean {
+    if (ts.isBinaryExpression(rhs) && rhs.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        return exprReferencesKey(rhs, key)
+    }
+    if (ts.isTemplateExpression(rhs)) {
+        return exprReferencesKey(rhs, key)
+    }
+    if (ts.isCallExpression(rhs)) {
+        const callee = unwrapExpr(rhs.expression)
+        return ts.isPropertyAccessExpression(callee)
+            && callee.name.text === 'concat'
+            && exprReferencesKey(rhs, key)
+    }
+    return false
+}
+
+function recordStreamBinaryMutation(
+    n: ts.BinaryExpression,
+    cbLocals: ReadonlySet<string>,
+    accumulatedTargets: Set<string>,
+    drainedTargets: Set<string>,
+): void {
+    const op = n.operatorToken.kind
+    if (op === ts.SyntaxKind.PlusEqualsToken) {
+        const key = extractOuterTargetKey(n.left, cbLocals)
+        if (key) accumulatedTargets.add(key)
+        return
+    }
+    if (op !== ts.SyntaxKind.EqualsToken) return
+    const key = extractOuterTargetKey(n.left, cbLocals)
+    if (!key) return
+    if (isSelfConcatExpr(unwrapExpr(n.right), key)) {
+        accumulatedTargets.add(key)
+    }
+    else {
+        drainedTargets.add(key)
+    }
+}
+
+function recordStreamCallbackCall(
+    n: ts.CallExpression,
+    cb: ts.FunctionLikeDeclaration,
+    isStdStream: boolean,
+    cbLocals: ReadonlySet<string>,
+    accumulatedTargets: Set<string>,
+    calledHelperNames: Set<string>,
+): boolean {
+    const callee = unwrapExpr(n.expression)
+    if (ts.isIdentifier(callee)) {
+        calledHelperNames.add(callee.text)
+        return false
+    }
+    if (!ts.isPropertyAccessExpression(callee)) return false
+
+    const method = callee.name.text
+    const recv = unwrapExpr(callee.expression)
+    if (method === 'push' && n.arguments.length > 0 && recv.kind !== ts.SyntaxKind.ThisKeyword) {
+        const isArrayPush = isStdStream
+            ? !isNonArrayPushReceiver(recv, cb)
+            : isLocalArrayVariable(recv, cb)
+        if (isArrayPush) {
+            const key = extractOuterTargetKey(recv, cbLocals)
+            if (key) accumulatedTargets.add(key)
+        }
+    }
+    // `this.helper(...)`
+    if (recv.kind === ts.SyntaxKind.ThisKeyword) {
+        calledHelperNames.add(method)
+    }
+    return STREAM_DRAIN_METHODS.has(method)
+}
+
 function inspectStreamCallback(
     sf: ts.SourceFile,
     cb: ts.FunctionLikeDeclaration,
@@ -2136,61 +2095,12 @@ function inspectStreamCallback(
 
         // Accumulation via `+=` or `x = x + ...` or `x = Buffer.concat([x, ...])` or drain via `x = ...`
         if (isStdStream && ts.isBinaryExpression(n)) {
-            const op = n.operatorToken.kind
-            if (op === ts.SyntaxKind.PlusEqualsToken) {
-                const key = extractOuterTargetKey(n.left, cbLocals)
-                if (key) accumulatedTargets.add(key)
-            }
-            else if (op === ts.SyntaxKind.EqualsToken) {
-                const key = extractOuterTargetKey(n.left, cbLocals)
-                if (key) {
-                    const rhs = unwrapExpr(n.right)
-                    const isSelfConcat = (
-                        (ts.isBinaryExpression(rhs) && rhs.operatorToken.kind === ts.SyntaxKind.PlusToken && exprReferencesKey(rhs, key))
-                        || (ts.isTemplateExpression(rhs) && exprReferencesKey(rhs, key))
-                        || (
-                            ts.isCallExpression(rhs)
-                            && ts.isPropertyAccessExpression(unwrapExpr(rhs.expression))
-                            && (unwrapExpr(rhs.expression) as ts.PropertyAccessExpression).name.text === 'concat'
-                            && exprReferencesKey(rhs, key)
-                        )
-                    )
-                    if (isSelfConcat) {
-                        accumulatedTargets.add(key)
-                    }
-                    else {
-                        drainedTargets.add(key)
-                    }
-                }
-            }
+            recordStreamBinaryMutation(n, cbLocals, accumulatedTargets, drainedTargets)
         }
 
         if (ts.isCallExpression(n)) {
-            const callee = unwrapExpr(n.expression)
-            if (ts.isPropertyAccessExpression(callee)) {
-                const method = callee.name.text
-                if (method === 'push' && n.arguments.length > 0) {
-                    const recv = unwrapExpr(callee.expression)
-                    if (recv.kind !== ts.SyntaxKind.ThisKeyword) {
-                        const isArrayPush = isStdStream
-                            ? !isNonArrayPushReceiver(recv, cb)
-                            : isLocalArrayVariable(recv, cb)
-                        if (isArrayPush) {
-                            const key = extractOuterTargetKey(recv, cbLocals)
-                            if (key) accumulatedTargets.add(key)
-                        }
-                    }
-                }
-                if (STREAM_DRAIN_METHODS.has(method)) {
-                    hasDrainOp = true
-                }
-                // `this.helper(...)`
-                if (unwrapExpr(callee.expression).kind === ts.SyntaxKind.ThisKeyword) {
-                    calledHelperNames.add(callee.name.text)
-                }
-            }
-            else if (ts.isIdentifier(callee)) {
-                calledHelperNames.add(callee.text)
+            if (recordStreamCallbackCall(n, cb, isStdStream, cbLocals, accumulatedTargets, calledHelperNames)) {
+                hasDrainOp = true
             }
         }
 
@@ -2862,6 +2772,97 @@ function callbackCallsCloseOnReceiver(fn: ts.FunctionLikeDeclaration, recvKeys: 
     return found
 }
 
+interface PostListenScopeState {
+    hasOnceError: boolean
+    hasListen: boolean
+    hasPersistentError: boolean
+    closesInListenCb: boolean
+}
+
+function resolveCallbackFnExpr(
+    sf: ts.SourceFile,
+    anchor: ts.Node,
+    arg: ts.Expression,
+): ts.FunctionLikeDeclaration | null {
+    const u = unwrapExpr(arg)
+    if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) return u
+    if (ts.isIdentifier(u)) return findLocalFunctionDecl(sf, anchor, u.text)
+    return null
+}
+
+function collectThisAliasKeys(searchRoot: ts.Node, recvKey: string, aliasKeys: Set<string>): void {
+    const findAliases = (n: ts.Node): void => {
+        if (
+            ts.isBinaryExpression(n)
+            && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
+            && ts.isIdentifier(unwrapExpr(n.right))
+            && (unwrapExpr(n.right) as ts.Identifier).text === recvKey
+        ) {
+            const lhsChain = extractAccessChain(n.left)
+            if (lhsChain && lhsChain[0] === 'this') {
+                aliasKeys.add(lhsChain.join('.'))
+            }
+        }
+        ts.forEachChild(n, findAliases)
+    }
+    findAliases(searchRoot)
+}
+
+function inspectPostListenCallNode(
+    n: ts.CallExpression,
+    sf: ts.SourceFile,
+    matchKeys: ReadonlySet<string>,
+    checkListenAndOnce: boolean,
+    state: PostListenScopeState,
+): void {
+    const c = unwrapExpr(n.expression)
+    if (!ts.isPropertyAccessExpression(c)) return
+    const chain = extractAccessChain(c.expression)
+    const key = chain ? chain.join('.') : null
+    if (!key || !matchKeys.has(key)) return
+
+    const m = c.name.text
+    const firstEv = n.arguments[0] ? getStringLiteralValue(unwrapExpr(n.arguments[0])) : null
+    if (PERSISTENT_LISTENER_METHODS.has(m) && firstEv === 'error') {
+        state.hasPersistentError = true
+    }
+    if (!checkListenAndOnce) return
+
+    if (ONCE_LISTENER_METHODS.has(m) && firstEv === 'error') {
+        state.hasOnceError = true
+    }
+    if (m === 'listen') {
+        state.hasListen = true
+        const lastArg = n.arguments[n.arguments.length - 1]
+        const cb = lastArg ? resolveCallbackFnExpr(sf, n, lastArg) : null
+        if (cb && callbackCallsCloseOnReceiver(cb, matchKeys)) {
+            state.closesInListenCb = true
+        }
+    }
+    if ((m === 'once' || m === 'on') && firstEv === 'listening' && n.arguments[1]) {
+        const cb = resolveCallbackFnExpr(sf, n, n.arguments[1]!)
+        if (cb && callbackCallsCloseOnReceiver(cb, matchKeys)) {
+            state.closesInListenCb = true
+        }
+    }
+}
+
+function scanPostListenScope(
+    root: ts.Node,
+    sf: ts.SourceFile,
+    matchKeys: ReadonlySet<string>,
+    checkListenAndOnce: boolean,
+    state: PostListenScopeState,
+): void {
+    const walk = (n: ts.Node): void => {
+        if (ts.isCallExpression(n)) {
+            inspectPostListenCallNode(n, sf, matchKeys, checkListenAndOnce, state)
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(root)
+}
+
 function checkPostListenDroppedError(
     sf: ts.SourceFile,
     file: string,
@@ -2901,85 +2902,25 @@ function checkPostListenDroppedError(
     // Also collect property aliases like `this.server = server` within searchRoot
     const aliasKeys = new Set<string>([recvKey])
     if (recvChain.length === 1 && enclosingClass) {
-        const findAliases = (n: ts.Node): void => {
-            if (
-                ts.isBinaryExpression(n)
-                && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
-                && ts.isIdentifier(unwrapExpr(n.right))
-                && (unwrapExpr(n.right) as ts.Identifier).text === recvKey
-            ) {
-                const lhsChain = extractAccessChain(n.left)
-                if (lhsChain && lhsChain[0] === 'this') {
-                    aliasKeys.add(lhsChain.join('.'))
-                }
-            }
-            ts.forEachChild(n, findAliases)
-        }
-        findAliases(searchRoot)
+        collectThisAliasKeys(searchRoot, recvKey, aliasKeys)
     }
 
-    let hasOnceError = false
-    let hasListen = false
-    let hasPersistentError = false
-    let closesInListenCb = false
-
-    const inspectScope = (root: ts.Node, matchKeys: ReadonlySet<string>, checkListenAndOnce: boolean): void => {
-        const walk = (n: ts.Node): void => {
-            if (ts.isCallExpression(n)) {
-                const c = unwrapExpr(n.expression)
-                if (ts.isPropertyAccessExpression(c)) {
-                    const m = c.name.text
-                    const chain = extractAccessChain(c.expression)
-                    const key = chain ? chain.join('.') : null
-                    if (key && matchKeys.has(key)) {
-                        const firstEv = n.arguments[0] ? getStringLiteralValue(unwrapExpr(n.arguments[0])) : null
-                        if (PERSISTENT_LISTENER_METHODS.has(m) && firstEv === 'error') {
-                            hasPersistentError = true
-                        }
-                        if (checkListenAndOnce) {
-                            if (ONCE_LISTENER_METHODS.has(m) && firstEv === 'error') {
-                                hasOnceError = true
-                            }
-                            if (m === 'listen') {
-                                hasListen = true
-                                const lastArg = n.arguments[n.arguments.length - 1]
-                                if (lastArg) {
-                                    const u = unwrapExpr(lastArg)
-                                    const cb = (ts.isArrowFunction(u) || ts.isFunctionExpression(u))
-                                        ? u
-                                        : (ts.isIdentifier(u) ? findLocalFunctionDecl(sf, n, u.text) : null)
-                                    if (cb && callbackCallsCloseOnReceiver(cb, matchKeys)) {
-                                        closesInListenCb = true
-                                    }
-                                }
-                            }
-                            if ((m === 'once' || m === 'on') && firstEv === 'listening' && n.arguments[1]) {
-                                const u = unwrapExpr(n.arguments[1]!)
-                                const cb = (ts.isArrowFunction(u) || ts.isFunctionExpression(u))
-                                    ? u
-                                    : (ts.isIdentifier(u) ? findLocalFunctionDecl(sf, n, u.text) : null)
-                                if (cb && callbackCallsCloseOnReceiver(cb, matchKeys)) {
-                                    closesInListenCb = true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            ts.forEachChild(n, walk)
-        }
-        walk(root)
+    const state: PostListenScopeState = {
+        hasOnceError: false,
+        hasListen: false,
+        hasPersistentError: false,
+        closesInListenCb: false,
     }
 
-    inspectScope(searchRoot, aliasKeys, true)
-    if (!hasPersistentError && enclosingClass && enclosingClass !== searchRoot && aliasKeys.size > 1) {
+    scanPostListenScope(searchRoot, sf, aliasKeys, true, state)
+    if (!state.hasPersistentError && enclosingClass && enclosingClass !== searchRoot && aliasKeys.size > 1) {
         const propAliases = new Set([...aliasKeys].filter(k => k.startsWith('this.')))
         if (propAliases.size > 0) {
-            inspectScope(enclosingClass, propAliases, false)
+            scanPostListenScope(enclosingClass, sf, propAliases, false, state)
         }
     }
 
-    if (!hasOnceError || !hasListen || hasPersistentError || closesInListenCb) return
+    if (!state.hasOnceError || !state.hasListen || state.hasPersistentError || state.closesInListenCb) return
     if (isSuppressedAtNode(sf, call, suppressedLines)) return
 
     seenDropped.add(dedupKey)
@@ -3678,6 +3619,227 @@ function isUrlCanParseGuarded(newExpr: ts.NewExpression): boolean {
     return false
 }
 
+function classifyJsonParseBoundaryReason(
+    call: ts.CallExpression,
+    arg0: ts.Expression,
+    isScriptFile: boolean,
+): string | null {
+    if (
+        isModuleTopLevelOrInitializer(call)
+        && !isScriptFile
+        && !exprContainsCliOrPackageJsonRead(arg0)
+    ) {
+        return 'module top-level / initializer'
+    }
+    if (exprContainsStorageGetItem(arg0, call)) {
+        return 'localStorage/sessionStorage value'
+    }
+    const enclosingFn = findEnclosingFunction(call)
+    if (enclosingFn && isMessageOrDataListenerFn(enclosingFn)) {
+        const pNames = new Set<string>()
+        for (const p of enclosingFn.parameters) collectBindingNames(p.name, pNames)
+        if (exprReferencesAnyParam(arg0, call, pNames)) {
+            return 'message/data event handler'
+        }
+        return null
+    }
+    if (exprParsesReadFileCatchFallback(arg0, call)) {
+        return 'readFile().catch() fallback'
+    }
+    if (enclosingFn && isRequestHandlerFn(enclosingFn)) {
+        return 'HTTP request handler'
+    }
+    return null
+}
+
+function checkBoundaryJsonParseCall(
+    sf: ts.SourceFile,
+    file: string,
+    isScriptFile: boolean,
+    call: ts.CallExpression,
+    callee: ts.Expression,
+    suppressedLines: ReadonlySet<number>,
+    out: IoResilienceFinding[],
+): boolean {
+    if (
+        !ts.isPropertyAccessExpression(callee)
+        || callee.name.text !== 'parse'
+        || !ts.isIdentifier(unwrapExpr(callee.expression))
+        || (unwrapExpr(callee.expression) as ts.Identifier).text !== 'JSON'
+        || call.arguments.length < 1
+    ) {
+        return false
+    }
+
+    if (isGuardedByTryOrSafeWrapper(sf, call)) return true
+    const arg0 = call.arguments[0]!
+    if (isJsonStringifyCall(arg0)) return true
+
+    const reason = classifyJsonParseBoundaryReason(call, arg0, isScriptFile)
+    if (!reason || isSuppressedAtNode(sf, call, suppressedLines)) return true
+
+    out.push({
+        kind: 'boundary-unchecked-parse',
+        severity: 'error',
+        file,
+        line: lineOfNode(sf, call),
+        symbol: 'JSON.parse(...)',
+        detail: `Unguarded JSON.parse() at ${reason} without try/catch can crash on malformed data`,
+        fix: 'Wrap JSON.parse() in try/catch and handle invalid JSON gracefully',
+    })
+    return true
+}
+
+function checkBoundaryRequestJsonCall(
+    sf: ts.SourceFile,
+    file: string,
+    call: ts.CallExpression,
+    callee: ts.Expression,
+    suppressedLines: ReadonlySet<number>,
+    out: IoResilienceFinding[],
+): boolean {
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'json' || call.arguments.length !== 0) {
+        return false
+    }
+    const recv = unwrapExpr(callee.expression)
+    if (!ts.isIdentifier(recv) || (recv.text !== 'request' && recv.text !== 'req')) return false
+
+    const enclosingFn = findEnclosingFunction(call)
+    if (!enclosingFn || !isRequestHandlerFn(enclosingFn)) return false
+
+    if (
+        isGuardedByTryOrSafeWrapper(sf, call)
+        || isCallChainedWithCatch(call)
+        || isSuppressedAtNode(sf, call, suppressedLines)
+    ) {
+        return true
+    }
+
+    out.push({
+        kind: 'boundary-unchecked-parse',
+        severity: 'error',
+        file,
+        line: lineOfNode(sf, call),
+        symbol: `${recv.text}.json()`,
+        detail: `Unguarded ${recv.text}.json() in HTTP handler without try/catch turns malformed client JSON into an unhandled 500 error`,
+        fix: `Wrap ${recv.text}.json() in try/catch (or .catch()) and return a 400 Bad Request response`,
+    })
+    return true
+}
+
+function getDecodeUriCallName(call: ts.CallExpression, callee: ts.Expression): string | null {
+    if (ts.isIdentifier(callee)) {
+        if (
+            (callee.text === 'decodeURIComponent' || callee.text === 'decodeURI')
+            && !isIdentifierShadowedAt(call, callee.text, false)
+        ) {
+            return callee.text
+        }
+        return null
+    }
+    if (
+        ts.isPropertyAccessExpression(callee)
+        && (callee.name.text === 'decodeURIComponent' || callee.name.text === 'decodeURI')
+    ) {
+        const recv = unwrapExpr(callee.expression)
+        if (ts.isIdentifier(recv) && (recv.text === 'globalThis' || recv.text === 'window')) {
+            return callee.name.text
+        }
+    }
+    return null
+}
+
+function checkBoundaryDecodeUriCall(
+    sf: ts.SourceFile,
+    file: string,
+    call: ts.CallExpression,
+    callee: ts.Expression,
+    suppressedLines: ReadonlySet<number>,
+    out: IoResilienceFinding[],
+): boolean {
+    const decodeName = getDecodeUriCallName(call, callee)
+    if (!decodeName || call.arguments.length < 1) return false
+
+    const arg0 = unwrapExpr(call.arguments[0]!)
+    if (
+        getStringLiteralValue(arg0) !== null
+        || isGuardedByTryOrSafeWrapper(sf, call)
+        || isPrivateHelperOnlyCalledInTryCatch(sf, call)
+        || isSuppressedAtNode(sf, call, suppressedLines)
+    ) {
+        return true
+    }
+
+    out.push({
+        kind: 'boundary-unchecked-parse',
+        severity: 'error',
+        file,
+        line: lineOfNode(sf, call),
+        symbol: `${decodeName}(...)`,
+        detail: `Unguarded ${decodeName}() throws URIError on malformed percent-encoding (e.g. stray '%' sequences)`,
+        fix: `Wrap ${decodeName}() in try/catch and fall back safely on URIError`,
+    })
+    return true
+}
+
+function getFileUrlToPathSymbol(
+    call: ts.CallExpression,
+    callee: ts.Expression,
+    imports: ModuleImports,
+): string | null {
+    if (ts.isIdentifier(callee)) {
+        if (
+            imports.urlFileURLToPathDirectIds.has(callee.text)
+            && !isIdentifierShadowedBelowTopLevel(call, callee.text)
+        ) {
+            return `${callee.text}(...)`
+        }
+        if (callee.text === 'fileURLToPath' && !isIdentifierShadowedAt(call, 'fileURLToPath', false)) {
+            return 'fileURLToPath(...)'
+        }
+        return null
+    }
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'fileURLToPath') {
+        const obj = unwrapExpr(callee.expression)
+        if (ts.isIdentifier(obj) && imports.urlNamespaces.has(obj.text) && !isIdentifierShadowedBelowTopLevel(call, obj.text)) {
+            return `${obj.text}.fileURLToPath(...)`
+        }
+    }
+    return null
+}
+
+function checkBoundaryFileUrlToPathCall(
+    sf: ts.SourceFile,
+    file: string,
+    call: ts.CallExpression,
+    callee: ts.Expression,
+    imports: ModuleImports,
+    suppressedLines: ReadonlySet<number>,
+    out: IoResilienceFinding[],
+): void {
+    const fileUrlSymbol = getFileUrlToPathSymbol(call, callee, imports)
+    if (!fileUrlSymbol || call.arguments.length < 1) return
+
+    if (
+        isImportMetaUrlExpr(call.arguments[0]!, call)
+        || isGuardedByTryOrSafeWrapper(sf, call)
+        || isPrivateHelperOnlyCalledInTryCatch(sf, call)
+        || isSuppressedAtNode(sf, call, suppressedLines)
+    ) {
+        return
+    }
+
+    out.push({
+        kind: 'boundary-unchecked-parse',
+        severity: 'error',
+        file,
+        line: lineOfNode(sf, call),
+        symbol: fileUrlSymbol,
+        detail: `Unguarded ${fileUrlSymbol} throws TypeError on invalid file:// URLs or cross-platform paths`,
+        fix: `Wrap ${fileUrlSymbol} in try/catch and handle invalid URLs`,
+    })
+}
+
 function checkBoundaryUncheckedParseCall(
     sf: ts.SourceFile,
     file: string,
@@ -3690,153 +3852,10 @@ function checkBoundaryUncheckedParseCall(
     const callee = unwrapExpr(call.expression)
     const isScriptFile = normFile.startsWith('scripts/') || normFile.includes('/scripts/')
 
-    // (a1) `JSON.parse(...)`
-    if (
-        ts.isPropertyAccessExpression(callee)
-        && callee.name.text === 'parse'
-        && ts.isIdentifier(unwrapExpr(callee.expression))
-        && (unwrapExpr(callee.expression) as ts.Identifier).text === 'JSON'
-        && call.arguments.length >= 1
-    ) {
-        if (isGuardedByTryOrSafeWrapper(sf, call)) return
-        const arg0 = call.arguments[0]!
-        if (isJsonStringifyCall(arg0)) return
-
-        const enclosingFn = findEnclosingFunction(call)
-        let reason: string | null = null
-        if (
-            isModuleTopLevelOrInitializer(call)
-            && !isScriptFile
-            && !exprContainsCliOrPackageJsonRead(arg0)
-        ) {
-            reason = 'module top-level / initializer'
-        }
-        else if (exprContainsStorageGetItem(arg0, call)) {
-            reason = 'localStorage/sessionStorage value'
-        }
-        else if (enclosingFn && isMessageOrDataListenerFn(enclosingFn)) {
-            const pNames = new Set<string>()
-            for (const p of enclosingFn.parameters) collectBindingNames(p.name, pNames)
-            if (exprReferencesAnyParam(arg0, call, pNames)) {
-                reason = 'message/data event handler'
-            }
-        }
-        else if (exprParsesReadFileCatchFallback(arg0, call)) {
-            reason = 'readFile().catch() fallback'
-        }
-        else if (enclosingFn && isRequestHandlerFn(enclosingFn)) {
-            reason = 'HTTP request handler'
-        }
-
-        if (!reason) return
-        if (isSuppressedAtNode(sf, call, suppressedLines)) return
-
-        out.push({
-            kind: 'boundary-unchecked-parse',
-            severity: 'error',
-            file,
-            line: lineOfNode(sf, call),
-            symbol: 'JSON.parse(...)',
-            detail: `Unguarded JSON.parse() at ${reason} without try/catch can crash on malformed data`,
-            fix: 'Wrap JSON.parse() in try/catch and handle invalid JSON gracefully',
-        })
-        return
-    }
-
-    // (a2) `request.json()` / `req.json()` inside route/fetch/server handler
-    if (
-        ts.isPropertyAccessExpression(callee)
-        && callee.name.text === 'json'
-        && call.arguments.length === 0
-    ) {
-        const recv = unwrapExpr(callee.expression)
-        if (ts.isIdentifier(recv) && (recv.text === 'request' || recv.text === 'req')) {
-            const enclosingFn = findEnclosingFunction(call)
-            if (enclosingFn && isRequestHandlerFn(enclosingFn)) {
-                if (isGuardedByTryOrSafeWrapper(sf, call)) return
-                if (isCallChainedWithCatch(call)) return
-                if (isSuppressedAtNode(sf, call, suppressedLines)) return
-
-                out.push({
-                    kind: 'boundary-unchecked-parse',
-                    severity: 'error',
-                    file,
-                    line: lineOfNode(sf, call),
-                    symbol: `${recv.text}.json()`,
-                    detail: `Unguarded ${recv.text}.json() in HTTP handler without try/catch turns malformed client JSON into an unhandled 500 error`,
-                    fix: `Wrap ${recv.text}.json() in try/catch (or .catch()) and return a 400 Bad Request response`,
-                })
-                return
-            }
-        }
-    }
-
-    // (b) `decodeURIComponent(...)` / `decodeURI(...)`
-    const decodeName = ts.isIdentifier(callee)
-        ? ((callee.text === 'decodeURIComponent' || callee.text === 'decodeURI') && !isIdentifierShadowedAt(call, callee.text, false) ? callee.text : null)
-        : (
-            ts.isPropertyAccessExpression(callee)
-            && (callee.name.text === 'decodeURIComponent' || callee.name.text === 'decodeURI')
-            && ts.isIdentifier(unwrapExpr(callee.expression))
-            && ((unwrapExpr(callee.expression) as ts.Identifier).text === 'globalThis' || (unwrapExpr(callee.expression) as ts.Identifier).text === 'window')
-                ? callee.name.text
-                : null
-        )
-    if (decodeName && call.arguments.length >= 1) {
-        const arg0 = unwrapExpr(call.arguments[0]!)
-        if (getStringLiteralValue(arg0) !== null) return
-        if (isGuardedByTryOrSafeWrapper(sf, call)) return
-        if (isPrivateHelperOnlyCalledInTryCatch(sf, call)) return
-        if (isSuppressedAtNode(sf, call, suppressedLines)) return
-
-        out.push({
-            kind: 'boundary-unchecked-parse',
-            severity: 'error',
-            file,
-            line: lineOfNode(sf, call),
-            symbol: `${decodeName}(...)`,
-            detail: `Unguarded ${decodeName}() throws URIError on malformed percent-encoding (e.g. stray '%' sequences)`,
-            fix: `Wrap ${decodeName}() in try/catch and fall back safely on URIError`,
-        })
-        return
-    }
-
-    // (c) `fileURLToPath(...)`
-    let fileUrlSymbol: string | null = null
-    if (ts.isIdentifier(callee)) {
-        if (
-            imports.urlFileURLToPathDirectIds.has(callee.text)
-            && !isIdentifierShadowedBelowTopLevel(call, callee.text)
-        ) {
-            fileUrlSymbol = `${callee.text}(...)`
-        }
-        else if (callee.text === 'fileURLToPath' && !isIdentifierShadowedAt(call, 'fileURLToPath', false)) {
-            fileUrlSymbol = 'fileURLToPath(...)'
-        }
-    }
-    else if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'fileURLToPath') {
-        const obj = unwrapExpr(callee.expression)
-        if (ts.isIdentifier(obj) && imports.urlNamespaces.has(obj.text) && !isIdentifierShadowedBelowTopLevel(call, obj.text)) {
-            fileUrlSymbol = `${obj.text}.fileURLToPath(...)`
-        }
-    }
-
-    if (fileUrlSymbol && call.arguments.length >= 1) {
-        if (isImportMetaUrlExpr(call.arguments[0]!, call)) return
-        if (isGuardedByTryOrSafeWrapper(sf, call)) return
-        if (isPrivateHelperOnlyCalledInTryCatch(sf, call)) return
-        if (isSuppressedAtNode(sf, call, suppressedLines)) return
-
-        out.push({
-            kind: 'boundary-unchecked-parse',
-            severity: 'error',
-            file,
-            line: lineOfNode(sf, call),
-            symbol: fileUrlSymbol,
-            detail: `Unguarded ${fileUrlSymbol} throws TypeError on invalid file:// URLs or cross-platform paths`,
-            fix: `Wrap ${fileUrlSymbol} in try/catch and handle invalid URLs`,
-        })
-    }
+    if (checkBoundaryJsonParseCall(sf, file, isScriptFile, call, callee, suppressedLines, out)) return
+    if (checkBoundaryRequestJsonCall(sf, file, call, callee, suppressedLines, out)) return
+    if (checkBoundaryDecodeUriCall(sf, file, call, callee, suppressedLines, out)) return
+    checkBoundaryFileUrlToPathCall(sf, file, call, callee, imports, suppressedLines, out)
 }
 
 function checkBoundaryUncheckedNewUrl(
@@ -4003,6 +4022,7 @@ function analyzeSourceInternal(
     normFile: string,
     text: string,
     config?: IoResilienceConfig,
+    facts?: SemanticFacts,
 ): IoResilienceFinding[] {
     const checkFetch = config?.checkFetchTimeout ?? true
     const checkSpawn = config?.checkSpawnError ?? true
@@ -4036,7 +4056,8 @@ function analyzeSourceInternal(
 
     const sf = getParsedSourceFile(normFile, text)
     const suppressedLines = collectSuppressedLines(sf, text)
-    const imports = collectModuleImports(sf)
+    const factFile = facts?.files.has(rel) ? rel : normFile
+    const imports = collectModuleImports(factFile, sf, facts)
 
     const hasSpawnImport = imports.spawnDirectIds.size > 0 || imports.spawnNamespaces.size > 0
     const hasFsImport = imports.fsWriteDirectIds.size > 0
@@ -4129,11 +4150,12 @@ export function analyzeIoResilienceSource(
     rel: string,
     text: string,
     config?: IoResilienceConfig,
+    facts?: SemanticFacts,
 ): IoResilienceFinding[] {
     if (config?.enabled === false) return []
     const normFile = normalizePath(rel)
     if (shouldSkipFile(normFile, config)) return []
-    return analyzeSourceInternal(rel, normFile, text, config)
+    return analyzeSourceInternal(rel, normFile, text, config, facts)
 }
 
 export function analyzeIoResilience(
@@ -4201,6 +4223,7 @@ export function analyzeIoResilience(
 export function analyzeIoResilienceSources(
     sources: ReadonlyMap<string, string>,
     config?: IoResilienceConfig,
+    facts?: SemanticFacts,
 ): IoResilienceReport {
     if (config?.enabled === false) {
         return {
@@ -4219,7 +4242,7 @@ export function analyzeIoResilienceSources(
         const normFile = normalizePath(rel)
         if (shouldSkipFile(normFile, config)) continue
         filesScanned++
-        const fileFindings = analyzeSourceInternal(rel, normFile, text, config)
+        const fileFindings = analyzeSourceInternal(rel, normFile, text, config, facts)
         for (const f of fileFindings) findings.push(f)
     }
 

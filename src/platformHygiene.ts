@@ -29,6 +29,8 @@
 //      - unreasoned-interval      `setInterval(...)` without an adjacent reason comment (`poll-ok:`).
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { getFileImports, lineOfPos, unwrapExpr } from './astUtils'
+import type { ImportBinding, SemanticFacts } from './semanticFacts'
 
 export interface ForbiddenGlobalRule {
     /** Dot-path expression like 'process.platform', 'process.arch', 'window.localStorage'. */
@@ -307,20 +309,6 @@ function matchesAnyPrefix(normFile: string, prefixes?: readonly string[]): boole
     return false
 }
 
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
-}
-
 function getStringLiteralValue(node: ts.Node): string | null {
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
         return node.text
@@ -398,13 +386,47 @@ function isGlobalReimport(stmt: ts.ImportDeclaration, name: string): boolean {
     return spec === name || spec === `node:${name}`
 }
 
-function collectScopeDeclarations(scopeNode: ts.Node): Set<string> {
-    const names = new Set<string>()
-    const addVarDeclList = (list: ts.VariableDeclarationList) => {
-        for (const d of list.declarations) {
-            collectBindingNames(d.name, names)
+function addVarDeclListNames(list: ts.VariableDeclarationList, names: Set<string>): void {
+    for (const d of list.declarations) {
+        collectBindingNames(d.name, names)
+    }
+}
+
+function addImportDeclNames(stmt: ts.ImportDeclaration, names: Set<string>): void {
+    const ic = stmt.importClause
+    if (!ic) return
+    if (ic.name && !isGlobalReimport(stmt, ic.name.text)) {
+        names.add(ic.name.text)
+    }
+    if (!ic.namedBindings) return
+    if (ts.isNamespaceImport(ic.namedBindings)) {
+        if (!isGlobalReimport(stmt, ic.namedBindings.name.text)) {
+            names.add(ic.namedBindings.name.text)
         }
     }
+    else if (ts.isNamedImports(ic.namedBindings)) {
+        for (const el of ic.namedBindings.elements) {
+            if (!el.isTypeOnly) names.add(el.name.text)
+        }
+    }
+}
+
+function addStatementListDeclNames(statements: ts.NodeArray<ts.Statement>, names: Set<string>): void {
+    for (const stmt of statements) {
+        if (ts.isVariableStatement(stmt)) {
+            addVarDeclListNames(stmt.declarationList, names)
+        }
+        else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+            names.add(stmt.name.text)
+        }
+        else if (ts.isImportDeclaration(stmt)) {
+            addImportDeclNames(stmt, names)
+        }
+    }
+}
+
+function collectScopeDeclarations(scopeNode: ts.Node): Set<string> {
+    const names = new Set<string>()
 
     if (ts.isFunctionLike(scopeNode)) {
         for (const p of scopeNode.parameters) {
@@ -429,40 +451,12 @@ function collectScopeDeclarations(scopeNode: ts.Node): Set<string> {
         && scopeNode.initializer
         && ts.isVariableDeclarationList(scopeNode.initializer)
     ) {
-        addVarDeclList(scopeNode.initializer)
+        addVarDeclListNames(scopeNode.initializer, names)
         return names
     }
 
     if (ts.isBlock(scopeNode) || ts.isSourceFile(scopeNode) || ts.isModuleBlock(scopeNode)) {
-        for (const stmt of scopeNode.statements) {
-            if (ts.isVariableStatement(stmt)) {
-                addVarDeclList(stmt.declarationList)
-            }
-            else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-                names.add(stmt.name.text)
-            }
-            else if (ts.isClassDeclaration(stmt) && stmt.name) {
-                names.add(stmt.name.text)
-            }
-            else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
-                const ic = stmt.importClause
-                if (ic.name && !isGlobalReimport(stmt, ic.name.text)) {
-                    names.add(ic.name.text)
-                }
-                if (ic.namedBindings) {
-                    if (ts.isNamespaceImport(ic.namedBindings)) {
-                        if (!isGlobalReimport(stmt, ic.namedBindings.name.text)) {
-                            names.add(ic.namedBindings.name.text)
-                        }
-                    }
-                    else if (ts.isNamedImports(ic.namedBindings)) {
-                        for (const el of ic.namedBindings.elements) {
-                            if (!el.isTypeOnly) names.add(el.name.text)
-                        }
-                    }
-                }
-            }
-        }
+        addStatementListDeclNames(scopeNode.statements, names)
     }
 
     return names
@@ -833,47 +827,62 @@ function findShellTrueOptionIndex(args: ts.NodeArray<ts.Expression>): number {
     return -1
 }
 
+function findConstInitInStatements(
+    statements: ts.NodeArray<ts.Statement>,
+    beforePos: number,
+    identName: string,
+): { initializer: ts.Expression | null } | null {
+    for (const stmt of statements) {
+        if (stmt.pos >= beforePos) break
+        if (!ts.isVariableStatement(stmt)) continue
+        const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
+        for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name)) {
+                if (decl.name.text === identName) {
+                    return { initializer: isConst && decl.initializer ? decl.initializer : null }
+                }
+                continue
+            }
+            const names = new Set<string>()
+            collectBindingNames(decl.name, names)
+            if (names.has(identName)) return { initializer: null }
+        }
+    }
+    return null
+}
+
+function isShadowedByHeaderScope(scope: ts.Node, identName: string): boolean {
+    if (ts.isFunctionLike(scope)) {
+        const pNames = new Set<string>()
+        for (const p of scope.parameters) collectBindingNames(p.name, pNames)
+        return pNames.has(identName)
+    }
+    if (ts.isCatchClause(scope) && scope.variableDeclaration) {
+        const cNames = new Set<string>()
+        collectBindingNames(scope.variableDeclaration.name, cNames)
+        return cNames.has(identName)
+    }
+    if (
+        (ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope))
+        && scope.initializer
+        && ts.isVariableDeclarationList(scope.initializer)
+    ) {
+        const fNames = new Set<string>()
+        for (const d of scope.initializer.declarations) collectBindingNames(d.name, fNames)
+        return fNames.has(identName)
+    }
+    return false
+}
+
 function findLocalConstInitializer(node: ts.Node, identName: string): ts.Expression | null {
     let cur: ts.Node | undefined = node.parent
     while (cur) {
         if (ts.isBlock(cur) || ts.isSourceFile(cur) || ts.isModuleBlock(cur)) {
-            for (const stmt of cur.statements) {
-                if (stmt.pos >= node.pos) break
-                if (!ts.isVariableStatement(stmt)) continue
-                const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
-                for (const decl of stmt.declarationList.declarations) {
-                    if (ts.isIdentifier(decl.name) && decl.name.text === identName) {
-                        return isConst && decl.initializer ? decl.initializer : null
-                    }
-                    if (!ts.isIdentifier(decl.name)) {
-                        const names = new Set<string>()
-                        collectBindingNames(decl.name, names)
-                        if (names.has(identName)) return null
-                    }
-                }
-            }
+            const hit = findConstInitInStatements(cur.statements, node.pos, identName)
+            if (hit) return hit.initializer
         }
-        if (ts.isFunctionLike(cur)) {
-            // Stop if parameter shadows this name
-            const pNames = new Set<string>()
-            for (const p of cur.parameters) collectBindingNames(p.name, pNames)
-            if (pNames.has(identName)) {
-                return null
-            }
-        }
-        else if (ts.isCatchClause(cur) && cur.variableDeclaration) {
-            const cNames = new Set<string>()
-            collectBindingNames(cur.variableDeclaration.name, cNames)
-            if (cNames.has(identName)) return null
-        }
-        else if (
-            (ts.isForStatement(cur) || ts.isForInStatement(cur) || ts.isForOfStatement(cur))
-            && cur.initializer
-            && ts.isVariableDeclarationList(cur.initializer)
-        ) {
-            const fNames = new Set<string>()
-            for (const d of cur.initializer.declarations) collectBindingNames(d.name, fNames)
-            if (fNames.has(identName)) return null
+        if (isShadowedByHeaderScope(cur, identName)) {
+            return null
         }
         cur = cur.parent
     }
@@ -1300,41 +1309,31 @@ function isElectronModuleExpr(expr: ts.Expression): boolean {
     return ts.isIdentifier(callee) && callee.text === 'require'
 }
 
-function collectElectronShellBindings(sf: ts.SourceFile): ElectronShellBindings {
+function collectElectronShellBindings(
+    sf: ts.SourceFile,
+    fileImports: ReadonlyMap<string, ImportBinding>,
+): ElectronShellBindings {
     const shellIds = new Set<string>()
     const electronNsIds = new Set<string>()
+
+    for (const imp of fileImports.values()) {
+        if (imp.isTypeOnly || imp.source !== 'electron') continue
+        if (imp.imported === 'default' || imp.imported === '*') {
+            electronNsIds.add(imp.localName)
+        }
+        else if (imp.imported === 'shell') {
+            shellIds.add(imp.localName)
+        }
+    }
 
     const walk = (node: ts.Node) => {
         if (
             ts.isTypeNode(node)
             || ts.isInterfaceDeclaration(node)
             || ts.isTypeAliasDeclaration(node)
+            || ts.isImportDeclaration(node)
             || isAmbientDeclaration(node)
         ) {
-            return
-        }
-
-        if (
-            ts.isImportDeclaration(node)
-            && ts.isStringLiteral(node.moduleSpecifier)
-            && node.moduleSpecifier.text === 'electron'
-            && node.importClause
-            && !node.importClause.isTypeOnly
-        ) {
-            const ic = node.importClause
-            if (ic.name) electronNsIds.add(ic.name.text)
-            if (ic.namedBindings) {
-                if (ts.isNamespaceImport(ic.namedBindings)) {
-                    electronNsIds.add(ic.namedBindings.name.text)
-                }
-                else if (ts.isNamedImports(ic.namedBindings)) {
-                    for (const el of ic.namedBindings.elements) {
-                        if (el.isTypeOnly) continue
-                        const orig = el.propertyName ? el.propertyName.text : el.name.text
-                        if (orig === 'shell') shellIds.add(el.name.text)
-                    }
-                }
-            }
             return
         }
 
@@ -1867,7 +1866,7 @@ function hasAdjacentCommentMarker(
     node: ts.Node,
     marker: string,
 ): boolean {
-    const line0 = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line
+    const line0 = (pos: number) => lineOfPos(sf, pos) - 1
     const nodeStartLine = line0(node.getStart(sf))
     const nodeEndLine = line0(node.end)
 
@@ -1932,77 +1931,75 @@ function isNodePathModuleExpr(expr: ts.Expression): boolean {
     return ts.isIdentifier(callee) && callee.text === 'require'
 }
 
-function collectPathBindings(sf: ts.SourceFile): PathModuleBindings {
-    const pathNsIds = new Set<string>(['path'])
-    const basenameIds = new Set<string>()
-    const dirnameIds = new Set<string>()
-    const joinIds = new Set<string>()
-    const relativeIds = new Set<string>()
+function recordPathNamedBinding(
+    propName: string | null,
+    localName: string,
+    bindings: PathModuleBindings,
+): void {
+    if (propName === 'basename') bindings.basenameIds.add(localName)
+    else if (propName === 'dirname') bindings.dirnameIds.add(localName)
+    else if (propName === 'join' || propName === 'resolve') bindings.joinIds.add(localName)
+    else if (propName === 'relative') bindings.relativeIds.add(localName)
+}
+
+function collectPathFromVarDecl(node: ts.VariableDeclaration, bindings: PathModuleBindings): void {
+    if (!node.initializer) return
+    const init = unwrapExpr(node.initializer)
+    if (!isNodePathModuleExpr(init)) return
+    if (ts.isIdentifier(node.name)) {
+        bindings.pathNsIds.add(node.name.text)
+        return
+    }
+    if (!ts.isObjectBindingPattern(node.name)) return
+    for (const el of node.name.elements) {
+        if (!ts.isIdentifier(el.name)) continue
+        const propName = el.propertyName ? getPropertyNameText(el.propertyName) : el.name.text
+        recordPathNamedBinding(propName, el.name.text, bindings)
+    }
+}
+
+function collectPathBindings(
+    sf: ts.SourceFile,
+    fileImports: ReadonlyMap<string, ImportBinding>,
+): PathModuleBindings {
+    const bindings: PathModuleBindings = {
+        pathNsIds: new Set<string>(['path']),
+        basenameIds: new Set<string>(),
+        dirnameIds: new Set<string>(),
+        joinIds: new Set<string>(),
+        relativeIds: new Set<string>(),
+    }
+
+    for (const imp of fileImports.values()) {
+        if (imp.isTypeOnly || !NODE_PATH_MODULES.has(imp.source)) continue
+        if (imp.imported === 'default' || imp.imported === '*') {
+            bindings.pathNsIds.add(imp.localName)
+        }
+        else {
+            recordPathNamedBinding(imp.imported, imp.localName, bindings)
+        }
+    }
 
     const walk = (node: ts.Node) => {
         if (
             ts.isTypeNode(node)
             || ts.isInterfaceDeclaration(node)
             || ts.isTypeAliasDeclaration(node)
+            || ts.isImportDeclaration(node)
             || isAmbientDeclaration(node)
         ) {
             return
         }
 
-        if (
-            ts.isImportDeclaration(node)
-            && ts.isStringLiteral(node.moduleSpecifier)
-            && NODE_PATH_MODULES.has(node.moduleSpecifier.text)
-            && node.importClause
-            && !node.importClause.isTypeOnly
-        ) {
-            const ic = node.importClause
-            if (ic.name) pathNsIds.add(ic.name.text)
-            if (ic.namedBindings) {
-                if (ts.isNamespaceImport(ic.namedBindings)) {
-                    pathNsIds.add(ic.namedBindings.name.text)
-                }
-                else if (ts.isNamedImports(ic.namedBindings)) {
-                    for (const el of ic.namedBindings.elements) {
-                        if (el.isTypeOnly) continue
-                        const orig = el.propertyName ? el.propertyName.text : el.name.text
-                        if (orig === 'basename') basenameIds.add(el.name.text)
-                        else if (orig === 'dirname') dirnameIds.add(el.name.text)
-                        else if (orig === 'join' || orig === 'resolve') joinIds.add(el.name.text)
-                        else if (orig === 'relative') relativeIds.add(el.name.text)
-                    }
-                }
-            }
-            return
-        }
-
-        if (ts.isVariableDeclaration(node) && node.initializer) {
-            const init = unwrapExpr(node.initializer)
-            if (isNodePathModuleExpr(init)) {
-                if (ts.isIdentifier(node.name)) {
-                    pathNsIds.add(node.name.text)
-                }
-                else if (ts.isObjectBindingPattern(node.name)) {
-                    for (const el of node.name.elements) {
-                        const propName = el.propertyName
-                            ? getPropertyNameText(el.propertyName)
-                            : (ts.isIdentifier(el.name) ? el.name.text : null)
-                        if (ts.isIdentifier(el.name)) {
-                            if (propName === 'basename') basenameIds.add(el.name.text)
-                            else if (propName === 'dirname') dirnameIds.add(el.name.text)
-                            else if (propName === 'join' || propName === 'resolve') joinIds.add(el.name.text)
-                            else if (propName === 'relative') relativeIds.add(el.name.text)
-                        }
-                    }
-                }
-            }
+        if (ts.isVariableDeclaration(node)) {
+            collectPathFromVarDecl(node, bindings)
         }
 
         ts.forEachChild(node, walk)
     }
 
     walk(sf)
-    return { pathNsIds, basenameIds, dirnameIds, joinIds, relativeIds }
+    return bindings
 }
 
 function matchPathMemberCall(
@@ -2446,6 +2443,85 @@ function isDotOrAllowlistRegex(pattern: string): boolean {
     return false
 }
 
+function isDotOrAllowlistRegexLiteral(node: ts.Node): boolean {
+    if (!ts.isRegularExpressionLiteral(node)) return false
+    const lastSlash = node.text.lastIndexOf('/')
+    return lastSlash > 1 && isDotOrAllowlistRegex(node.text.slice(1, lastSlash))
+}
+
+function isBasenameRegexTarget(recv: ts.Expression, anchorNode: ts.Node): boolean {
+    if (isDotOrAllowlistRegexLiteral(recv)) return true
+    if (!ts.isIdentifier(recv)) return false
+    const init = findLocalConstInitializer(anchorNode, recv.text)
+    return Boolean(init && isDotOrAllowlistRegexLiteral(unwrapExpr(init)))
+}
+
+function isDotCollectionExpr(recv: ts.Expression): boolean {
+    if (ts.isArrayLiteralExpression(recv)) {
+        return recv.elements.some(e => isDotOrDotDotLiteral(e))
+    }
+    if (!ts.isNewExpression(recv)) return false
+    const ctor = unwrapExpr(recv.expression)
+    if (!ts.isIdentifier(ctor) || ctor.text !== 'Set' || !recv.arguments?.[0]) return false
+    const firstArg = unwrapExpr(recv.arguments[0])
+    return ts.isArrayLiteralExpression(firstArg) && firstArg.elements.some(e => isDotOrDotDotLiteral(e))
+}
+
+function isDotComparisonValidation(
+    n: ts.BinaryExpression,
+    taintedNames: ReadonlySet<string>,
+    matchesTarget: (expr: ts.Expression) => boolean,
+): boolean {
+    if (!EQUALITY_OPERATOR_KINDS.has(n.operatorToken.kind)) return false
+    const matchOrAny = (expr: ts.Expression) => taintedNames.size === 0 || matchesTarget(expr)
+    return (
+        (isDotOrDotDotLiteral(n.left) && matchOrAny(n.right))
+        || (isDotOrDotDotLiteral(n.right) && matchOrAny(n.left))
+    )
+}
+
+function isBasenameValidationCall(
+    n: ts.CallExpression,
+    taintedNames: ReadonlySet<string>,
+    matchesTarget: (expr: ts.Expression) => boolean,
+    bindings: PathModuleBindings,
+): boolean {
+    if (isPathRelativeCall(n, bindings)) return true
+    const callee = unwrapExpr(n.expression)
+    if (!ts.isPropertyAccessExpression(callee) || !n.arguments[0]) return false
+
+    const method = callee.name.text
+    const recv = unwrapExpr(callee.expression)
+    const arg0 = n.arguments[0]
+    const matchOrAny = (expr: ts.Expression) => taintedNames.size === 0 || matchesTarget(expr)
+
+    // name.includes('..') / name.startsWith('..') / name.endsWith('..')
+    if (
+        (method === 'includes' || method === 'startsWith' || method === 'endsWith')
+        && matchOrAny(recv)
+        && isDotOrDotDotLiteral(arg0)
+    ) {
+        return true
+    }
+
+    // ['.', '..'].includes(name) or new Set(['.', '..']).has(name)
+    if ((method === 'includes' || method === 'has') && matchOrAny(arg0) && isDotCollectionExpr(recv)) {
+        return true
+    }
+
+    // /regex/.test(name)
+    if (method === 'test' && matchOrAny(arg0) && isBasenameRegexTarget(recv, n)) {
+        return true
+    }
+
+    // name.match(/regex/)
+    if (method === 'match' && matchOrAny(recv) && isDotOrAllowlistRegexLiteral(unwrapExpr(arg0))) {
+        return true
+    }
+
+    return false
+}
+
 function scopeValidatesBasenameTarget(
     scope: ts.Node,
     taintedNames: ReadonlySet<string>,
@@ -2464,106 +2540,15 @@ function scopeValidatesBasenameTarget(
 
     let validated = false
     const walk = (n: ts.Node) => {
-        if (validated) return
-        if (ts.isTypeNode(n)) return
+        if (validated || ts.isTypeNode(n)) return
 
-        // 1. Direct equality/inequality against '.' or '..' (e.g. name === '..', name === '.')
-        if (
-            ts.isBinaryExpression(n)
-            && (
-                n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
-                || n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken
-                || n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken
-                || n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken
-            )
-        ) {
-            if (
-                (isDotOrDotDotLiteral(n.left) && (taintedNames.size === 0 || matchesTarget(n.right)))
-                || (isDotOrDotDotLiteral(n.right) && (taintedNames.size === 0 || matchesTarget(n.left)))
-            ) {
-                validated = true
-                return
-            }
+        if (ts.isBinaryExpression(n) && isDotComparisonValidation(n, taintedNames, matchesTarget)) {
+            validated = true
+            return
         }
-
-        // 2. Call-based checks: path.relative(...), name.includes('..'), ['.', '..'].includes(name), /regex/.test(name), name.match(/regex/)
-        if (ts.isCallExpression(n)) {
-            if (isPathRelativeCall(n, bindings)) {
-                validated = true
-                return
-            }
-
-            const callee = unwrapExpr(n.expression)
-            if (ts.isPropertyAccessExpression(callee)) {
-                const method = callee.name.text
-                const recv = unwrapExpr(callee.expression)
-
-                // name.includes('..') / name.startsWith('..') / name.endsWith('..')
-                if (
-                    (method === 'includes' || method === 'startsWith' || method === 'endsWith')
-                    && n.arguments[0]
-                    && (taintedNames.size === 0 || matchesTarget(recv))
-                ) {
-                    const lit = getStringLiteralValue(unwrapExpr(n.arguments[0]))
-                    if (lit === '..' || lit === '.') {
-                        validated = true
-                        return
-                    }
-                }
-
-                // ['.', '..'].includes(name) or new Set(['.', '..']).has(name)
-                if ((method === 'includes' || method === 'has') && n.arguments[0] && (taintedNames.size === 0 || matchesTarget(n.arguments[0]))) {
-                    if (ts.isArrayLiteralExpression(recv) && recv.elements.some(e => isDotOrDotDotLiteral(e))) {
-                        validated = true
-                        return
-                    }
-                    if (
-                        ts.isNewExpression(recv)
-                        && ts.isIdentifier(unwrapExpr(recv.expression))
-                        && (unwrapExpr(recv.expression) as ts.Identifier).text === 'Set'
-                        && recv.arguments?.[0]
-                        && ts.isArrayLiteralExpression(unwrapExpr(recv.arguments[0]))
-                        && (unwrapExpr(recv.arguments[0]) as ts.ArrayLiteralExpression).elements.some(e => isDotOrDotDotLiteral(e))
-                    ) {
-                        validated = true
-                        return
-                    }
-                }
-
-                // /regex/.test(name)
-                if (method === 'test' && n.arguments[0] && (taintedNames.size === 0 || matchesTarget(n.arguments[0]))) {
-                    if (ts.isRegularExpressionLiteral(recv)) {
-                        const lastSlash = recv.text.lastIndexOf('/')
-                        if (lastSlash > 1 && isDotOrAllowlistRegex(recv.text.slice(1, lastSlash))) {
-                            validated = true
-                            return
-                        }
-                    }
-                    else if (ts.isIdentifier(recv)) {
-                        const init = findLocalConstInitializer(n, recv.text)
-                        if (init && ts.isRegularExpressionLiteral(unwrapExpr(init))) {
-                            const re = unwrapExpr(init) as ts.RegularExpressionLiteral
-                            const lastSlash = re.text.lastIndexOf('/')
-                            if (lastSlash > 1 && isDotOrAllowlistRegex(re.text.slice(1, lastSlash))) {
-                                validated = true
-                                return
-                            }
-                        }
-                    }
-                }
-
-                // name.match(/regex/)
-                if (method === 'match' && n.arguments[0] && (taintedNames.size === 0 || matchesTarget(recv))) {
-                    const arg = unwrapExpr(n.arguments[0])
-                    if (ts.isRegularExpressionLiteral(arg)) {
-                        const lastSlash = arg.text.lastIndexOf('/')
-                        if (lastSlash > 1 && isDotOrAllowlistRegex(arg.text.slice(1, lastSlash))) {
-                            validated = true
-                            return
-                        }
-                    }
-                }
-            }
+        if (ts.isCallExpression(n) && isBasenameValidationCall(n, taintedNames, matchesTarget, bindings)) {
+            validated = true
+            return
         }
 
         ts.forEachChild(n, walk)
@@ -2966,18 +2951,550 @@ interface FileCheckOptions {
     intervalReasonMarker: string
 }
 
+interface FileWalkContext {
+    file: string
+    text: string
+    sf: ts.SourceFile
+    opts: FileCheckOptions
+    out: PlatformHygieneFinding[]
+    hasOneSegmentForbidden: boolean
+    electronBindings: ElectronShellBindings | null
+    pathBindings: PathModuleBindings | null
+    isShadowed: (ident: string) => boolean
+}
+
+function inspectObjectBindingForForbidden(
+    pattern: ts.ObjectBindingPattern,
+    baseChain: readonly string[],
+    ctx: FileWalkContext,
+): void {
+    for (const el of pattern.elements) {
+        if (el.dotDotDotToken) continue
+        const propName = el.propertyName
+            ? getPropertyNameText(el.propertyName)
+            : (ts.isIdentifier(el.name) ? el.name.text : null)
+        if (!propName) continue
+        const nextChain = [...baseChain, propName]
+        const matched = matchForbiddenRule(nextChain, ctx.opts.forbiddenRules, ctx.isShadowed)
+        if (matched) {
+            ctx.out.push(makeForbiddenFinding(ctx.file, lineOfPos(ctx.sf, el.getStart(ctx.sf)), matched.rule))
+        }
+        if (ts.isObjectBindingPattern(el.name)) {
+            inspectObjectBindingForForbidden(el.name, nextChain, ctx)
+        }
+    }
+}
+
+function inspectObjectAssignmentForForbidden(
+    objLit: ts.ObjectLiteralExpression,
+    baseChain: readonly string[],
+    ctx: FileWalkContext,
+): void {
+    for (const prop of objLit.properties) {
+        if (ts.isShorthandPropertyAssignment(prop)) {
+            const nextChain = [...baseChain, prop.name.text]
+            const matched = matchForbiddenRule(nextChain, ctx.opts.forbiddenRules, ctx.isShadowed)
+            if (matched) {
+                ctx.out.push(makeForbiddenFinding(ctx.file, lineOfPos(ctx.sf, prop.getStart(ctx.sf)), matched.rule))
+            }
+        }
+        else if (ts.isPropertyAssignment(prop)) {
+            const propName = getPropertyNameText(prop.name)
+            if (!propName) continue
+            const nextChain = [...baseChain, propName]
+            const matched = matchForbiddenRule(nextChain, ctx.opts.forbiddenRules, ctx.isShadowed)
+            if (matched) {
+                ctx.out.push(makeForbiddenFinding(ctx.file, lineOfPos(ctx.sf, prop.getStart(ctx.sf)), matched.rule))
+            }
+            const init = unwrapExpr(prop.initializer)
+            if (ts.isObjectLiteralExpression(init)) {
+                inspectObjectAssignmentForForbidden(init, nextChain, ctx)
+            }
+        }
+    }
+}
+
+function checkForbiddenGlobalNode(node: ts.Node, ctx: FileWalkContext): void {
+    if (ctx.opts.forbiddenRules.length === 0) return
+
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        const chain = extractAccessChain(node)
+        if (!chain) return
+        const matched = matchForbiddenRule(chain, ctx.opts.forbiddenRules, ctx.isShadowed)
+        if (matched) {
+            ctx.out.push(makeForbiddenFinding(ctx.file, lineOfPos(ctx.sf, node.getStart(ctx.sf)), matched.rule))
+        }
+        return
+    }
+    if (ctx.hasOneSegmentForbidden && ts.isIdentifier(node) && isStandaloneValueIdentifier(node)) {
+        const matched = matchForbiddenRule([node.text], ctx.opts.forbiddenRules, ctx.isShadowed)
+        if (matched) {
+            ctx.out.push(makeForbiddenFinding(ctx.file, lineOfPos(ctx.sf, node.getStart(ctx.sf)), matched.rule))
+        }
+        return
+    }
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node)) && ts.isObjectBindingPattern(node.name) && node.initializer) {
+        const baseChain = extractAccessChain(node.initializer)
+        if (baseChain) inspectObjectBindingForForbidden(node.name, baseChain, ctx)
+        return
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const left = unwrapExpr(node.left)
+        if (!ts.isObjectLiteralExpression(left)) return
+        const baseChain = extractAccessChain(node.right)
+        if (baseChain) inspectObjectAssignmentForForbidden(left, baseChain, ctx)
+    }
+}
+
+function checkPosixTmpNode(node: ts.Node, ctx: FileWalkContext): void {
+    if (!ctx.opts.checkPosixAndShell) return
+    if (
+        !(ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node))
+        || !isPosixTmpPath(node.text)
+        || isModuleSpecifierLiteral(node)
+        || isInsideUrlContext(node)
+        || isInsideTmpdirArrayLiteral(node)
+        || isUiCopyOrExampleLiteral(node)
+        || isStringComparisonOrInspectionLiteral(node)
+    ) {
+        return
+    }
+    const preview = truncatePreview(ts.isTemplateHead(node) ? `${node.text}\${...}` : node.text)
+    ctx.out.push({
+        kind: 'posix-tmp-hardcode',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: preview,
+        detail: `Hardcoded POSIX temp path ${JSON.stringify(preview)} breaks on Windows and ignores OS temp dir overrides`,
+        fix: `Use path.join(os.tmpdir(), ...) instead of hardcoding '/tmp'`,
+    })
+}
+
+function checkUnsafeShellSpawnCall(node: ts.CallExpression, ctx: FileWalkContext): void {
+    const spawnName = getSpawnCalleeName(node.expression)
+    if (!spawnName) return
+    const optIdx = findShellTrueOptionIndex(node.arguments)
+    if (optIdx < 1) return
+
+    let hasDynamic = false
+    for (let i = 0; i < optIdx; i++) {
+        if (containsDynamicInterpolation(node.arguments[i]!, node)) {
+            hasDynamic = true
+            break
+        }
+    }
+    if (!hasDynamic) return
+
+    ctx.out.push({
+        kind: 'unsafe-shell-spawn',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: `${spawnName}(..., { shell: true })`,
+        detail: `Calling ${spawnName} with { shell: true } and dynamic interpolation is prone to Windows cmd.exe quoting bugs and shell injection`,
+        fix: `Pass command arguments as an array without { shell: true } (resolve executable directly)`,
+    })
+}
+
+function checkUnguardedStdinWriteCall(node: ts.CallExpression, ctx: FileWalkContext): void {
+    const callee = unwrapExpr(node.expression)
+    if (!ts.isPropertyAccessExpression(callee)) return
+    const method = callee.name.text
+    if (method !== 'write' && !(method === 'end' && !isNonDataEndCall(node))) return
+
+    const receiverChain = extractAccessChain(callee.expression)
+    if (
+        !receiverChain
+        || receiverChain.length < 2
+        || receiverChain[receiverChain.length - 1] !== 'stdin'
+        || receiverChain[0] === 'process'
+    ) {
+        return
+    }
+    const targetKey = receiverChain.join('.')
+    const rootSegment = receiverChain[0]!
+    const searchScope = findStdinGuardSearchScope(node, rootSegment)
+    if (
+        hasStdinErrorListenerInScope(searchScope, targetKey, rootSegment)
+        || isFactoryOrPropAssignmentGuarded(ctx.sf, searchScope, receiverChain)
+    ) {
+        return
+    }
+    ctx.out.push({
+        kind: 'unguarded-stdin-write',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: `${targetKey}.${method}(...)`,
+        detail: `Writing to ${targetKey} without an '${targetKey}.on("error", ...)' listener crashes the process with unhandled EPIPE if the child exits early`,
+        fix: `Register ${targetKey}.on('error', ...) (e.g. handle EPIPE) before calling ${targetKey}.${method}(...)`,
+    })
+}
+
+function checkOpenExternalCall(node: ts.CallExpression, ctx: FileWalkContext): void {
+    if (!ctx.electronBindings || node.arguments.length === 0) return
+    const openExternalSymbol = matchElectronOpenExternalCall(node, ctx.electronBindings)
+    if (!openExternalSymbol) return
+    const firstArg = node.arguments[0]!
+    if (
+        isSafeOpenExternalArg(firstArg, node, ctx.opts.safeExternalUrlHelpers)
+        || hasOpenExternalValidationInScope(node, firstArg, ctx.opts.safeExternalUrlHelpers)
+        || hasAdjacentCommentMarker(ctx.sf, ctx.text, node, ARCHRAY_OK_MARKER)
+    ) {
+        return
+    }
+    ctx.out.push({
+        kind: 'unvalidated-open-external',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: openExternalSymbol,
+        detail: 'Calling Electron shell.openExternal() without validating the URL scheme can launch arbitrary OS protocol handlers or local executables',
+        fix: 'Validate the URL scheme (e.g. isSafeExternalUrl(url) or checking new URL(url).protocol against https:/http:/mailto:) before calling shell.openExternal()',
+    })
+}
+
+function checkAssignedBasenameJoin(
+    node: ts.CallExpression,
+    basenameCallee: string,
+    rawArgChain: string | null,
+    pathBindings: PathModuleBindings,
+    ctx: FileWalkContext,
+): void {
+    const assignedIdent = findAssignedBasenameIdent(node)
+    if (!assignedIdent) return
+    const scope = findEnclosingFunctionOrScope(node)
+    const { tainted, joinCalls } = collectTaintedBasenameFlow(scope, assignedIdent, pathBindings)
+    const nonRejoinCalls = joinCalls.filter(jc => !isDirnameRejoinPattern(jc, rawArgChain, pathBindings))
+    if (nonRejoinCalls.length === 0) return
+
+    const allJoinsSuppressed = nonRejoinCalls.every(jc =>
+        hasAdjacentCommentMarker(ctx.sf, ctx.text, jc, ARCHRAY_OK_MARKER),
+    )
+    if (
+        allJoinsSuppressed
+        || hasAdjacentCommentMarker(ctx.sf, ctx.text, node, ARCHRAY_OK_MARKER)
+        || scopeValidatesBasenameTarget(scope, tainted, rawArgChain, pathBindings)
+    ) {
+        return
+    }
+    ctx.out.push({
+        kind: 'unsafe-basename-join',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: `${assignedIdent} = ${basenameCallee}(...)`,
+        detail: `${basenameCallee}('..') returns '..' and ${basenameCallee}('.') returns '.'; passing '${assignedIdent}' to path.join/resolve without rejecting '.'/'..' allows directory traversal`,
+        fix: `Validate '${assignedIdent}' against '.' / '..' (e.g. if (!${assignedIdent} || ${assignedIdent} === '.' || ${assignedIdent} === '..') throw ...) or check path.relative() containment before joining`,
+    })
+}
+
+function checkUnsafeBasenameJoinCall(node: ts.CallExpression, ctx: FileWalkContext): void {
+    const pathBindings = ctx.pathBindings
+    if (!pathBindings) return
+    const basenameCallee = isPathBasenameCall(node, pathBindings)
+    if (
+        !basenameCallee
+        || isSafeStaticBasenameArg(node.arguments[0]!)
+        || isNormalizedUrlPathname(node.arguments[0]!, node)
+        || isFileStemOrParentDirBasename(node, pathBindings)
+        || isFromContainmentValidatedHelper(node.arguments[0]!, node, ctx.sf, pathBindings)
+    ) {
+        return
+    }
+
+    const rawArgChainArr = extractAccessChain(node.arguments[0]!)
+    const rawArgChain = rawArgChainArr ? rawArgChainArr.join('.') : null
+    const inlineJoin = findEnclosingJoinOrResolveCall(node, pathBindings)
+    if (!inlineJoin) {
+        checkAssignedBasenameJoin(node, basenameCallee, rawArgChain, pathBindings, ctx)
+        return
+    }
+
+    const scope = findEnclosingFunctionOrScope(inlineJoin)
+    if (
+        isDirnameRejoinPattern(inlineJoin, rawArgChain, pathBindings)
+        || scopeValidatesBasenameTarget(scope, new Set(), rawArgChain, pathBindings)
+        || hasAdjacentCommentMarker(ctx.sf, ctx.text, node, ARCHRAY_OK_MARKER)
+        || hasAdjacentCommentMarker(ctx.sf, ctx.text, inlineJoin, ARCHRAY_OK_MARKER)
+    ) {
+        return
+    }
+    ctx.out.push({
+        kind: 'unsafe-basename-join',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: `${basenameCallee}(...) -> path.join/resolve`,
+        detail: `${basenameCallee}('..') returns '..' and ${basenameCallee}('.') returns '.'; joining an unvalidated basename allows parent-directory traversal`,
+        fix: `Reject '.' / '..' (e.g. if (!name || name === '.' || name === '..') throw ...) or validate against an allowlist / path.relative() containment check before joining`,
+    })
+}
+
+function checkNonAsciiHeaderJsonCall(node: ts.CallExpression, ctx: FileWalkContext): void {
+    if (node.arguments.length < 2) return
+    const callee = unwrapExpr(node.expression)
+    if (
+        !ts.isPropertyAccessExpression(callee)
+        || callee.name.text !== 'set'
+        || !isHttpHeadersReceiver(callee.expression, node)
+        || !isDirectJsonStringifyExpr(node.arguments[1]!, node)
+        || hasAdjacentCommentMarker(ctx.sf, ctx.text, node, ARCHRAY_OK_MARKER)
+    ) {
+        return
+    }
+    const headerKey = getStringLiteralValue(unwrapExpr(node.arguments[0]!))
+    const recvChain = extractAccessChain(callee.expression)
+    const recvLabel = recvChain ? recvChain.join('.') : 'headers'
+    ctx.out.push({
+        kind: 'non-ascii-header-json',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: headerKey
+            ? `${recvLabel}.set(${JSON.stringify(headerKey)}, JSON.stringify(...))`
+            : `${recvLabel}.set(..., JSON.stringify(...))`,
+        detail: 'Fetch Headers.set() enforces ByteString (<= 0xFF) and throws TypeError if JSON.stringify() contains CJK, emoji, or any non-Latin1 character',
+        fix: 'Encode the JSON payload to ASCII before setting the header (e.g. encodeURIComponent(JSON.stringify(...)) or Base64/UTF-8)',
+    })
+}
+
+function checkUnsafeHomePathCall(node: ts.CallExpression, ctx: FileWalkContext): void {
+    if (!ctx.pathBindings) return
+    const callee = unwrapExpr(node.expression)
+    if (!ts.isPropertyAccessExpression(callee)) return
+
+    // 13b: expr.startsWith(homedir()) / expr.startsWith(home) without separator boundary check
+    if (callee.name.text === 'startsWith' && node.arguments.length >= 1) {
+        const homeArg = isBareHomedirStartsWithArg(node.arguments[0]!, node)
+        if (
+            homeArg.matched
+            && !hasHomeStartsWithBoundaryGuard(node, callee.expression, homeArg.homeIdent, ctx.pathBindings)
+            && !hasAdjacentCommentMarker(ctx.sf, ctx.text, node, ARCHRAY_OK_MARKER)
+        ) {
+            ctx.out.push({
+                kind: 'unsafe-home-path',
+                file: ctx.file,
+                line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+                symbol: homeArg.homeIdent ? `.startsWith(${homeArg.homeIdent})` : `.startsWith(homedir())`,
+                detail: `Checking path prefix with .startsWith(${homeArg.homeIdent ?? 'homedir()'}) without a path separator boundary matches sibling directories (e.g. '/Users/alice2' matches '/Users/alice')`,
+                fix: `Check exact match or separator boundary (e.g. p === home || p.startsWith(home + path.sep), or use path.relative(home, p))`,
+            })
+        }
+    }
+
+    // 13c: expr.replace(/^~.../, dynamicHome) breaks if home contains '$'
+    if (
+        callee.name.text === 'replace'
+        && node.arguments.length >= 2
+        && isTildeAnchorRegex(node.arguments[0]!)
+        && !isSafeReplaceReplacement(node.arguments[1]!, node)
+        && !hasAdjacentCommentMarker(ctx.sf, ctx.text, node, ARCHRAY_OK_MARKER)
+    ) {
+        ctx.out.push({
+            kind: 'unsafe-home-path',
+            file: ctx.file,
+            line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+            symbol: `.replace(/^~/, <expr>)`,
+            detail: `Passing a dynamic home path directly as the second argument to .replace(/^~/, home) interprets '$' replacement patterns ($&, $', $$) and corrupts paths containing '$'`,
+            fix: `Pass a replacer callback .replace(/^~(?=\/|$)/, () => home) or slice/join with path.join(home, p.slice(2))`,
+        })
+    }
+}
+
+function checkRatchetCallRules(node: ts.CallExpression, ctx: FileWalkContext): void {
+    const { opts, sf, text, file, out } = ctx
+
+    // 7. Optional ratchet: sentinel catch
+    if (opts.checkSentinelCatch) {
+        const callee = unwrapExpr(node.expression)
+        if (
+            ts.isPropertyAccessExpression(callee)
+            && callee.name.text === 'catch'
+            && node.arguments[0]
+            && isSentinelCatchCallback(node.arguments[0])
+        ) {
+            out.push({
+                kind: 'sentinel-catch',
+                file,
+                line: lineOfPos(sf, callee.name.getStart(sf)),
+                symbol: '.catch(...)',
+                detail: 'Promise .catch() silently swallows rejections by returning a sentinel fallback value',
+                fix: 'Log or propagate the error instead of silently returning a sentinel literal',
+            })
+        }
+    }
+
+    // 8. Optional ratchet: unreasoned setInterval
+    if (opts.checkUnreasonedInterval) {
+        const callee = unwrapExpr(node.expression)
+        const isSetInterval = (ts.isIdentifier(callee) && callee.text === 'setInterval')
+            || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'setInterval')
+        if (isSetInterval && !hasAdjacentCommentMarker(sf, text, node, opts.intervalReasonMarker)) {
+            out.push({
+                kind: 'unreasoned-interval',
+                file,
+                line: lineOfPos(sf, node.getStart(sf)),
+                symbol: 'setInterval',
+                detail: `setInterval() without an adjacent '${opts.intervalReasonMarker}' justification comment`,
+                fix: `Prefer event-driven updates or add '// ${opts.intervalReasonMarker} <reason>' adjacent to setInterval()`,
+            })
+        }
+    }
+}
+
+function checkCallExpressionRules(node: ts.CallExpression, ctx: FileWalkContext): void {
+    const { opts, sf, text, file, out } = ctx
+
+    // 1b. Forbidden calls
+    if (opts.forbiddenCallRules.length > 0) {
+        const matchedCall = matchForbiddenCallRule(node.expression, opts.forbiddenCallRules)
+        if (
+            matchedCall
+            && !(matchedCall.rule.allowInTry && isInsideTryCatchBlock(node))
+            && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
+        ) {
+            out.push({
+                kind: 'forbidden-call',
+                file,
+                line: lineOfPos(sf, node.getStart(sf)),
+                symbol: matchedCall.trimmed,
+                detail: matchedCall.rule.detail,
+                fix: matchedCall.rule.fix,
+            })
+        }
+    }
+
+    if (opts.checkPosixAndShell) checkUnsafeShellSpawnCall(node, ctx)
+    if (opts.checkStdinWrite) checkUnguardedStdinWriteCall(node, ctx)
+    if (opts.checkOpenExternal) checkOpenExternalCall(node, ctx)
+
+    // 6. Unguarded Electron *.webContents.send
+    if (opts.checkWebContentsSend) {
+        const sendSymbol = matchWebContentsSendCall(node)
+        if (
+            sendSymbol
+            && !isWebContentsSendGuarded(node, opts.safeWindowGuards, sf)
+            && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
+        ) {
+            out.push({
+                kind: 'unguarded-webcontents-send',
+                file,
+                line: lineOfPos(sf, node.getStart(sf)),
+                symbol: sendSymbol,
+                detail: `Calling ${sendSymbol} without checking window/webContents destruction or wrapping in try/catch throws if the window closed during an async turn`,
+                fix: 'Guard with !win.isDestroyed() / canReceive(win) (or a helper that checks it) or wrap in try { ... } catch before sending',
+            })
+        }
+    }
+
+    if (opts.checkUnsafeBasenameJoin) checkUnsafeBasenameJoinCall(node, ctx)
+    if (opts.checkNonAsciiHeaderJson) checkNonAsciiHeaderJsonCall(node, ctx)
+    if (opts.checkUnsafeHomePath) checkUnsafeHomePathCall(node, ctx)
+    checkRatchetCallRules(node, ctx)
+}
+
+function checkHardcodedSecretFallbackNode(node: ts.BinaryExpression, ctx: FileWalkContext): void {
+    if (
+        node.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken
+        && node.operatorToken.kind !== ts.SyntaxKind.BarBarToken
+    ) {
+        return
+    }
+    const rhsLit = getStringLiteralValue(unwrapExpr(node.right))
+    if (rhsLit === null || rhsLit.length === 0) return
+    const secretChain = extractSecretEnvChain(node.left)
+    if (!secretChain || hasAdjacentCommentMarker(ctx.sf, ctx.text, node, ARCHRAY_OK_MARKER)) return
+    const opText = node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ? '??' : '||'
+    ctx.out.push({
+        kind: 'hardcoded-secret-fallback',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: `${secretChain} ${opText} ${JSON.stringify(truncatePreview(rhsLit, 32))}`,
+        detail: `Secret environment variable '${secretChain}' falls back to a hardcoded string literal instead of failing closed when unset`,
+        fix: `Require '${secretChain}' to be configured at startup/runtime and throw an error if missing rather than falling back to a hardcoded key`,
+    })
+}
+
+function checkBareProcessEnvHomeNode(
+    node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+    ctx: FileWalkContext,
+): void {
+    const chain = extractAccessChain(node)
+    if (!chain) return
+    const isProcessEnvHome = (chain.length === 3 && chain[0] === 'process' && chain[1] === 'env' && chain[2] === 'HOME')
+        || (chain.length === 4 && chain[0] === 'globalThis' && chain[1] === 'process' && chain[2] === 'env' && chain[3] === 'HOME')
+    if (
+        !isProcessEnvHome
+        || ctx.isShadowed('process')
+        || isWriteOrDeleteTarget(node)
+        || isProcessEnvHomeWithFallback(node)
+        || hasAdjacentCommentMarker(ctx.sf, ctx.text, node, ARCHRAY_OK_MARKER)
+    ) {
+        return
+    }
+    ctx.out.push({
+        kind: 'unsafe-home-path',
+        file: ctx.file,
+        line: lineOfPos(ctx.sf, node.getStart(ctx.sf)),
+        symbol: 'process.env.HOME',
+        detail: `process.env.HOME is undefined on Windows unless running under MSYS/Git Bash; falling back to '' produces broken relative paths`,
+        fix: `Use os.homedir() (or process.env.HOME || process.env.USERPROFILE) instead of bare process.env.HOME`,
+    })
+}
+
+function checkNonCallPlatformRules(node: ts.Node, ctx: FileWalkContext): void {
+    const { opts, sf, text, file, out } = ctx
+
+    if (opts.checkHardcodedSecretFallback && ts.isBinaryExpression(node)) {
+        checkHardcodedSecretFallbackNode(node, ctx)
+    }
+
+    if (opts.checkWindowsEnvPathSpread && ts.isObjectLiteralExpression(node)) {
+        const spreadHit = findWindowsEnvPathSpreadProp(node)
+        if (
+            spreadHit
+            && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
+            && !hasAdjacentCommentMarker(sf, text, spreadHit.pathProp, ARCHRAY_OK_MARKER)
+        ) {
+            out.push({
+                kind: 'windows-env-path-spread',
+                file,
+                line: lineOfPos(sf, node.getStart(sf)),
+                symbol: `{ ...process.env, ${spreadHit.pathKey}: ... }`,
+                detail: `Spreading process.env with a literal '${spreadHit.pathKey}' key creates duplicate 'Path' and 'PATH' entries on Windows, causing spawned processes to ignore the updated PATH`,
+                fix: `Use a platform helper (e.g. platform.withPath({ ...process.env }, nextPath)) that updates the existing case-insensitive PATH key instead of adding a duplicate`,
+            })
+        }
+    }
+
+    if (opts.checkUnsafeHomePath && (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))) {
+        checkBareProcessEnvHomeNode(node, ctx)
+    }
+
+    if (opts.checkEmptyCatch && ts.isCatchClause(node) && node.block.statements.length === 0) {
+        out.push({
+            kind: 'empty-catch',
+            file,
+            line: lineOfPos(sf, node.getStart(sf)),
+            symbol: 'catch {}',
+            detail: 'Empty catch block silently swallows thrown errors',
+            fix: 'Handle, log, or rethrow the caught error instead of leaving catch {} empty',
+        })
+    }
+}
+
 function analyzeFile(
     file: string,
     text: string,
     opts: FileCheckOptions,
     out: PlatformHygieneFinding[],
+    facts?: SemanticFacts,
 ): void {
     const sf = getParsedSourceFile(file, text)
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
 
     const hasOneSegmentForbidden = opts.forbiddenRules.some(r => r.parts.length === 1)
-    const electronBindings = opts.checkOpenExternal ? collectElectronShellBindings(sf) : null
-    const pathBindings = (opts.checkUnsafeBasenameJoin || opts.checkUnsafeHomePath) ? collectPathBindings(sf) : null
+    const needsImports = opts.checkOpenExternal || opts.checkUnsafeBasenameJoin || opts.checkUnsafeHomePath
+    const factFile = facts?.files.has(file) ? file : opts.normFile
+    const fileImports = needsImports ? getFileImports(factFile, sf, facts) : undefined
+    const electronBindings = opts.checkOpenExternal && fileImports ? collectElectronShellBindings(sf, fileImports) : null
+    const pathBindings = (opts.checkUnsafeBasenameJoin || opts.checkUnsafeHomePath) && fileImports
+        ? collectPathBindings(sf, fileImports)
+        : null
     const scopeStack: Set<string>[] = []
 
     const isShadowed = (ident: string): boolean => {
@@ -2987,53 +3504,16 @@ function analyzeFile(
         return false
     }
 
-    const inspectObjectBindingPattern = (
-        pattern: ts.ObjectBindingPattern,
-        baseChain: readonly string[],
-    ): void => {
-        for (const el of pattern.elements) {
-            if (el.dotDotDotToken) continue
-            const propName = el.propertyName
-                ? getPropertyNameText(el.propertyName)
-                : (ts.isIdentifier(el.name) ? el.name.text : null)
-            if (!propName) continue
-            const nextChain = [...baseChain, propName]
-            const matched = matchForbiddenRule(nextChain, opts.forbiddenRules, isShadowed)
-            if (matched) {
-                out.push(makeForbiddenFinding(file, lineOf(el.getStart(sf)), matched.rule))
-            }
-            if (ts.isObjectBindingPattern(el.name)) {
-                inspectObjectBindingPattern(el.name, nextChain)
-            }
-        }
-    }
-
-    const inspectObjectAssignmentPattern = (
-        objLit: ts.ObjectLiteralExpression,
-        baseChain: readonly string[],
-    ): void => {
-        for (const prop of objLit.properties) {
-            if (ts.isShorthandPropertyAssignment(prop)) {
-                const nextChain = [...baseChain, prop.name.text]
-                const matched = matchForbiddenRule(nextChain, opts.forbiddenRules, isShadowed)
-                if (matched) {
-                    out.push(makeForbiddenFinding(file, lineOf(prop.getStart(sf)), matched.rule))
-                }
-            }
-            else if (ts.isPropertyAssignment(prop)) {
-                const propName = getPropertyNameText(prop.name)
-                if (!propName) continue
-                const nextChain = [...baseChain, propName]
-                const matched = matchForbiddenRule(nextChain, opts.forbiddenRules, isShadowed)
-                if (matched) {
-                    out.push(makeForbiddenFinding(file, lineOf(prop.getStart(sf)), matched.rule))
-                }
-                const init = unwrapExpr(prop.initializer)
-                if (ts.isObjectLiteralExpression(init)) {
-                    inspectObjectAssignmentPattern(init, nextChain)
-                }
-            }
-        }
+    const ctx: FileWalkContext = {
+        file,
+        text,
+        sf,
+        opts,
+        out,
+        hasOneSegmentForbidden,
+        electronBindings,
+        pathBindings,
+        isShadowed,
     }
 
     const walk = (node: ts.Node): void => {
@@ -3054,447 +3534,12 @@ function analyzeFile(
         }
 
         try {
-            // 1. Forbidden global / boundary access
-            if (opts.forbiddenRules.length > 0) {
-                if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-                    const chain = extractAccessChain(node)
-                    if (chain) {
-                        const matched = matchForbiddenRule(chain, opts.forbiddenRules, isShadowed)
-                        if (matched) {
-                            out.push(makeForbiddenFinding(file, lineOf(node.getStart(sf)), matched.rule))
-                        }
-                    }
-                }
-                else if (hasOneSegmentForbidden && ts.isIdentifier(node) && isStandaloneValueIdentifier(node)) {
-                    const matched = matchForbiddenRule([node.text], opts.forbiddenRules, isShadowed)
-                    if (matched) {
-                        out.push(makeForbiddenFinding(file, lineOf(node.getStart(sf)), matched.rule))
-                    }
-                }
-                else if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer) {
-                    const baseChain = extractAccessChain(node.initializer)
-                    if (baseChain) {
-                        inspectObjectBindingPattern(node.name, baseChain)
-                    }
-                }
-                else if (ts.isParameter(node) && ts.isObjectBindingPattern(node.name) && node.initializer) {
-                    const baseChain = extractAccessChain(node.initializer)
-                    if (baseChain) {
-                        inspectObjectBindingPattern(node.name, baseChain)
-                    }
-                }
-                else if (
-                    ts.isBinaryExpression(node)
-                    && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
-                ) {
-                    const left = unwrapExpr(node.left)
-                    if (ts.isObjectLiteralExpression(left)) {
-                        const baseChain = extractAccessChain(node.right)
-                        if (baseChain) {
-                            inspectObjectAssignmentPattern(left, baseChain)
-                        }
-                    }
-                }
-            }
-
-            // 2. Hardcoded POSIX /tmp paths
-            if (opts.checkPosixAndShell) {
-                if (
-                    (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node))
-                    && isPosixTmpPath(node.text)
-                    && !isModuleSpecifierLiteral(node)
-                    && !isInsideUrlContext(node)
-                    && !isInsideTmpdirArrayLiteral(node)
-                    && !isUiCopyOrExampleLiteral(node)
-                    && !isStringComparisonOrInspectionLiteral(node)
-                ) {
-                    const preview = truncatePreview(ts.isTemplateHead(node) ? `${node.text}\${...}` : node.text)
-                    out.push({
-                        kind: 'posix-tmp-hardcode',
-                        file,
-                        line: lineOf(node.getStart(sf)),
-                        symbol: preview,
-                        detail: `Hardcoded POSIX temp path ${JSON.stringify(preview)} breaks on Windows and ignores OS temp dir overrides`,
-                        fix: `Use path.join(os.tmpdir(), ...) instead of hardcoding '/tmp'`,
-                    })
-                }
-            }
-
-            // CallExpression-based checks
+            checkForbiddenGlobalNode(node, ctx)
+            checkPosixTmpNode(node, ctx)
             if (ts.isCallExpression(node)) {
-                // 1b. Forbidden calls
-                if (opts.forbiddenCallRules.length > 0) {
-                    const matchedCall = matchForbiddenCallRule(node.expression, opts.forbiddenCallRules)
-                    if (
-                        matchedCall
-                        && !(matchedCall.rule.allowInTry && isInsideTryCatchBlock(node))
-                        && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                    ) {
-                        out.push({
-                            kind: 'forbidden-call',
-                            file,
-                            line: lineOf(node.getStart(sf)),
-                            symbol: matchedCall.trimmed,
-                            detail: matchedCall.rule.detail,
-                            fix: matchedCall.rule.fix,
-                        })
-                    }
-                }
-
-                // 3. Unsafe shell spawn
-                if (opts.checkPosixAndShell) {
-                    const spawnName = getSpawnCalleeName(node.expression)
-                    if (spawnName) {
-                        const optIdx = findShellTrueOptionIndex(node.arguments)
-                        if (optIdx >= 1) {
-                            let hasDynamic = false
-                            for (let i = 0; i < optIdx; i++) {
-                                if (containsDynamicInterpolation(node.arguments[i]!, node)) {
-                                    hasDynamic = true
-                                    break
-                                }
-                            }
-                            if (hasDynamic) {
-                                out.push({
-                                    kind: 'unsafe-shell-spawn',
-                                    file,
-                                    line: lineOf(node.getStart(sf)),
-                                    symbol: `${spawnName}(..., { shell: true })`,
-                                    detail: `Calling ${spawnName} with { shell: true } and dynamic interpolation is prone to Windows cmd.exe quoting bugs and shell injection`,
-                                    fix: `Pass command arguments as an array without { shell: true } (resolve executable directly)`,
-                                })
-                            }
-                        }
-                    }
-                }
-
-                // 4. Unguarded child process stdin write/end
-                if (opts.checkStdinWrite) {
-                    const callee = unwrapExpr(node.expression)
-                    if (ts.isPropertyAccessExpression(callee)) {
-                        const method = callee.name.text
-                        if (method === 'write' || (method === 'end' && !isNonDataEndCall(node))) {
-                            const receiverChain = extractAccessChain(callee.expression)
-                            if (
-                                receiverChain
-                                && receiverChain.length >= 2
-                                && receiverChain[receiverChain.length - 1] === 'stdin'
-                                && receiverChain[0] !== 'process'
-                            ) {
-                                const targetKey = receiverChain.join('.')
-                                const rootSegment = receiverChain[0]!
-                                const searchScope = findStdinGuardSearchScope(node, rootSegment)
-                                if (
-                                    !hasStdinErrorListenerInScope(searchScope, targetKey, rootSegment)
-                                    && !isFactoryOrPropAssignmentGuarded(sf, searchScope, receiverChain)
-                                ) {
-                                    out.push({
-                                        kind: 'unguarded-stdin-write',
-                                        file,
-                                        line: lineOf(node.getStart(sf)),
-                                        symbol: `${targetKey}.${method}(...)`,
-                                        detail: `Writing to ${targetKey} without an '${targetKey}.on("error", ...)' listener crashes the process with unhandled EPIPE if the child exits early`,
-                                        fix: `Register ${targetKey}.on('error', ...) (e.g. handle EPIPE) before calling ${targetKey}.${method}(...)`,
-                                    })
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 5. Unvalidated Electron shell.openExternal
-                if (opts.checkOpenExternal && electronBindings && node.arguments.length > 0) {
-                    const openExternalSymbol = matchElectronOpenExternalCall(node, electronBindings)
-                    if (openExternalSymbol) {
-                        const firstArg = node.arguments[0]!
-                        if (
-                            !isSafeOpenExternalArg(firstArg, node, opts.safeExternalUrlHelpers)
-                            && !hasOpenExternalValidationInScope(node, firstArg, opts.safeExternalUrlHelpers)
-                            && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                        ) {
-                            out.push({
-                                kind: 'unvalidated-open-external',
-                                file,
-                                line: lineOf(node.getStart(sf)),
-                                symbol: openExternalSymbol,
-                                detail: 'Calling Electron shell.openExternal() without validating the URL scheme can launch arbitrary OS protocol handlers or local executables',
-                                fix: 'Validate the URL scheme (e.g. isSafeExternalUrl(url) or checking new URL(url).protocol against https:/http:/mailto:) before calling shell.openExternal()',
-                            })
-                        }
-                    }
-                }
-
-                // 6. Unguarded Electron *.webContents.send
-                if (opts.checkWebContentsSend) {
-                    const sendSymbol = matchWebContentsSendCall(node)
-                    if (
-                        sendSymbol
-                        && !isWebContentsSendGuarded(node, opts.safeWindowGuards, sf)
-                        && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                    ) {
-                        out.push({
-                            kind: 'unguarded-webcontents-send',
-                            file,
-                            line: lineOf(node.getStart(sf)),
-                            symbol: sendSymbol,
-                            detail: `Calling ${sendSymbol} without checking window/webContents destruction or wrapping in try/catch throws if the window closed during an async turn`,
-                            fix: 'Guard with !win.isDestroyed() / canReceive(win) (or a helper that checks it) or wrap in try { ... } catch before sending',
-                        })
-                    }
-                }
-
-                // 9. Unsafe path.basename() passed to path.join()/path.resolve()
-                if (opts.checkUnsafeBasenameJoin && pathBindings) {
-                    const basenameCallee = isPathBasenameCall(node, pathBindings)
-                    if (
-                        basenameCallee
-                        && !isSafeStaticBasenameArg(node.arguments[0]!)
-                        && !isNormalizedUrlPathname(node.arguments[0]!, node)
-                        && !isFileStemOrParentDirBasename(node, pathBindings)
-                        && !isFromContainmentValidatedHelper(node.arguments[0]!, node, sf, pathBindings)
-                    ) {
-                        const rawArgChainArr = extractAccessChain(node.arguments[0]!)
-                        const rawArgChain = rawArgChainArr ? rawArgChainArr.join('.') : null
-                        const inlineJoin = findEnclosingJoinOrResolveCall(node, pathBindings)
-                        if (inlineJoin) {
-                            const scope = findEnclosingFunctionOrScope(inlineJoin)
-                            if (
-                                !isDirnameRejoinPattern(inlineJoin, rawArgChain, pathBindings)
-                                && !scopeValidatesBasenameTarget(scope, new Set(), rawArgChain, pathBindings)
-                                && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                                && !hasAdjacentCommentMarker(sf, text, inlineJoin, ARCHRAY_OK_MARKER)
-                            ) {
-                                out.push({
-                                    kind: 'unsafe-basename-join',
-                                    file,
-                                    line: lineOf(node.getStart(sf)),
-                                    symbol: `${basenameCallee}(...) -> path.join/resolve`,
-                                    detail: `${basenameCallee}('..') returns '..' and ${basenameCallee}('.') returns '.'; joining an unvalidated basename allows parent-directory traversal`,
-                                    fix: `Reject '.' / '..' (e.g. if (!name || name === '.' || name === '..') throw ...) or validate against an allowlist / path.relative() containment check before joining`,
-                                })
-                            }
-                        }
-                        else {
-                            const assignedIdent = findAssignedBasenameIdent(node)
-                            if (assignedIdent) {
-                                const scope = findEnclosingFunctionOrScope(node)
-                                const { tainted, joinCalls } = collectTaintedBasenameFlow(scope, assignedIdent, pathBindings)
-                                const nonRejoinCalls = joinCalls.filter(jc => !isDirnameRejoinPattern(jc, rawArgChain, pathBindings))
-                                if (nonRejoinCalls.length > 0) {
-                                    const allJoinsSuppressed = nonRejoinCalls.every(jc =>
-                                        hasAdjacentCommentMarker(sf, text, jc, ARCHRAY_OK_MARKER),
-                                    )
-                                    if (
-                                        !allJoinsSuppressed
-                                        && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                                        && !scopeValidatesBasenameTarget(scope, tainted, rawArgChain, pathBindings)
-                                    ) {
-                                        out.push({
-                                            kind: 'unsafe-basename-join',
-                                            file,
-                                            line: lineOf(node.getStart(sf)),
-                                            symbol: `${assignedIdent} = ${basenameCallee}(...)`,
-                                            detail: `${basenameCallee}('..') returns '..' and ${basenameCallee}('.') returns '.'; passing '${assignedIdent}' to path.join/resolve without rejecting '.'/'..' allows directory traversal`,
-                                            fix: `Validate '${assignedIdent}' against '.' / '..' (e.g. if (!${assignedIdent} || ${assignedIdent} === '.' || ${assignedIdent} === '..') throw ...) or check path.relative() containment before joining`,
-                                        })
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 10. Non-ASCII JSON in Fetch Headers.set()
-                if (opts.checkNonAsciiHeaderJson && node.arguments.length >= 2) {
-                    const callee = unwrapExpr(node.expression)
-                    if (
-                        ts.isPropertyAccessExpression(callee)
-                        && callee.name.text === 'set'
-                        && isHttpHeadersReceiver(callee.expression, node)
-                        && isDirectJsonStringifyExpr(node.arguments[1]!, node)
-                        && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                    ) {
-                        const headerKey = getStringLiteralValue(unwrapExpr(node.arguments[0]!))
-                        const recvChain = extractAccessChain(callee.expression)
-                        const recvLabel = recvChain ? recvChain.join('.') : 'headers'
-                        out.push({
-                            kind: 'non-ascii-header-json',
-                            file,
-                            line: lineOf(node.getStart(sf)),
-                            symbol: headerKey
-                                ? `${recvLabel}.set(${JSON.stringify(headerKey)}, JSON.stringify(...))`
-                                : `${recvLabel}.set(..., JSON.stringify(...))`,
-                            detail: 'Fetch Headers.set() enforces ByteString (<= 0xFF) and throws TypeError if JSON.stringify() contains CJK, emoji, or any non-Latin1 character',
-                            fix: 'Encode the JSON payload to ASCII before setting the header (e.g. encodeURIComponent(JSON.stringify(...)) or Base64/UTF-8)',
-                        })
-                    }
-                }
-
-                // 13b & 13c. Unsafe home-path string operations
-                if (opts.checkUnsafeHomePath && pathBindings) {
-                    const callee = unwrapExpr(node.expression)
-                    if (ts.isPropertyAccessExpression(callee)) {
-                        // 13b: expr.startsWith(homedir()) / expr.startsWith(home) without separator boundary check
-                        if (callee.name.text === 'startsWith' && node.arguments.length >= 1) {
-                            const homeArg = isBareHomedirStartsWithArg(node.arguments[0]!, node)
-                            if (
-                                homeArg.matched
-                                && !hasHomeStartsWithBoundaryGuard(node, callee.expression, homeArg.homeIdent, pathBindings)
-                                && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                            ) {
-                                out.push({
-                                    kind: 'unsafe-home-path',
-                                    file,
-                                    line: lineOf(node.getStart(sf)),
-                                    symbol: homeArg.homeIdent ? `.startsWith(${homeArg.homeIdent})` : `.startsWith(homedir())`,
-                                    detail: `Checking path prefix with .startsWith(${homeArg.homeIdent ?? 'homedir()'}) without a path separator boundary matches sibling directories (e.g. '/Users/alice2' matches '/Users/alice')`,
-                                    fix: `Check exact match or separator boundary (e.g. p === home || p.startsWith(home + path.sep), or use path.relative(home, p))`,
-                                })
-                            }
-                        }
-
-                        // 13c: expr.replace(/^~.../, dynamicHome) breaks if home contains '$'
-                        if (
-                            callee.name.text === 'replace'
-                            && node.arguments.length >= 2
-                            && isTildeAnchorRegex(node.arguments[0]!)
-                            && !isSafeReplaceReplacement(node.arguments[1]!, node)
-                            && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                        ) {
-                            out.push({
-                                kind: 'unsafe-home-path',
-                                file,
-                                line: lineOf(node.getStart(sf)),
-                                symbol: `.replace(/^~/, <expr>)`,
-                                detail: `Passing a dynamic home path directly as the second argument to .replace(/^~/, home) interprets '$' replacement patterns ($&, $', $$) and corrupts paths containing '$'`,
-                                fix: `Pass a replacer callback .replace(/^~(?=\/|$)/, () => home) or slice/join with path.join(home, p.slice(2))`,
-                            })
-                        }
-                    }
-                }
-
-                // 7. Optional ratchet: sentinel catch
-                if (opts.checkSentinelCatch) {
-                    const callee = unwrapExpr(node.expression)
-                    if (
-                        ts.isPropertyAccessExpression(callee)
-                        && callee.name.text === 'catch'
-                        && node.arguments[0]
-                        && isSentinelCatchCallback(node.arguments[0])
-                    ) {
-                        out.push({
-                            kind: 'sentinel-catch',
-                            file,
-                            line: lineOf(callee.name.getStart(sf)),
-                            symbol: '.catch(...)',
-                            detail: 'Promise .catch() silently swallows rejections by returning a sentinel fallback value',
-                            fix: 'Log or propagate the error instead of silently returning a sentinel literal',
-                        })
-                    }
-                }
-
-                // 8. Optional ratchet: unreasoned setInterval
-                if (opts.checkUnreasonedInterval) {
-                    const callee = unwrapExpr(node.expression)
-                    const isSetInterval = (ts.isIdentifier(callee) && callee.text === 'setInterval')
-                        || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'setInterval')
-                    if (isSetInterval && !hasAdjacentCommentMarker(sf, text, node, opts.intervalReasonMarker)) {
-                        out.push({
-                            kind: 'unreasoned-interval',
-                            file,
-                            line: lineOf(node.getStart(sf)),
-                            symbol: 'setInterval',
-                            detail: `setInterval() without an adjacent '${opts.intervalReasonMarker}' justification comment`,
-                            fix: `Prefer event-driven updates or add '// ${opts.intervalReasonMarker} <reason>' adjacent to setInterval()`,
-                        })
-                    }
-                }
+                checkCallExpressionRules(node, ctx)
             }
-
-            // 11. Hardcoded secret fallback (`env.SECRET ?? 'literal'` / `|| 'literal'`)
-            if (
-                opts.checkHardcodedSecretFallback
-                && ts.isBinaryExpression(node)
-                && (
-                    node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
-                    || node.operatorToken.kind === ts.SyntaxKind.BarBarToken
-                )
-            ) {
-                const rhsLit = getStringLiteralValue(unwrapExpr(node.right))
-                if (rhsLit !== null && rhsLit.length > 0) {
-                    const secretChain = extractSecretEnvChain(node.left)
-                    if (secretChain && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)) {
-                        const opText = node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ? '??' : '||'
-                        out.push({
-                            kind: 'hardcoded-secret-fallback',
-                            file,
-                            line: lineOf(node.getStart(sf)),
-                            symbol: `${secretChain} ${opText} ${JSON.stringify(truncatePreview(rhsLit, 32))}`,
-                            detail: `Secret environment variable '${secretChain}' falls back to a hardcoded string literal instead of failing closed when unset`,
-                            fix: `Require '${secretChain}' to be configured at startup/runtime and throw an error if missing rather than falling back to a hardcoded key`,
-                        })
-                    }
-                }
-            }
-
-            // 12. Windows `{ ...process.env, PATH: ... }` case-insensitive key collision
-            if (opts.checkWindowsEnvPathSpread && ts.isObjectLiteralExpression(node)) {
-                const spreadHit = findWindowsEnvPathSpreadProp(node)
-                if (
-                    spreadHit
-                    && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                    && !hasAdjacentCommentMarker(sf, text, spreadHit.pathProp, ARCHRAY_OK_MARKER)
-                ) {
-                    out.push({
-                        kind: 'windows-env-path-spread',
-                        file,
-                        line: lineOf(node.getStart(sf)),
-                        symbol: `{ ...process.env, ${spreadHit.pathKey}: ... }`,
-                        detail: `Spreading process.env with a literal '${spreadHit.pathKey}' key creates duplicate 'Path' and 'PATH' entries on Windows, causing spawned processes to ignore the updated PATH`,
-                        fix: `Use a platform helper (e.g. platform.withPath({ ...process.env }, nextPath)) that updates the existing case-insensitive PATH key instead of adding a duplicate`,
-                    })
-                }
-            }
-
-            // 13a. Bare `process.env.HOME` without Windows fallback (`USERPROFILE` / `os.homedir()`)
-            if (
-                opts.checkUnsafeHomePath
-                && (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
-            ) {
-                const chain = extractAccessChain(node)
-                if (
-                    chain
-                    && (
-                        (chain.length === 3 && chain[0] === 'process' && chain[1] === 'env' && chain[2] === 'HOME')
-                        || (chain.length === 4 && chain[0] === 'globalThis' && chain[1] === 'process' && chain[2] === 'env' && chain[3] === 'HOME')
-                    )
-                    && !isShadowed('process')
-                    && !isWriteOrDeleteTarget(node)
-                    && !isProcessEnvHomeWithFallback(node)
-                    && !hasAdjacentCommentMarker(sf, text, node, ARCHRAY_OK_MARKER)
-                ) {
-                    out.push({
-                        kind: 'unsafe-home-path',
-                        file,
-                        line: lineOf(node.getStart(sf)),
-                        symbol: 'process.env.HOME',
-                        detail: `process.env.HOME is undefined on Windows unless running under MSYS/Git Bash; falling back to '' produces broken relative paths`,
-                        fix: `Use os.homedir() (or process.env.HOME || process.env.USERPROFILE) instead of bare process.env.HOME`,
-                    })
-                }
-            }
-
-            // 5. Optional ratchet: empty catch
-            if (opts.checkEmptyCatch && ts.isCatchClause(node) && node.block.statements.length === 0) {
-                out.push({
-                    kind: 'empty-catch',
-                    file,
-                    line: lineOf(node.getStart(sf)),
-                    symbol: 'catch {}',
-                    detail: 'Empty catch block silently swallows thrown errors',
-                    fix: 'Handle, log, or rethrow the caught error instead of leaving catch {} empty',
-                })
-            }
+            checkNonCallPlatformRules(node, ctx)
 
             ts.forEachChild(node, walk)
         }
@@ -3509,6 +3554,7 @@ function analyzeFile(
 export function analyzePlatformHygiene(
     fileContents: ReadonlyMap<string, string>,
     config?: PlatformHygieneConfig,
+    facts?: SemanticFacts,
 ): PlatformHygieneReport {
     if (config?.enabled === false) {
         return {
@@ -3604,6 +3650,7 @@ export function analyzePlatformHygiene(
                 intervalReasonMarker,
             },
             findings,
+            facts,
         )
     }
 

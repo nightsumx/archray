@@ -9,6 +9,7 @@
 //                             (abstains if component has any {...spread} call site, is passed as a value, or has 0 JSX sites)
 //   4. unrendered-component   An unexported React component never rendered in JSX and never referenced as a value
 import ts from 'typescript'
+import { hasExportModifier, lineOfPos, unwrapExpr } from './astUtils'
 
 export interface ReactPropForward {
     childName: string
@@ -102,20 +103,6 @@ function isUpperCaseIdent(name: string): boolean {
     return name.length > 0 && name[0] >= 'A' && name[0] <= 'Z'
 }
 
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
-}
-
 function unwrapComponentFn(expr: ts.Expression): { fn: ts.ArrowFunction | ts.FunctionExpression, isMemoOrForwardRef: boolean } | null {
     let cur = unwrapExpr(expr)
     let isMemoOrForwardRef = false
@@ -207,16 +194,65 @@ function checkPurePassthrough(
     return simple
 }
 
-export function extractReactFileFacts(rel: string, sf: ts.SourceFile): ReactFileFacts {
-    if (!rel.endsWith('.tsx') && !rel.endsWith('.jsx')) {
-        return { components: [], renderSites: [], valueRefs: [] }
-    }
+interface ComponentNodeInfo {
+    name: string
+    fn: ts.FunctionLikeDeclarationBase
+    exported: boolean
+    isMemoOrForwardRef: boolean
+    line: number
+}
 
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
-    const components: ReactComponentFact[] = []
-    const componentNodes: { name: string, fn: ts.FunctionLikeDeclarationBase, exported: boolean, isMemoOrForwardRef: boolean, line: number }[] = []
+interface DeclaredPropAcc {
+    propName: string
+    localName: string
+    line: number
+    hasDefault: boolean
+    forwards: ReactPropForward[]
+    usedOutside: boolean
+}
 
-    // Collect names exported via `export { Foo, Bar as Baz }` or `export default Foo`
+interface ComponentBodyScanState {
+    abstain: boolean
+    hasHooksOrBranches: boolean
+}
+
+function isBranchOrLoopNode(n: ts.Node): boolean {
+    return (
+        ts.isIfStatement(n)
+        || ts.isSwitchStatement(n)
+        || ts.isConditionalExpression(n)
+        || ts.isForStatement(n)
+        || ts.isForInStatement(n)
+        || ts.isForOfStatement(n)
+        || ts.isWhileStatement(n)
+        || ts.isTryStatement(n)
+    )
+}
+
+function calleeNameOf(call: ts.CallExpression): string | null {
+    const callee = unwrapExpr(call.expression)
+    if (ts.isIdentifier(callee)) return callee.text
+    if (ts.isPropertyAccessExpression(callee)) return callee.name.text
+    return null
+}
+
+function isRenderPropFn(expr: ts.Expression): boolean {
+    const val = unwrapExpr(expr)
+    return (ts.isArrowFunction(val) || ts.isFunctionExpression(val)) && containsJsx(val.body)
+}
+
+function isPropKeyIdentifier(n: ts.Identifier): boolean {
+    const p = n.parent
+    if (!p) return false
+    return (
+        (ts.isPropertyAccessExpression(p) && p.name === n)
+        || (ts.isPropertyAssignment(p) && p.name === n)
+        || ts.isTypeReferenceNode(p)
+        || ts.isBindingElement(p)
+    )
+}
+
+function collectFooterExports(sf: ts.SourceFile): Set<string> {
     const footerExports = new Set<string>()
     for (const stmt of sf.statements) {
         if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
@@ -224,15 +260,22 @@ export function extractReactFileFacts(rel: string, sf: ts.SourceFile): ReactFile
                 footerExports.add((el.propertyName ?? el.name).text)
             }
         }
-        else if (ts.isExportAssignment(stmt) && ts.isIdentifier(unwrapExpr(stmt.expression))) {
-            footerExports.add((unwrapExpr(stmt.expression) as ts.Identifier).text)
+        else if (ts.isExportAssignment(stmt)) {
+            const expr = unwrapExpr(stmt.expression)
+            if (ts.isIdentifier(expr)) footerExports.add(expr.text)
         }
     }
+    return footerExports
+}
 
+function collectComponentNodes(
+    sf: ts.SourceFile,
+    footerExports: ReadonlySet<string>,
+    lineOf: (pos: number) => number,
+): ComponentNodeInfo[] {
+    const componentNodes: ComponentNodeInfo[] = []
     for (const stmt of sf.statements) {
-        const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined
-        const hasExportMod = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
-
+        const hasExportMod = hasExportModifier(stmt)
         if (ts.isFunctionDeclaration(stmt) && stmt.name && isUpperCaseIdent(stmt.name.text) && stmt.body && containsJsx(stmt.body)) {
             componentNodes.push({
                 name: stmt.name.text,
@@ -241,169 +284,186 @@ export function extractReactFileFacts(rel: string, sf: ts.SourceFile): ReactFile
                 isMemoOrForwardRef: false,
                 line: lineOf(stmt.getStart(sf)),
             })
+            continue
         }
-        else if (ts.isVariableStatement(stmt)) {
-            for (const d of stmt.declarationList.declarations) {
-                if (!ts.isIdentifier(d.name) || !isUpperCaseIdent(d.name.text) || !d.initializer) continue
-                const unwrapped = unwrapComponentFn(d.initializer)
-                if (unwrapped && containsJsx(unwrapped.fn.body)) {
-                    componentNodes.push({
-                        name: d.name.text,
-                        fn: unwrapped.fn,
-                        exported: hasExportMod || footerExports.has(d.name.text),
-                        isMemoOrForwardRef: unwrapped.isMemoOrForwardRef,
-                        line: lineOf(d.getStart(sf)),
-                    })
-                }
-            }
-        }
-    }
-
-    // Analyze each component's props, forwards, abstain signals, and thin-wrapper eligibility
-    for (const comp of componentNodes) {
-        const p0 = comp.fn.parameters[0]
-        let hasRestProps = false
-        const declaredProps = new Map<string, { propName: string, localName: string, line: number, hasDefault: boolean, forwards: ReactPropForward[], usedOutside: boolean }>()
-
-        if (p0 && ts.isObjectBindingPattern(p0.name)) {
-            for (const el of p0.name.elements) {
-                if (el.dotDotDotToken) {
-                    hasRestProps = true
-                    continue
-                }
-                if (!ts.isIdentifier(el.name)) continue
-                const localName = el.name.text
-                const propName = el.propertyName && ts.isIdentifier(el.propertyName)
-                    ? el.propertyName.text
-                    : localName
-                declaredProps.set(localName, {
-                    propName,
-                    localName,
-                    line: lineOf(el.getStart(sf)),
-                    hasDefault: Boolean(el.initializer),
-                    forwards: [],
-                    usedOutside: false,
+        if (!ts.isVariableStatement(stmt)) continue
+        for (const d of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(d.name) || !isUpperCaseIdent(d.name.text) || !d.initializer) continue
+            const unwrapped = unwrapComponentFn(d.initializer)
+            if (unwrapped && containsJsx(unwrapped.fn.body)) {
+                componentNodes.push({
+                    name: d.name.text,
+                    fn: unwrapped.fn,
+                    exported: hasExportMod || footerExports.has(d.name.text),
+                    isMemoOrForwardRef: unwrapped.isMemoOrForwardRef,
+                    line: lineOf(d.getStart(sf)),
                 })
             }
         }
+    }
+    return componentNodes
+}
 
-        let abstain = hasRestProps
-        let hasHooksOrBranches = false
-
-        const markBody = (n: ts.Node) => {
-            if (
-                ts.isIfStatement(n)
-                || ts.isSwitchStatement(n)
-                || ts.isConditionalExpression(n)
-                || ts.isForStatement(n)
-                || ts.isForInStatement(n)
-                || ts.isForOfStatement(n)
-                || ts.isWhileStatement(n)
-                || ts.isTryStatement(n)
-            ) {
-                hasHooksOrBranches = true
-            }
-
-            if (ts.isCallExpression(n)) {
-                const callee = unwrapExpr(n.expression)
-                const cname = ts.isIdentifier(callee)
-                    ? callee.text
-                    : ts.isPropertyAccessExpression(callee)
-                        ? callee.name.text
-                        : null
-                if (cname === 'cloneElement') abstain = true
-                if (cname && HOOK_CALL_RE.test(cname)) hasHooksOrBranches = true
-            }
-
-            if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
-                const { simple, isProvider } = jsxTagNameString(n.tagName)
-                if (isProvider) abstain = true
-                for (const attr of n.attributes.properties) {
-                    if (ts.isJsxSpreadAttribute(attr)) {
-                        abstain = true
-                    }
-                    else if (ts.isJsxAttribute(attr) && attr.initializer && ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
-                        const val = unwrapExpr(attr.initializer.expression)
-                        // Render prop (prop value is a function returning JSX)
-                        if ((ts.isArrowFunction(val) || ts.isFunctionExpression(val)) && containsJsx(val.body)) {
-                            abstain = true
-                        }
-                        if (simple && isUpperCaseIdent(simple) && ts.isIdentifier(attr.name)) {
-                            const rootId = rootIdentOfProjection(val)
-                            const decl = rootId ? declaredProps.get(rootId) : undefined
-                            if (decl) {
-                                decl.forwards.push({
-                                    childName: simple,
-                                    childAttr: attr.name.text,
-                                    line: lineOf(attr.getStart(sf)),
-                                })
-                                // Don't recurse into the expression's root identifier as an outside use
-                                continue
-                            }
-                        }
-                        markBody(attr.initializer)
-                    }
-                }
-                return
-            }
-
-            // Children-as-function: `<Comp>{(x) => <div/>}</Comp>`
-            if (ts.isJsxExpression(n) && n.expression && n.parent && ts.isJsxElement(n.parent)) {
-                const val = unwrapExpr(n.expression)
-                if ((ts.isArrowFunction(val) || ts.isFunctionExpression(val)) && containsJsx(val.body)) {
-                    abstain = true
-                }
-            }
-
-            if (ts.isIdentifier(n)) {
-                const decl = declaredProps.get(n.text)
-                if (decl) {
-                    const p = n.parent
-                    const isPropKey = Boolean(
-                        p
-                        && ((ts.isPropertyAccessExpression(p) && p.name === n)
-                            || (ts.isPropertyAssignment(p) && p.name === n)
-                            || ts.isTypeReferenceNode(p)
-                            || ts.isBindingElement(p)),
-                    )
-                    if (!isPropKey) {
-                        decl.usedOutside = true
-                    }
-                }
-            }
-
-            ts.forEachChild(n, markBody)
+function collectDeclaredProps(
+    fn: ts.FunctionLikeDeclarationBase,
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+): { hasRestProps: boolean, declaredProps: Map<string, DeclaredPropAcc> } {
+    const p0 = fn.parameters[0]
+    let hasRestProps = false
+    const declaredProps = new Map<string, DeclaredPropAcc>()
+    if (!p0 || !ts.isObjectBindingPattern(p0.name)) {
+        return { hasRestProps, declaredProps }
+    }
+    for (const el of p0.name.elements) {
+        if (el.dotDotDotToken) {
+            hasRestProps = true
+            continue
         }
-
-        if (comp.fn.body) markBody(comp.fn.body)
-
-        const props: ReactDeclaredProp[] = [...declaredProps.values()].map(d => ({
-            propName: d.propName,
-            localName: d.localName,
-            line: d.line,
-            hasDefault: d.hasDefault,
-            role: d.usedOutside ? 'consumed' : d.forwards.length > 0 ? 'passthrough' : 'unused',
-            forwards: d.forwards,
-        }))
-
-        const passthroughTarget = !comp.exported && !comp.isMemoOrForwardRef
-            ? checkPurePassthrough(comp.fn, comp.name, hasHooksOrBranches, false)
-            : null
-
-        components.push({
-            name: comp.name,
-            line: comp.line,
-            exported: comp.exported,
-            isMemoOrForwardRef: comp.isMemoOrForwardRef,
-            abstain,
-            hasRestProps,
-            props,
-            isPurePassthrough: passthroughTarget !== null,
-            ...(passthroughTarget ? { passthroughTarget } : {}),
+        if (!ts.isIdentifier(el.name)) continue
+        const localName = el.name.text
+        const propName = el.propertyName && ts.isIdentifier(el.propertyName)
+            ? el.propertyName.text
+            : localName
+        declaredProps.set(localName, {
+            propName,
+            localName,
+            line: lineOf(el.getStart(sf)),
+            hasDefault: Boolean(el.initializer),
+            forwards: [],
+            usedOutside: false,
         })
     }
+    return { hasRestProps, declaredProps }
+}
 
-    // Collect all JSX render sites & non-JSX value references to uppercase component names across the file
+function scanJsxElementForProps(
+    node: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+    declaredProps: ReadonlyMap<string, DeclaredPropAcc>,
+    state: ComponentBodyScanState,
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+    visit: (child: ts.Node) => void,
+): void {
+    const { simple, isProvider } = jsxTagNameString(node.tagName)
+    if (isProvider) state.abstain = true
+    for (const attr of node.attributes.properties) {
+        if (ts.isJsxSpreadAttribute(attr)) {
+            state.abstain = true
+            continue
+        }
+        if (!ts.isJsxAttribute(attr) || !attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) {
+            continue
+        }
+        const val = unwrapExpr(attr.initializer.expression)
+        // Render prop (prop value is a function returning JSX)
+        if (isRenderPropFn(val)) state.abstain = true
+        if (simple && isUpperCaseIdent(simple) && ts.isIdentifier(attr.name)) {
+            const rootId = rootIdentOfProjection(val)
+            const decl = rootId ? declaredProps.get(rootId) : undefined
+            if (decl) {
+                decl.forwards.push({
+                    childName: simple,
+                    childAttr: attr.name.text,
+                    line: lineOf(attr.getStart(sf)),
+                })
+                // Don't recurse into the expression's root identifier as an outside use
+                continue
+            }
+        }
+        visit(attr.initializer)
+    }
+}
+
+function analyzeComponentNode(
+    comp: ComponentNodeInfo,
+    sf: ts.SourceFile,
+    lineOf: (pos: number) => number,
+): ReactComponentFact {
+    const { hasRestProps, declaredProps } = collectDeclaredProps(comp.fn, sf, lineOf)
+    const state: ComponentBodyScanState = {
+        abstain: hasRestProps,
+        hasHooksOrBranches: false,
+    }
+
+    const markBody = (n: ts.Node) => {
+        if (isBranchOrLoopNode(n)) state.hasHooksOrBranches = true
+
+        if (ts.isCallExpression(n)) {
+            const cname = calleeNameOf(n)
+            if (cname === 'cloneElement') state.abstain = true
+            if (cname && HOOK_CALL_RE.test(cname)) state.hasHooksOrBranches = true
+        }
+
+        if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+            scanJsxElementForProps(n, declaredProps, state, sf, lineOf, markBody)
+            return
+        }
+
+        // Children-as-function: `<Comp>{(x) => <div/>}</Comp>`
+        if (ts.isJsxExpression(n) && n.expression && n.parent && ts.isJsxElement(n.parent) && isRenderPropFn(n.expression)) {
+            state.abstain = true
+        }
+
+        if (ts.isIdentifier(n)) {
+            const decl = declaredProps.get(n.text)
+            if (decl && !isPropKeyIdentifier(n)) decl.usedOutside = true
+        }
+
+        ts.forEachChild(n, markBody)
+    }
+
+    if (comp.fn.body) markBody(comp.fn.body)
+
+    const props: ReactDeclaredProp[] = [...declaredProps.values()].map(d => ({
+        propName: d.propName,
+        localName: d.localName,
+        line: d.line,
+        hasDefault: d.hasDefault,
+        role: d.usedOutside ? 'consumed' : d.forwards.length > 0 ? 'passthrough' : 'unused',
+        forwards: d.forwards,
+    }))
+
+    const passthroughTarget = !comp.exported && !comp.isMemoOrForwardRef
+        ? checkPurePassthrough(comp.fn, comp.name, state.hasHooksOrBranches, false)
+        : null
+
+    return {
+        name: comp.name,
+        line: comp.line,
+        exported: comp.exported,
+        isMemoOrForwardRef: comp.isMemoOrForwardRef,
+        abstain: state.abstain,
+        hasRestProps,
+        props,
+        isPurePassthrough: passthroughTarget !== null,
+        ...(passthroughTarget ? { passthroughTarget } : {}),
+    }
+}
+
+function isDeclOrTypeIdentifier(n: ts.Identifier): boolean {
+    const p = n.parent
+    if (!p) return true
+    return (
+        (ts.isFunctionDeclaration(p) && p.name === n)
+        || (ts.isVariableDeclaration(p) && p.name === n)
+        || (ts.isClassDeclaration(p) && p.name === n)
+        || ts.isTypeReferenceNode(p)
+        || ts.isInterfaceDeclaration(p)
+        || ts.isTypeAliasDeclaration(p)
+        || ts.isImportSpecifier(p)
+        || ts.isImportClause(p)
+        || ts.isExportSpecifier(p)
+        || (ts.isPropertyAccessExpression(p) && p.name === n)
+        || (ts.isPropertyAssignment(p) && p.name === n)
+    )
+}
+
+function collectFileRenderSitesAndValueRefs(
+    sf: ts.SourceFile,
+    componentNodes: readonly ComponentNodeInfo[],
+    lineOf: (pos: number) => number,
+): { renderSites: ReactRenderSite[], valueRefs: string[] } {
     const renderSites: ReactRenderSite[] = []
     const valueRefsSet = new Set<string>()
     const compBodyToName = new Map<ts.Node, string>()
@@ -440,36 +500,32 @@ export function extractReactFileFacts(rel: string, sf: ts.SourceFile): ReactFile
 
         if (ts.isJsxClosingElement(n)) return
 
-        if (ts.isIdentifier(n) && isUpperCaseIdent(n.text)) {
-            const p = n.parent
-            if (p) {
-                const isDeclOrType = (
-                    (ts.isFunctionDeclaration(p) && p.name === n)
-                    || (ts.isVariableDeclaration(p) && p.name === n)
-                    || (ts.isClassDeclaration(p) && p.name === n)
-                    || ts.isTypeReferenceNode(p)
-                    || ts.isInterfaceDeclaration(p)
-                    || ts.isTypeAliasDeclaration(p)
-                    || ts.isImportSpecifier(p)
-                    || ts.isImportClause(p)
-                    || ts.isExportSpecifier(p)
-                    || (ts.isPropertyAccessExpression(p) && p.name === n)
-                    || (ts.isPropertyAssignment(p) && p.name === n)
-                )
-                if (!isDeclOrType) {
-                    valueRefsSet.add(n.text)
-                }
-            }
+        if (ts.isIdentifier(n) && isUpperCaseIdent(n.text) && !isDeclOrTypeIdentifier(n)) {
+            valueRefsSet.add(n.text)
         }
 
         ts.forEachChild(n, c => walkFile(c, curComp))
     }
     walkFile(sf)
 
+    return { renderSites, valueRefs: [...valueRefsSet].sort() }
+}
+
+export function extractReactFileFacts(rel: string, sf: ts.SourceFile): ReactFileFacts {
+    if (!rel.endsWith('.tsx') && !rel.endsWith('.jsx')) {
+        return { components: [], renderSites: [], valueRefs: [] }
+    }
+
+    const lineOf = (pos: number) => lineOfPos(sf, pos)
+    const footerExports = collectFooterExports(sf)
+    const componentNodes = collectComponentNodes(sf, footerExports, lineOf)
+    const components = componentNodes.map(comp => analyzeComponentNode(comp, sf, lineOf))
+    const { renderSites, valueRefs } = collectFileRenderSitesAndValueRefs(sf, componentNodes, lineOf)
+
     return {
         components,
         renderSites,
-        valueRefs: [...valueRefsSet].sort(),
+        valueRefs,
     }
 }
 
@@ -481,16 +537,39 @@ export interface ReactResolvedFileInput {
     hasNamespaceImportIn: boolean
 }
 
-export function analyzeReactHealth(
-    files: readonly ReactResolvedFileInput[],
-    resolveSymbolTarget: (file: string, symName: string) => { file: string, name: string } | null,
-): ReactHealthReport {
-    // Index components by `${file}::${name}` and per-file lookup
+interface ResolvedComponentRef {
+    key: string
+    file: string
+    comp: ReactComponentFact
+}
+
+type ResolveCompFn = (
+    fromFile: string,
+    imports: ReadonlyMap<string, { target: string, importedName: string, isNamespace: boolean }>,
+    compName: string,
+) => ResolvedComponentRef | null
+
+interface ComponentIndex {
+    compByKey: Map<string, { file: string, comp: ReactComponentFact }>
+    compNamesByFile: Map<string, Set<string>>
+    soleCompByFile: Map<string, string>
+    fileByPath: Map<string, ReactResolvedFileInput>
+}
+
+interface ComponentUsageSummary {
+    callSitesByComp: Map<string, { passedProps: Set<string>, count: number, hasSpread: boolean }>
+    valueReferencedComps: Set<string>
+    renderedLocalComps: Set<string>
+}
+
+function buildComponentIndex(files: readonly ReactResolvedFileInput[]): ComponentIndex {
     const compByKey = new Map<string, { file: string, comp: ReactComponentFact }>()
     const compNamesByFile = new Map<string, Set<string>>()
     const soleCompByFile = new Map<string, string>()
+    const fileByPath = new Map<string, ReactResolvedFileInput>()
 
     for (const f of files) {
+        fileByPath.set(f.file, f)
         const names = new Set<string>()
         for (const c of f.facts.components) {
             compByKey.set(`${f.file}::${c.name}`, { file: f.file, comp: c })
@@ -501,12 +580,15 @@ export function analyzeReactHealth(
             soleCompByFile.set(f.file, f.facts.components[0].name)
         }
     }
+    return { compByKey, compNamesByFile, soleCompByFile, fileByPath }
+}
 
-    const resolveComp = (
-        fromFile: string,
-        imports: ReadonlyMap<string, { target: string, importedName: string, isNamespace: boolean }>,
-        compName: string,
-    ): { key: string, file: string, comp: ReactComponentFact } | null => {
+function createComponentResolver(
+    index: ComponentIndex,
+    resolveSymbolTarget: (file: string, symName: string) => { file: string, name: string } | null,
+): ResolveCompFn {
+    const { compByKey, compNamesByFile, soleCompByFile } = index
+    return (fromFile, imports, compName) => {
         if (compNamesByFile.get(fromFile)?.has(compName)) {
             const key = `${fromFile}::${compName}`
             const hit = compByKey.get(key)
@@ -534,18 +616,21 @@ export function analyzeReactHealth(
         if (direct) return { key: `${imp.target}::${imp.importedName}`, ...direct }
         return null
     }
+}
 
-    const fileByPath = new Map<string, ReactResolvedFileInput>()
-    for (const f of files) fileByPath.set(f.file, f)
-
-    // 1. Collect call sites & value references per resolved component
+function collectComponentUsage(
+    files: readonly ReactResolvedFileInput[],
+    index: ComponentIndex,
+    resolveComp: ResolveCompFn,
+): ComponentUsageSummary {
     const callSitesByComp = new Map<string, { passedProps: Set<string>, count: number, hasSpread: boolean }>()
     const valueReferencedComps = new Set<string>()
     const renderedLocalComps = new Set<string>()
 
     for (const f of files) {
+        const localNames = index.compNamesByFile.get(f.file)
         for (const site of f.facts.renderSites) {
-            if (compNamesByFile.get(f.file)?.has(site.componentName)) {
+            if (localNames?.has(site.componentName)) {
                 renderedLocalComps.add(`${f.file}::${site.componentName}`)
             }
             const resolved = resolveComp(f.file, f.imports, site.componentName)
@@ -565,8 +650,13 @@ export function analyzeReactHealth(
             if (resolved) valueReferencedComps.add(resolved.key)
         }
     }
+    return { callSitesByComp, valueReferencedComps, renderedLocalComps }
+}
 
-    // 2. Thin Wrappers
+function findThinWrappers(
+    files: readonly ReactResolvedFileInput[],
+    resolveComp: ResolveCompFn,
+): ThinWrapperFinding[] {
     const thinWrappers: ThinWrapperFinding[] = []
     for (const f of files) {
         for (const c of f.facts.components) {
@@ -582,46 +672,58 @@ export function analyzeReactHealth(
             })
         }
     }
+    return thinWrappers
+}
 
-    // 3. Unused Component Props (closed world only)
+function findUnusedComponentProps(
+    files: readonly ReactResolvedFileInput[],
+    usage: ComponentUsageSummary,
+): UnusedComponentPropFinding[] {
     const unusedProps: UnusedComponentPropFinding[] = []
     for (const f of files) {
         if (f.hasDynamicImportIn || f.hasNamespaceImportIn) continue
         for (const c of f.facts.components) {
             if (c.abstain || c.hasRestProps) continue
             const key = `${f.file}::${c.name}`
-            if (valueReferencedComps.has(key)) continue
-            const sites = callSitesByComp.get(key)
+            if (usage.valueReferencedComps.has(key)) continue
+            const sites = usage.callSitesByComp.get(key)
             if (!sites || sites.count === 0 || sites.hasSpread) continue
             for (const p of c.props) {
-                if (SKIP_UNUSED_PROPS.has(p.propName)) continue
-                if (!sites.passedProps.has(p.propName)) {
-                    unusedProps.push({
-                        file: f.file,
-                        component: c.name,
-                        line: p.line,
-                        propName: p.propName,
-                        callSites: sites.count,
-                    })
-                }
+                if (SKIP_UNUSED_PROPS.has(p.propName) || sites.passedProps.has(p.propName)) continue
+                unusedProps.push({
+                    file: f.file,
+                    component: c.name,
+                    line: p.line,
+                    propName: p.propName,
+                    callSites: sites.count,
+                })
             }
         }
     }
+    return unusedProps
+}
 
-    // 4. Unrendered internal (unexported) components
+function findUnrenderedComponents(
+    files: readonly ReactResolvedFileInput[],
+    usage: ComponentUsageSummary,
+): UnrenderedComponentFinding[] {
     const unrenderedComponents: UnrenderedComponentFinding[] = []
     for (const f of files) {
         for (const c of f.facts.components) {
             if (c.exported) continue
             const key = `${f.file}::${c.name}`
-            if (!renderedLocalComps.has(key) && !valueReferencedComps.has(key)) {
+            if (!usage.renderedLocalComps.has(key) && !usage.valueReferencedComps.has(key)) {
                 unrenderedComponents.push({ file: f.file, component: c.name, line: c.line })
             }
         }
     }
+    return unrenderedComponents
+}
 
-    // 5. Prop Drilling: chains with >= 2 consecutive PassThrough components ending at a Consumer (total >= 3 hops)
-    // First track which (compKey, propName) are fed by an upstream PassThrough so we only start from chain heads.
+function collectFedByPassThrough(
+    files: readonly ReactResolvedFileInput[],
+    resolveComp: ResolveCompFn,
+): Set<string> {
     const fedByPassThrough = new Set<string>()
     for (const f of files) {
         for (const c of f.facts.components) {
@@ -636,7 +738,90 @@ export function analyzeReactHealth(
             }
         }
     }
+    return fedByPassThrough
+}
 
+function tracePropDrillingFromHead(
+    startFile: string,
+    startComp: ReactComponentFact,
+    startProp: ReactDeclaredProp,
+    index: ComponentIndex,
+    resolveComp: ResolveCompFn,
+    seenChainSig: Set<string>,
+    out: PropDrillingChain[],
+): void {
+    const visited = new Set<string>([`${startFile}::${startComp.name}::${startProp.propName}`])
+    const walkChain = (
+        curFile: string,
+        curProp: ReactDeclaredProp,
+        hops: PropDrillingChain['hops'],
+        passThroughCount: number,
+    ) => {
+        if (hops.length >= 20) return
+        const curFileInput = index.fileByPath.get(curFile)
+        if (!curFileInput) return
+
+        for (const fwd of curProp.forwards) {
+            const child = resolveComp(curFile, curFileInput.imports, fwd.childName)
+            if (!child || child.comp.abstain) continue
+            const childProp = child.comp.props.find(cp => cp.propName === fwd.childAttr)
+            if (!childProp) continue
+            const visitKey = `${child.key}::${childProp.propName}`
+            if (visited.has(visitKey)) continue
+
+            if (childProp.role === 'consumed') {
+                if (passThroughCount < 2) continue
+                const fullHops: PropDrillingChain['hops'] = [
+                    ...hops,
+                    {
+                        file: child.file,
+                        component: child.comp.name,
+                        prop: childProp.propName,
+                        line: childProp.line,
+                        role: 'consumer',
+                    },
+                ]
+                const sig = fullHops.map(h => `${h.file}:${h.component}.${h.prop}`).join('->')
+                if (seenChainSig.has(sig)) continue
+                seenChainSig.add(sig)
+                out.push({ propName: startProp.propName, depth: fullHops.length, hops: fullHops })
+            }
+            else if (childProp.role === 'passthrough') {
+                visited.add(visitKey)
+                walkChain(
+                    child.file,
+                    childProp,
+                    [
+                        ...hops,
+                        {
+                            file: child.file,
+                            component: child.comp.name,
+                            prop: childProp.propName,
+                            line: childProp.line,
+                            role: 'passthrough',
+                        },
+                    ],
+                    passThroughCount + 1,
+                )
+                visited.delete(visitKey)
+            }
+        }
+    }
+
+    walkChain(
+        startFile,
+        startProp,
+        [{ file: startFile, component: startComp.name, prop: startProp.propName, line: startProp.line, role: 'passthrough' }],
+        1,
+    )
+}
+
+function findPropDrillingChains(
+    files: readonly ReactResolvedFileInput[],
+    index: ComponentIndex,
+    resolveComp: ResolveCompFn,
+): PropDrillingChain[] {
+    const fedByPassThrough = collectFedByPassThrough(files, resolveComp)
     const propDrilling: PropDrillingChain[] = []
     const seenChainSig = new Set<string>()
 
@@ -646,85 +831,26 @@ export function analyzeReactHealth(
             const startKey = `${f.file}::${c.name}`
             for (const p of c.props) {
                 if (p.role !== 'passthrough') continue
-                // Only start from the top-most pass-through component of a chain
                 if (fedByPassThrough.has(`${startKey}::${p.propName}`)) continue
-
-                const visited = new Set<string>([`${startKey}::${p.propName}`])
-                const walkChain = (
-                    curFile: string,
-                    curComp: ReactComponentFact,
-                    curProp: ReactDeclaredProp,
-                    hops: PropDrillingChain['hops'],
-                    passThroughCount: number,
-                ) => {
-                    if (hops.length >= 20) return
-                    const curFileInput = fileByPath.get(curFile)
-                    if (!curFileInput) return
-
-                    for (const fwd of curProp.forwards) {
-                        const child = resolveComp(curFile, curFileInput.imports, fwd.childName)
-                        if (!child || child.comp.abstain) continue
-                        const childProp = child.comp.props.find(cp => cp.propName === fwd.childAttr)
-                        if (!childProp) continue
-                        const visitKey = `${child.key}::${childProp.propName}`
-                        if (visited.has(visitKey)) continue
-
-                        if (childProp.role === 'consumed') {
-                            if (passThroughCount >= 2) {
-                                const fullHops: PropDrillingChain['hops'] = [
-                                    ...hops,
-                                    {
-                                        file: child.file,
-                                        component: child.comp.name,
-                                        prop: childProp.propName,
-                                        line: childProp.line,
-                                        role: 'consumer',
-                                    },
-                                ]
-                                const sig = fullHops.map(h => `${h.file}:${h.component}.${h.prop}`).join('->')
-                                if (!seenChainSig.has(sig)) {
-                                    seenChainSig.add(sig)
-                                    propDrilling.push({
-                                        propName: p.propName,
-                                        depth: fullHops.length,
-                                        hops: fullHops,
-                                    })
-                                }
-                            }
-                        }
-                        else if (childProp.role === 'passthrough') {
-                            visited.add(visitKey)
-                            walkChain(
-                                child.file,
-                                child.comp,
-                                childProp,
-                                [
-                                    ...hops,
-                                    {
-                                        file: child.file,
-                                        component: child.comp.name,
-                                        prop: childProp.propName,
-                                        line: childProp.line,
-                                        role: 'passthrough',
-                                    },
-                                ],
-                                passThroughCount + 1,
-                            )
-                            visited.delete(visitKey)
-                        }
-                    }
-                }
-
-                walkChain(
-                    f.file,
-                    c,
-                    p,
-                    [{ file: f.file, component: c.name, prop: p.propName, line: p.line, role: 'passthrough' }],
-                    1,
-                )
+                tracePropDrillingFromHead(f.file, c, p, index, resolveComp, seenChainSig, propDrilling)
             }
         }
     }
+    return propDrilling
+}
+
+export function analyzeReactHealth(
+    files: readonly ReactResolvedFileInput[],
+    resolveSymbolTarget: (file: string, symName: string) => { file: string, name: string } | null,
+): ReactHealthReport {
+    const index = buildComponentIndex(files)
+    const resolveComp = createComponentResolver(index, resolveSymbolTarget)
+    const usage = collectComponentUsage(files, index, resolveComp)
+
+    const thinWrappers = findThinWrappers(files, resolveComp)
+    const unusedProps = findUnusedComponentProps(files, usage)
+    const unrenderedComponents = findUnrenderedComponents(files, usage)
+    const propDrilling = findPropDrillingChains(files, index, resolveComp)
 
     propDrilling.sort((a, b) => b.depth - a.depth || a.hops[0].file.localeCompare(b.hops[0].file))
     thinWrappers.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)

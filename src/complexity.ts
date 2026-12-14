@@ -419,28 +419,18 @@ function extractHelperCouplingFacts(
     return facts
 }
 
-/**
- * Enrich `fileComplexities` in-place with `expandedCognitive` & `singleUseHelpers`
- * by virtually inlining same-file unexported single-use helper functions at their
- * call-site nesting depth. Never mutates `cognitive` (preserving baseline counts).
- */
-export function enrichExpandedComplexity(
-    sf: ts.SourceFile,
-    fnNodeToEntry: ReadonlyMap<ts.Node, FunctionComplexity>,
-    controlSitesByKey: ReadonlyMap<string, number>,
-): void {
-    const compByNameLine = new Map<string, FunctionComplexity>()
-    for (const fc of fnNodeToEntry.values()) {
-        compByNameLine.set(`${fc.name}@${fc.line}`, fc)
-    }
+interface CallRefSite {
+    caller: FunctionComplexity
+    depth: number
+}
 
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+interface SingleUseHelperRef {
+    helper: TopLevelFnInfo
+    depth: number
+}
 
-    // Collect top-level functions & module mutable identifiers
-    const topFns = new Map<string, TopLevelFnInfo>()
+function collectExplicitExportedNames(sf: ts.SourceFile): Set<string> {
     const exportedNames = new Set<string>()
-    const moduleMutableNames = new Set<string>()
-
     for (const stmt of sf.statements) {
         if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
             for (const el of stmt.exportClause.elements) {
@@ -451,76 +441,70 @@ export function enrichExpandedComplexity(
             exportedNames.add(stmt.expression.text)
         }
     }
+    return exportedNames
+}
+
+function isMutableContainerNewExpr(expr: ts.Expression | undefined): boolean {
+    if (!expr || !ts.isNewExpression(expr) || !ts.isIdentifier(expr.expression)) return false
+    const cn = expr.expression.text
+    return cn === 'Map' || cn === 'Set' || cn === 'WeakMap' || cn === 'WeakSet'
+}
+
+function collectTopLevelFnAndMutableInfo(
+    sf: ts.SourceFile,
+    compByNameLine: ReadonlyMap<string, FunctionComplexity>,
+    controlSitesByKey: ReadonlyMap<string, number>,
+    exportedNames: ReadonlySet<string>,
+): { topFns: Map<string, TopLevelFnInfo>, moduleMutableNames: Set<string> } {
+    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+    const topFns = new Map<string, TopLevelFnInfo>()
+    const moduleMutableNames = new Set<string>()
+
+    const registerTopFn = (name: string, fnNode: ts.FunctionLikeDeclarationBase, exp: boolean) => {
+        const line = lineOf(fnNode.getStart(sf))
+        const key = `${name}@${line}`
+        const entry = compByNameLine.get(key)
+        if (!entry) return
+        topFns.set(name, {
+            name,
+            exported: exp || exportedNames.has(name),
+            line,
+            fnNode,
+            complexityEntry: entry,
+            controlSites: controlSitesByKey.get(key) ?? 0,
+            facts: [],
+        })
+    }
 
     for (const stmt of sf.statements) {
         const exp = isExportedStatement(stmt)
         if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-            const name = stmt.name.text
-            const line = lineOf(stmt.getStart(sf))
-            const entry = compByNameLine.get(`${name}@${line}`)
-            if (entry) {
-                topFns.set(name, {
-                    name,
-                    exported: exp || exportedNames.has(name),
-                    line,
-                    fnNode: stmt,
-                    complexityEntry: entry,
-                    controlSites: controlSitesByKey.get(`${name}@${line}`) ?? 0,
-                    facts: [],
-                })
-            }
+            registerTopFn(stmt.name.text, stmt, exp)
+            continue
         }
-        else if (ts.isVariableStatement(stmt)) {
-            const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
-            for (const d of stmt.declarationList.declarations) {
-                if (!ts.isIdentifier(d.name)) continue
-                const name = d.name.text
-                if (isLet) moduleMutableNames.add(name)
-                else if (d.initializer && ts.isNewExpression(d.initializer) && ts.isIdentifier(d.initializer.expression)) {
-                    const cn = d.initializer.expression.text
-                    if (cn === 'Map' || cn === 'Set' || cn === 'WeakMap' || cn === 'WeakSet') {
-                        moduleMutableNames.add(name)
-                    }
-                }
-                const fn = unwrapFnInitializer(d.initializer)
-                if (fn && fn.body) {
-                    const line = lineOf(fn.getStart(sf))
-                    const entry = compByNameLine.get(`${name}@${line}`)
-                    if (entry) {
-                        topFns.set(name, {
-                            name,
-                            exported: exp || exportedNames.has(name),
-                            line,
-                            fnNode: fn,
-                            complexityEntry: entry,
-                            controlSites: controlSitesByKey.get(`${name}@${line}`) ?? 0,
-                            facts: [],
-                        })
-                    }
-                }
+        if (!ts.isVariableStatement(stmt)) continue
+        const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
+        for (const d of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(d.name)) continue
+            const name = d.name.text
+            if (isLet || isMutableContainerNewExpr(d.initializer)) {
+                moduleMutableNames.add(name)
             }
+            const fn = unwrapFnInitializer(d.initializer)
+            if (fn && fn.body) registerTopFn(name, fn, exp)
         }
     }
 
-    if (topFns.size < 2) return
+    return { topFns, moduleMutableNames }
+}
 
-    // Early exit if no unexported helper has meaningful cognitive complexity (>= 3)
-    let hasCandidateHelper = false
-    for (const info of topFns.values()) {
-        if (!info.exported && info.complexityEntry.cognitive >= 3) {
-            hasCandidateHelper = true
-            break
-        }
-    }
-    if (!hasCandidateHelper) return
-
-    // Count all references across the entire file to each top-level fn
-    // A helper is eligible for single-use inlining only if:
-    //   - unexported
-    //   - referenced exactly once in the entire file (outside its own declaration)
-    //   - that single reference is a direct call expression inside another function
+function collectTopLevelCallRefs(
+    sf: ts.SourceFile,
+    fnNodeToEntry: ReadonlyMap<ts.Node, FunctionComplexity>,
+    topFns: ReadonlyMap<string, TopLevelFnInfo>,
+): { totalRefs: Map<string, number>, callRefs: Map<string, CallRefSite[]> } {
     const totalRefs = new Map<string, number>()
-    const callRefs = new Map<string, { caller: FunctionComplexity, depth: number }[]>()
+    const callRefs = new Map<string, CallRefSite[]>()
 
     const walkRefs = (n: ts.Node, currentFn: FunctionComplexity | null, depth: number, ownerTopName: string | null) => {
         let nextFn = currentFn
@@ -544,7 +528,6 @@ export function enrichExpandedComplexity(
         }
 
         if (ts.isIdentifier(n) && topFns.has(n.text) && !isPropertyOrTypeIdentifier(n)) {
-            // Ignore the declaration name itself
             const p = n.parent
             const isDeclName = Boolean(
                 p
@@ -581,8 +564,16 @@ export function enrichExpandedComplexity(
     }
     walkRefs(sf, null, 0, null)
 
-    // Identify single-use unexported helpers with meaningful logic (ownCognitive >= 3)
-    const singleUseByCaller = new Map<FunctionComplexity, { helper: TopLevelFnInfo, depth: number }[]>()
+    return { totalRefs, callRefs }
+}
+
+function buildSingleUseHelpersByCaller(
+    topFns: ReadonlyMap<string, TopLevelFnInfo>,
+    totalRefs: ReadonlyMap<string, number>,
+    callRefs: ReadonlyMap<string, CallRefSite[]>,
+    moduleMutableNames: ReadonlySet<string>,
+): Map<FunctionComplexity, SingleUseHelperRef[]> {
+    const singleUseByCaller = new Map<FunctionComplexity, SingleUseHelperRef[]>()
     for (const [name, info] of topFns) {
         if (info.exported) continue
         if (info.complexityEntry.cognitive < 3) continue
@@ -599,37 +590,80 @@ export function enrichExpandedComplexity(
         }
         list.push({ helper: info, depth })
     }
+    return singleUseByCaller
+}
 
-    if (singleUseByCaller.size === 0) return
-
-    // Expand recursively (cycle-safe) for every caller that owns single-use helpers
-    const expandFor = (
-        entry: FunctionComplexity,
-        baseDepth: number,
-        visited: Set<FunctionComplexity>,
-        helpersOut: SingleUseHelperFact[],
-    ): number => {
-        const children = singleUseByCaller.get(entry)
-        if (!children || children.length === 0) return 0
-        let added = 0
-        for (const { helper, depth } of children) {
-            if (visited.has(helper.complexityEntry)) continue
-            visited.add(helper.complexityEntry)
-            const effectiveDepth = baseDepth + depth
-            const directDelta = helper.complexityEntry.cognitive + helper.controlSites * effectiveDepth
-            const nestedDelta = expandFor(helper.complexityEntry, effectiveDepth, visited, helpersOut)
-            added += directDelta + nestedDelta
-            helpersOut.push({
-                name: helper.name,
-                line: helper.line,
-                ownCognitive: helper.complexityEntry.cognitive,
-                callDepth: effectiveDepth,
-                addedCognitive: directDelta,
-                facts: helper.facts,
-            })
-        }
-        return added
+function expandSingleUseChain(
+    entry: FunctionComplexity,
+    baseDepth: number,
+    singleUseByCaller: ReadonlyMap<FunctionComplexity, SingleUseHelperRef[]>,
+    visited: Set<FunctionComplexity>,
+    helpersOut: SingleUseHelperFact[],
+): number {
+    const children = singleUseByCaller.get(entry)
+    if (!children || children.length === 0) return 0
+    let added = 0
+    for (const { helper, depth } of children) {
+        if (visited.has(helper.complexityEntry)) continue
+        visited.add(helper.complexityEntry)
+        const effectiveDepth = baseDepth + depth
+        const directDelta = helper.complexityEntry.cognitive + helper.controlSites * effectiveDepth
+        const nestedDelta = expandSingleUseChain(helper.complexityEntry, effectiveDepth, singleUseByCaller, visited, helpersOut)
+        added += directDelta + nestedDelta
+        helpersOut.push({
+            name: helper.name,
+            line: helper.line,
+            ownCognitive: helper.complexityEntry.cognitive,
+            callDepth: effectiveDepth,
+            addedCognitive: directDelta,
+            facts: helper.facts,
+        })
     }
+    return added
+}
+
+/**
+ * Enrich `fileComplexities` in-place with `expandedCognitive` & `singleUseHelpers`
+ * by virtually inlining same-file unexported single-use helper functions at their
+ * call-site nesting depth. Never mutates `cognitive` (preserving baseline counts).
+ */
+export function enrichExpandedComplexity(
+    sf: ts.SourceFile,
+    fnNodeToEntry: ReadonlyMap<ts.Node, FunctionComplexity>,
+    controlSitesByKey: ReadonlyMap<string, number>,
+): void {
+    const compByNameLine = new Map<string, FunctionComplexity>()
+    for (const fc of fnNodeToEntry.values()) {
+        compByNameLine.set(`${fc.name}@${fc.line}`, fc)
+    }
+
+    const exportedNames = collectExplicitExportedNames(sf)
+    const { topFns, moduleMutableNames } = collectTopLevelFnAndMutableInfo(
+        sf,
+        compByNameLine,
+        controlSitesByKey,
+        exportedNames,
+    )
+    if (topFns.size < 2) return
+
+    // Early exit if no unexported helper has meaningful cognitive complexity (>= 3)
+    let hasCandidateHelper = false
+    for (const info of topFns.values()) {
+        if (!info.exported && info.complexityEntry.cognitive >= 3) {
+            hasCandidateHelper = true
+            break
+        }
+    }
+    if (!hasCandidateHelper) return
+
+    // Count all references across the entire file to each top-level fn
+    // A helper is eligible for single-use inlining only if:
+    //   - unexported
+    //   - referenced exactly once in the entire file (outside its own declaration)
+    //   - that single reference is a direct call expression inside another function
+    const { totalRefs, callRefs } = collectTopLevelCallRefs(sf, fnNodeToEntry, topFns)
+    const singleUseByCaller = buildSingleUseHelpersByCaller(topFns, totalRefs, callRefs, moduleMutableNames)
+    if (singleUseByCaller.size === 0) return
 
     for (const caller of singleUseByCaller.keys()) {
         // Only annotate root callers (skip helpers that are themselves single-use children of another caller)
@@ -644,7 +678,7 @@ export function enrichExpandedComplexity(
         }
         const helpers: SingleUseHelperFact[] = []
         const visited = new Set<FunctionComplexity>([caller])
-        const added = expandFor(caller, 0, visited, helpers)
+        const added = expandSingleUseChain(caller, 0, singleUseByCaller, visited, helpers)
         if (added > 0 && helpers.length > 0) {
             helpers.sort((a, b) => b.addedCognitive - a.addedCognitive || a.line - b.line)
             caller.expandedCognitive = caller.cognitive + added

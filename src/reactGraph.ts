@@ -13,6 +13,8 @@
 //   4. stateMultiWriter:                  single component useState mutated from > 5 distinct behaviors/handlers
 //   5. wideSubscription:                  store hook invoked without selector where the same hook uses selectors elsewhere
 import ts from 'typescript'
+import { getFileImports, hasExportModifier, lineOfPos, unwrapExpr } from './astUtils'
+import type { SemanticFacts } from './semanticFacts'
 
 export const REACT_COMPONENT_LCOM4_LIMIT = 2
 export const REACT_STATE_WRITERS_LIMIT = 5
@@ -301,20 +303,6 @@ export const EMPTY_REACT_GRAPH_REPORT: ReactGraphReport = {
 
 function isUpperIdent(name: string): boolean {
     return name.length > 0 && name[0] >= 'A' && name[0] <= 'Z'
-}
-
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
 }
 
 function unwrapReactFnWithMeta(expr: ts.Expression): { fn: ts.ArrowFunction | ts.FunctionExpression, memoKind: ReactMemoKind } | null {
@@ -1115,7 +1103,7 @@ function inspectStoreHookDecl(name: string, node: ts.Node, line: number): ReactS
 }
 
 function extractStoreHookDecls(sf: ts.SourceFile): ReactStoreHookDecl[] {
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+    const lineOf = (pos: number) => lineOfPos(sf, pos)
     const out: ReactStoreHookDecl[] = []
     for (const stmt of sf.statements) {
         if (ts.isFunctionDeclaration(stmt) && stmt.name && HOOK_NAME_RE.test(stmt.name.text) && stmt.body) {
@@ -1184,31 +1172,27 @@ const EXTERNAL_HOOK_MODULES: ReadonlyMap<string, ExternalModuleSpec> = new Map([
     ['react-redux', { library: 'redux', namedHooks: REDUX_HOOKS }],
 ])
 
-function extractExternalHookImports(sf: ts.SourceFile): ExternalHookImportMap {
+function extractExternalHookImports(
+    rel: string,
+    sf: ts.SourceFile,
+    facts?: SemanticFacts,
+): ExternalHookImportMap {
     const byLocalName = new Map<string, ExternalHookBinding>()
     const byNamespace = new Map<string, { library: ReactExternalStateLibrary, hooks: ReadonlySet<string> }>()
-    for (const stmt of sf.statements) {
-        if (!ts.isImportDeclaration(stmt) || !stmt.importClause || stmt.importClause.isTypeOnly) continue
-        if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue
-        const spec = EXTERNAL_HOOK_MODULES.get(stmt.moduleSpecifier.text)
+    for (const imp of getFileImports(rel, sf, facts).values()) {
+        if (imp.isTypeOnly) continue
+        const spec = EXTERNAL_HOOK_MODULES.get(imp.source)
         if (!spec) continue
-        const clause = stmt.importClause
-        if (clause.name && spec.defaultHook) {
-            byLocalName.set(clause.name.text, { library: spec.library, importedName: spec.defaultHook })
+        if (imp.imported === 'default') {
+            if (spec.defaultHook) {
+                byLocalName.set(imp.localName, { library: spec.library, importedName: spec.defaultHook })
+            }
         }
-        if (clause.namedBindings) {
-            if (ts.isNamespaceImport(clause.namedBindings)) {
-                byNamespace.set(clause.namedBindings.name.text, { library: spec.library, hooks: spec.namedHooks })
-            }
-            else if (ts.isNamedImports(clause.namedBindings)) {
-                for (const el of clause.namedBindings.elements) {
-                    if (el.isTypeOnly) continue
-                    const orig = (el.propertyName ?? el.name).text
-                    if (spec.namedHooks.has(orig)) {
-                        byLocalName.set(el.name.text, { library: spec.library, importedName: orig })
-                    }
-                }
-            }
+        else if (imp.imported === '*') {
+            byNamespace.set(imp.localName, { library: spec.library, hooks: spec.namedHooks })
+        }
+        else if (spec.namedHooks.has(imp.imported)) {
+            byLocalName.set(imp.localName, { library: spec.library, importedName: imp.imported })
         }
     }
     return { byLocalName, byNamespace }
@@ -1466,112 +1450,101 @@ function mergeInitReads(target: string[], extra: readonly string[]): void {
     target.sort()
 }
 
-function extractExternalHookCallDecl(
-    decl: ts.VariableDeclaration,
-    init: ts.CallExpression,
-    ext: ResolvedExternalHookCall,
-    line: number,
-    end: number,
+function parseAtomTupleBinding(name: ts.BindingName): {
+    valName?: string
+    setterName?: string
+    extraReadBindings: string[]
+} {
+    const extraReadBindings: string[] = []
+    if (ts.isIdentifier(name)) {
+        return { valName: name.text, extraReadBindings }
+    }
+    if (!ts.isArrayBindingPattern(name)) {
+        return { extraReadBindings }
+    }
+    let valName: string | undefined
+    let setterName: string | undefined
+    const el0 = name.elements[0]
+    const el1 = name.elements[1]
+    if (el0 && !ts.isOmittedExpression(el0)) {
+        if (ts.isIdentifier(el0.name)) {
+            valName = el0.name.text
+        }
+        else {
+            const b0: string[] = []
+            collectBindingNames(el0.name, b0)
+            valName = b0[0]
+            for (let i = 1; i < b0.length; i++) extraReadBindings.push(b0[i])
+        }
+    }
+    if (el1 && !ts.isOmittedExpression(el1) && ts.isIdentifier(el1.name)) {
+        setterName = el1.name.text
+    }
+    return { valName, setterName, extraReadBindings }
+}
+
+function attachAtomReadBindings(
+    existing: ReactStateNode,
+    primaryRead: string | undefined,
+    extraBindings: readonly string[],
     buckets: UnitBuckets,
-    sf: ts.SourceFile,
-): boolean {
-    const { library, importedName, hookName } = ext
-    const externalEntity = extractExternalEntity(init, library, importedName, sf)
-    const initReadsSet = new Set<string>()
-    if (init.arguments[0]) collectReferencedIdents(init.arguments[0], initReadsSet)
-    const initReads = [...initReadsSet].sort()
+): void {
+    if (primaryRead && existing.name === existing.setter) existing.name = primaryRead
+    else if (primaryRead && primaryRead !== existing.name) buckets.readAliases.push({ alias: primaryRead, node: existing })
+    for (const b of extraBindings) buckets.readAliases.push({ alias: b, node: existing })
+}
 
-    if (ATOM_TUPLE_HOOKS.has(importedName) && (library === 'jotai' || library === 'recoil')) {
-        let valName: string | undefined
-        const extraReadBindings: string[] = []
-        let setterName: string | undefined
-        if (ts.isArrayBindingPattern(decl.name)) {
-            const el0 = decl.name.elements[0]
-            const el1 = decl.name.elements[1]
-            if (el0 && !ts.isOmittedExpression(el0)) {
-                if (ts.isIdentifier(el0.name)) {
-                    valName = el0.name.text
-                }
-                else {
-                    const b0: string[] = []
-                    collectBindingNames(el0.name, b0)
-                    valName = b0[0]
-                    for (let i = 1; i < b0.length; i++) extraReadBindings.push(b0[i])
-                }
-            }
-            if (el1 && !ts.isOmittedExpression(el1) && ts.isIdentifier(el1.name)) {
-                setterName = el1.name.text
-            }
-        }
-        else if (ts.isIdentifier(decl.name)) {
-            valName = decl.name.text
-        }
-        const primaryName = valName ?? setterName
-        if (primaryName) {
-            const existing = externalEntity
-                ? buckets.states.find(s => s.kind === 'atom' && s.library === library && s.externalEntity === externalEntity)
-                : undefined
-            if (existing) {
-                if (valName && existing.name === existing.setter) existing.name = valName
-                else if (valName && valName !== existing.name) buckets.readAliases.push({ alias: valName, node: existing })
-                for (const b of extraReadBindings) buckets.readAliases.push({ alias: b, node: existing })
-                if (setterName) {
-                    if (!existing.setter) existing.setter = setterName
-                    else if (existing.setter !== setterName) buckets.extraSetters.push({ setter: setterName, node: existing })
-                }
-                mergeInitReads(existing.initReads, initReads)
-            }
-            else {
-                const node: ReactStateNode = {
-                    name: primaryName,
-                    setter: setterName,
-                    kind: 'atom',
-                    isDomRef: false,
-                    line,
-                    initReads,
-                    externalEntity,
-                    library,
-                }
-                buckets.states.push(node)
-                for (const b of extraReadBindings) buckets.readAliases.push({ alias: b, node })
-            }
-        }
-        return true
+function attachAtomSetter(existing: ReactStateNode, setterName: string, buckets: UnitBuckets): void {
+    if (!existing.setter) existing.setter = setterName
+    else if (existing.setter !== setterName) buckets.extraSetters.push({ setter: setterName, node: existing })
+}
+
+function registerAtomTupleHook(
+    decl: ts.VariableDeclaration,
+    library: 'jotai' | 'recoil',
+    externalEntity: string | undefined,
+    line: number,
+    initReads: string[],
+    buckets: UnitBuckets,
+): void {
+    const { valName, setterName, extraReadBindings } = parseAtomTupleBinding(decl.name)
+    const primaryName = valName ?? setterName
+    if (!primaryName) return
+
+    const existing = externalEntity
+        ? buckets.states.find(s => s.kind === 'atom' && s.library === library && s.externalEntity === externalEntity)
+        : undefined
+    if (existing) {
+        attachAtomReadBindings(existing, valName, extraReadBindings, buckets)
+        if (setterName) attachAtomSetter(existing, setterName, buckets)
+        mergeInitReads(existing.initReads, initReads)
+        return
     }
-
-    if (ATOM_READ_HOOKS.has(importedName) && (library === 'jotai' || library === 'recoil')) {
-        const bindings: string[] = []
-        collectBindingNames(decl.name, bindings)
-        buckets.pendingAtomReads.push({
-            library,
-            externalEntity,
-            hookName,
-            bindings,
-            line,
-            endLine: end,
-            init,
-            initReads,
-        })
-        return true
+    const node: ReactStateNode = {
+        name: primaryName,
+        setter: setterName,
+        kind: 'atom',
+        isDomRef: false,
+        line,
+        initReads,
+        externalEntity,
+        library,
     }
+    buckets.states.push(node)
+    for (const b of extraReadBindings) buckets.readAliases.push({ alias: b, node })
+}
 
-    if (ATOM_WRITE_HOOKS.has(importedName) && (library === 'jotai' || library === 'recoil')) {
-        if (ts.isIdentifier(decl.name)) {
-            buckets.pendingAtomWrites.push({
-                library,
-                externalEntity,
-                setterName: decl.name.text,
-                line,
-                initReads,
-            })
-        }
-        return true
-    }
-
-    const bindings: string[] = []
-    collectBindingNames(decl.name, bindings)
-
-    if (library === 'redux' && importedName === 'useSelector') {
+function pushExternalSubscription(
+    hookName: string,
+    bindings: string[],
+    init: ts.CallExpression,
+    line: number,
+    externalEntity: string | undefined,
+    library: ReactExternalStateLibrary,
+    isReduxSelector: boolean,
+    buckets: UnitBuckets,
+): void {
+    if (isReduxSelector) {
         const sel = findSelectorArg(init.arguments)
         const hasNamedOrInlineSelector = sel !== null || init.arguments.length >= 1
         buckets.subscriptions.push({
@@ -1590,24 +1563,86 @@ function extractExternalHookCallDecl(
             externalEntity,
             library,
         })
+        return
     }
-    else {
-        buckets.subscriptions.push({
-            hookName,
-            binding: bindings.join(', ') || hookName,
-            bindingNames: bindings,
-            argCount: init.arguments.length,
-            hasSelector: true,
-            hasInlineSelector: false,
-            isIdentitySelector: false,
-            selectorFreshKind: 'none',
-            usesExternalShallow: false,
-            selectedFields: [],
-            line,
-            externalEntity,
-            library,
-        })
+    buckets.subscriptions.push({
+        hookName,
+        binding: bindings.join(', ') || hookName,
+        bindingNames: bindings,
+        argCount: init.arguments.length,
+        hasSelector: true,
+        hasInlineSelector: false,
+        isIdentitySelector: false,
+        selectorFreshKind: 'none',
+        usesExternalShallow: false,
+        selectedFields: [],
+        line,
+        externalEntity,
+        library,
+    })
+}
+
+function extractExternalHookCallDecl(
+    decl: ts.VariableDeclaration,
+    init: ts.CallExpression,
+    ext: ResolvedExternalHookCall,
+    line: number,
+    end: number,
+    buckets: UnitBuckets,
+    sf: ts.SourceFile,
+): boolean {
+    const { library, importedName, hookName } = ext
+    const externalEntity = extractExternalEntity(init, library, importedName, sf)
+    const initReadsSet = new Set<string>()
+    if (init.arguments[0]) collectReferencedIdents(init.arguments[0], initReadsSet)
+    const initReads = [...initReadsSet].sort()
+
+    if (library === 'jotai' || library === 'recoil') {
+        if (ATOM_TUPLE_HOOKS.has(importedName)) {
+            registerAtomTupleHook(decl, library, externalEntity, line, initReads, buckets)
+            return true
+        }
+        if (ATOM_READ_HOOKS.has(importedName)) {
+            const bindings: string[] = []
+            collectBindingNames(decl.name, bindings)
+            buckets.pendingAtomReads.push({
+                library,
+                externalEntity,
+                hookName,
+                bindings,
+                line,
+                endLine: end,
+                init,
+                initReads,
+            })
+            return true
+        }
+        if (ATOM_WRITE_HOOKS.has(importedName)) {
+            if (ts.isIdentifier(decl.name)) {
+                buckets.pendingAtomWrites.push({
+                    library,
+                    externalEntity,
+                    setterName: decl.name.text,
+                    line,
+                    initReads,
+                })
+            }
+            return true
+        }
     }
+
+    const bindings: string[] = []
+    collectBindingNames(decl.name, bindings)
+    pushExternalSubscription(
+        hookName,
+        bindings,
+        init,
+        line,
+        externalEntity,
+        library,
+        library === 'redux' && importedName === 'useSelector',
+        buckets,
+    )
 
     buckets.rawBehaviors.push({
         kind: 'hook',
@@ -1621,6 +1656,84 @@ function extractExternalHookCallDecl(
         isCleanupOnly: false,
     })
     return true
+}
+
+function reconcilePendingAtomRead(
+    r: PendingAtomRead,
+    atomByKey: Map<string, ReactStateNode>,
+    writesByKey: ReadonlyMap<string, PendingAtomWrite[]>,
+    buckets: UnitBuckets,
+): void {
+    const key = r.externalEntity ? `${r.library}:${r.externalEntity}` : null
+    const existing = key ? atomByKey.get(key) : undefined
+    if (existing) {
+        attachAtomReadBindings(existing, r.bindings[0], r.bindings.slice(1), buckets)
+        mergeInitReads(existing.initReads, r.initReads)
+        return
+    }
+
+    const matchingWrites = key ? writesByKey.get(key) : undefined
+    if (key && matchingWrites && matchingWrites.length > 0) {
+        const firstWrite = matchingWrites[0]
+        const primaryRead = r.bindings[0] ?? firstWrite.setterName
+        const mergedInitReads = [...r.initReads]
+        mergeInitReads(mergedInitReads, firstWrite.initReads)
+        const node: ReactStateNode = {
+            name: primaryRead,
+            setter: firstWrite.setterName,
+            kind: 'atom',
+            isDomRef: false,
+            line: Math.min(r.line, firstWrite.line),
+            initReads: mergedInitReads,
+            externalEntity: r.externalEntity,
+            library: r.library,
+        }
+        buckets.states.push(node)
+        atomByKey.set(key, node)
+        for (let i = 1; i < r.bindings.length; i++) {
+            buckets.readAliases.push({ alias: r.bindings[i], node })
+        }
+        return
+    }
+
+    pushExternalSubscription(r.hookName, r.bindings, r.init, r.line, r.externalEntity, r.library, false, buckets)
+    buckets.rawBehaviors.push({
+        kind: 'hook',
+        name: r.bindings[0] ? `${r.bindings[0]}(${r.hookName})` : `${r.hookName}@${r.line}`,
+        line: r.line,
+        endLine: r.endLine,
+        node: r.init,
+        bindingNames: r.bindings,
+        deps: null,
+        isEffectCallback: false,
+        isCleanupOnly: false,
+    })
+}
+
+function reconcilePendingAtomWrite(
+    w: PendingAtomWrite,
+    atomByKey: Map<string, ReactStateNode>,
+    buckets: UnitBuckets,
+): void {
+    const key = w.externalEntity ? `${w.library}:${w.externalEntity}` : null
+    const existing = key ? atomByKey.get(key) : undefined
+    if (existing) {
+        attachAtomSetter(existing, w.setterName, buckets)
+        mergeInitReads(existing.initReads, w.initReads)
+        return
+    }
+    const node: ReactStateNode = {
+        name: w.setterName,
+        setter: w.setterName,
+        kind: 'atom',
+        isDomRef: false,
+        line: w.line,
+        initReads: [...w.initReads],
+        externalEntity: w.externalEntity,
+        library: w.library,
+    }
+    buckets.states.push(node)
+    if (key) atomByKey.set(key, node)
 }
 
 function reconcileAtomHooks(buckets: UnitBuckets): void {
@@ -1646,97 +1759,11 @@ function reconcileAtomHooks(buckets: UnitBuckets): void {
     }
 
     for (const r of buckets.pendingAtomReads) {
-        const key = r.externalEntity ? `${r.library}:${r.externalEntity}` : null
-        const existing = key ? atomByKey.get(key) : undefined
-        const matchingWrites = key ? writesByKey.get(key) : undefined
-
-        if (existing) {
-            const primaryRead = r.bindings[0]
-            if (primaryRead && existing.name === existing.setter) {
-                existing.name = primaryRead
-            }
-            else if (primaryRead && primaryRead !== existing.name) {
-                buckets.readAliases.push({ alias: primaryRead, node: existing })
-            }
-            for (let i = 1; i < r.bindings.length; i++) {
-                buckets.readAliases.push({ alias: r.bindings[i], node: existing })
-            }
-            mergeInitReads(existing.initReads, r.initReads)
-            continue
-        }
-
-        if (key && matchingWrites && matchingWrites.length > 0) {
-            const firstWrite = matchingWrites[0]
-            const primaryRead = r.bindings[0] ?? firstWrite.setterName
-            const mergedInitReads = [...r.initReads]
-            mergeInitReads(mergedInitReads, firstWrite.initReads)
-            const node: ReactStateNode = {
-                name: primaryRead,
-                setter: firstWrite.setterName,
-                kind: 'atom',
-                isDomRef: false,
-                line: Math.min(r.line, firstWrite.line),
-                initReads: mergedInitReads,
-                externalEntity: r.externalEntity,
-                library: r.library,
-            }
-            buckets.states.push(node)
-            atomByKey.set(key, node)
-            for (let i = 1; i < r.bindings.length; i++) {
-                buckets.readAliases.push({ alias: r.bindings[i], node })
-            }
-            continue
-        }
-
-        buckets.subscriptions.push({
-            hookName: r.hookName,
-            binding: r.bindings.join(', ') || r.hookName,
-            bindingNames: r.bindings,
-            argCount: r.init.arguments.length,
-            hasSelector: true,
-            hasInlineSelector: false,
-            isIdentitySelector: false,
-            selectorFreshKind: 'none',
-            usesExternalShallow: false,
-            selectedFields: [],
-            line: r.line,
-            externalEntity: r.externalEntity,
-            library: r.library,
-        })
-        buckets.rawBehaviors.push({
-            kind: 'hook',
-            name: r.bindings[0] ? `${r.bindings[0]}(${r.hookName})` : `${r.hookName}@${r.line}`,
-            line: r.line,
-            endLine: r.endLine,
-            node: r.init,
-            bindingNames: r.bindings,
-            deps: null,
-            isEffectCallback: false,
-            isCleanupOnly: false,
-        })
+        reconcilePendingAtomRead(r, atomByKey, writesByKey, buckets)
     }
 
     for (const w of buckets.pendingAtomWrites) {
-        const key = w.externalEntity ? `${w.library}:${w.externalEntity}` : null
-        const existing = key ? atomByKey.get(key) : undefined
-        if (existing) {
-            if (!existing.setter) existing.setter = w.setterName
-            else if (existing.setter !== w.setterName) buckets.extraSetters.push({ setter: w.setterName, node: existing })
-            mergeInitReads(existing.initReads, w.initReads)
-            continue
-        }
-        const node: ReactStateNode = {
-            name: w.setterName,
-            setter: w.setterName,
-            kind: 'atom',
-            isDomRef: false,
-            line: w.line,
-            initReads: [...w.initReads],
-            externalEntity: w.externalEntity,
-            library: w.library,
-        }
-        buckets.states.push(node)
-        if (key) atomByKey.set(key, node)
+        reconcilePendingAtomWrite(w, atomByKey, buckets)
     }
 }
 
@@ -1800,7 +1827,7 @@ function analyzeReactUnit(
     sf: ts.SourceFile,
 ): ReactUnitFacts | null {
     if (!fn.body) return null
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+    const lineOf = (pos: number) => lineOfPos(sf, pos)
     if (!ts.isBlock(fn.body)) {
         if (kind !== 'component') return null
         const info = collectJsxRenderInfo(fn.body, new Map(), new Set(), lineOf)
@@ -1987,13 +2014,17 @@ function classifyReactTopLevel(
     return null
 }
 
-export function extractReactGraphFileFacts(rel: string, sf: ts.SourceFile): ReactGraphFileFacts {
+export function extractReactGraphFileFacts(
+    rel: string,
+    sf: ts.SourceFile,
+    facts?: SemanticFacts,
+): ReactGraphFileFacts {
     const isJsx = rel.endsWith('.tsx') || rel.endsWith('.jsx')
     const isTs = rel.endsWith('.ts') || rel.endsWith('.mts') || rel.endsWith('.cts')
     if (!isJsx && !isTs) return { units: [], storeHooks: [] }
 
     const footerExports = collectFooterExports(sf)
-    const extImports = extractExternalHookImports(sf)
+    const extImports = extractExternalHookImports(rel, sf, facts)
     const units: ReactUnitFacts[] = []
 
     const pushIfUnit = (name: string, fn: ts.FunctionLikeDeclarationBase, hasExport: boolean, memoKind: ReactMemoKind) => {
@@ -2004,8 +2035,7 @@ export function extractReactGraphFileFacts(rel: string, sf: ts.SourceFile): Reac
     }
 
     for (const stmt of sf.statements) {
-        const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined
-        const hasExport = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
+        const hasExport = hasExportModifier(stmt)
         if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
             pushIfUnit(stmt.name.text, stmt, hasExport, 'none')
         }

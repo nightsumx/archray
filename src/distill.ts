@@ -230,10 +230,30 @@ function collectTestsForFiles(
     return out
 }
 
-export function detectKillSignals(
-    report: ArchReport,
-    testPortability: TestPortabilityReport,
-): KillSignalEntry[] {
+interface KillSignalIndexes {
+    fileDebt: Map<string, number>
+    fileGlue: Map<string, number>
+    portabilityByFile: Map<string, TestPortabilityEntry>
+}
+
+interface ModuleKillMetrics {
+    fileCount: number
+    affectedFiles: number
+    spreadRatio: number
+    debtCount: number
+    debtPerFile: number
+    hotFunctionCount: number
+    maxCognitive: number
+    externalCoChanges: number
+    glueSignals: number
+    totalCommits12m: number
+    seedTestCount: number
+    mixedTestCount: number
+    whiteBoxTestCount: number
+    untestedHotCount: number
+}
+
+function groupFilesByModule(report: ArchReport): Map<string, string[]> {
     const byModule = new Map<string, string[]>()
     for (const f of report.graph.files) {
         const mod = report.config.classifyFile(f).module
@@ -244,11 +264,10 @@ export function detectKillSignals(
         }
         list.push(f)
     }
+    return byModule
+}
 
-    const portabilityByFile = new Map<string, TestPortabilityEntry>()
-    for (const e of testPortability.entries) portabilityByFile.set(e.file, e)
-
-    // Pre-index file-level debt counters
+function indexFileDebt(report: ArchReport): Map<string, number> {
     const fileDebt = new Map<string, number>()
     const addDebt = (f: string, n: number = 1) => fileDebt.set(f, (fileDebt.get(f) ?? 0) + n)
 
@@ -265,10 +284,13 @@ export function detectKillSignals(
     for (const se of report.splitExports) addDebt(se.file)
     for (const fo of report.fanOut) addDebt(fo.file)
     for (const hf of report.hotFunctions) addDebt(hf.file)
+    return fileDebt
+}
 
-    // Pre-index glue signals per file
+function indexFileGlue(report: ArchReport): Map<string, number> {
     const fileGlue = new Map<string, number>()
     const addGlue = (f: string, n: number = 1) => fileGlue.set(f, (fileGlue.get(f) ?? 0) + n)
+
     for (const tw of report.reactHealth.thinWrappers) addGlue(tw.file)
     for (const pd of report.reactHealth.propDrilling) {
         for (const step of pd.hops) addGlue(step.file)
@@ -279,143 +301,183 @@ export function detectKillSignals(
         const seen = new Set(g.instances.map(i => i.file))
         for (const f of seen) addGlue(f)
     }
+    return fileGlue
+}
+
+function collectModuleKillMetrics(
+    files: readonly string[],
+    dirPath: string,
+    report: ArchReport,
+    indexes: KillSignalIndexes,
+): ModuleKillMetrics {
+    const fileSet = new Set(files)
+    let debtCount = 0
+    let affectedFiles = 0
+    let glueSignals = 0
+    let totalCommits12m = 0
+
+    for (const f of files) {
+        const d = indexes.fileDebt.get(f) ?? 0
+        if (d > 0) {
+            debtCount += d
+            affectedFiles++
+        }
+        glueSignals += indexes.fileGlue.get(f) ?? 0
+        totalCommits12m += report.git.hotspots.get(f)?.commits ?? 0
+    }
+
+    // Shallow directory matches inside this module
+    for (const sd of report.shallowDirs) {
+        if (sd.dir === dirPath || sd.dir.startsWith(`${dirPath}/`)) {
+            glueSignals += 2
+        }
+    }
+
+    let hotFunctionCount = 0
+    let maxCognitive = 0
+    for (const hf of report.hotFunctions) {
+        if (!fileSet.has(hf.file)) continue
+        hotFunctionCount++
+        if (hf.cognitive > maxCognitive) maxCognitive = hf.cognitive
+    }
+
+    let externalCoChanges = 0
+    for (const pair of report.git.hiddenCoChanges) {
+        if (fileSet.has(pair.fileA) !== fileSet.has(pair.fileB)) externalCoChanges++
+    }
+
+    const tests = collectTestsForFiles(fileSet, report, indexes.portabilityByFile)
+    let seedTestCount = 0
+    let mixedTestCount = 0
+    let whiteBoxTestCount = 0
+    for (const t of tests) {
+        if (t.classification === 'seed') seedTestCount++
+        else if (t.classification === 'mixed') mixedTestCount++
+        else whiteBoxTestCount++
+    }
+
+    const untestedHotCount = report.untestedHotspots.filter(u => fileSet.has(u.file)).length
+    const debtPerFile = Math.round((debtCount / files.length) * 100) / 100
+    const spreadRatio = Math.round((affectedFiles / files.length) * 100) / 100
+
+    return {
+        fileCount: files.length,
+        affectedFiles,
+        spreadRatio,
+        debtCount,
+        debtPerFile,
+        hotFunctionCount,
+        maxCognitive,
+        externalCoChanges,
+        glueSignals,
+        totalCommits12m,
+        seedTestCount,
+        mixedTestCount,
+        whiteBoxTestCount,
+        untestedHotCount,
+    }
+}
+
+function evaluateKillTriggers(m: ModuleKillMetrics): { triggerCount: number, reasons: string[] } {
+    // Check objective multi-dimensional triggers from death-iteration criteria
+    let triggerCount = 0
+    const reasons: string[] = []
+    if (m.debtCount >= 6 && m.debtPerFile >= 0.6) {
+        triggerCount++
+        reasons.push(`debt=${m.debtCount} (${m.debtPerFile}/file across ${m.affectedFiles}/${m.fileCount} files)`)
+    }
+    else if (m.debtCount > 0) {
+        reasons.push(`debt=${m.debtCount} (${m.affectedFiles}/${m.fileCount} files)`)
+    }
+    if (m.externalCoChanges >= 3) {
+        triggerCount++
+        reasons.push(`${m.externalCoChanges} external hidden co-change(s)`)
+    }
+    else if (m.externalCoChanges > 0) {
+        reasons.push(`${m.externalCoChanges} external co-change(s)`)
+    }
+    if (m.glueSignals >= 4) {
+        triggerCount++
+        reasons.push(`${m.glueSignals} glue/clone/indirection signal(s)`)
+    }
+    else if (m.glueSignals > 0) {
+        reasons.push(`${m.glueSignals} glue/clone signal(s)`)
+    }
+    if (m.spreadRatio >= 0.4 && m.totalCommits12m >= 15) {
+        triggerCount++
+        reasons.push(`spread=${Math.round(m.spreadRatio * 100)}% with ${m.totalCommits12m} commits/12m`)
+    }
+    else if (m.totalCommits12m > 0) {
+        reasons.push(`${m.totalCommits12m} commits/12m`)
+    }
+    return { triggerCount, reasons }
+}
+
+function classifyModuleKillSignal(
+    mod: string,
+    dirPath: string,
+    m: ModuleKillMetrics,
+    gitAvailable: boolean,
+): KillSignalEntry | null {
+    const { triggerCount, reasons } = evaluateKillTriggers(m)
+
+    let signal: KillSignalKind | null = null
+    if (m.fileCount >= 3 && triggerCount >= 2 && (m.totalCommits12m >= 10 || !gitAvailable)) {
+        signal = 'rewrite-candidate'
+    }
+    else if (m.debtCount >= 3 && (m.affectedFiles <= 2 || m.spreadRatio < 0.35)) {
+        signal = 'local-replace'
+    }
+    else if (m.debtCount >= 2 || m.externalCoChanges >= 2 || m.glueSignals >= 4) {
+        signal = 'watch'
+    }
+    if (!signal) return null
+
+    let readiness: KillReadiness = 'ready'
+    if (m.seedTestCount === 0 || (m.untestedHotCount >= 3 && m.seedTestCount < 2)) {
+        readiness = 'needs-seed-tests'
+    }
+    else if (m.whiteBoxTestCount > m.seedTestCount) {
+        readiness = 'high-coupling-tests'
+    }
+
+    const churnWeight = 1 + Math.log1p(m.totalCommits12m) * 0.5
+    const entropyScore = Math.round(
+        ((m.debtCount * 2 + m.externalCoChanges * 3 + m.glueSignals * 1.5 + m.hotFunctionCount * 2) * churnWeight) * 10,
+    ) / 10
+
+    return {
+        module: mod,
+        dirPath,
+        ...m,
+        entropyScore,
+        signal,
+        readiness,
+        reasons,
+    }
+}
+
+export function detectKillSignals(
+    report: ArchReport,
+    testPortability: TestPortabilityReport,
+): KillSignalEntry[] {
+    const byModule = groupFilesByModule(report)
+    const portabilityByFile = new Map<string, TestPortabilityEntry>()
+    for (const e of testPortability.entries) portabilityByFile.set(e.file, e)
+
+    const indexes: KillSignalIndexes = {
+        fileDebt: indexFileDebt(report),
+        fileGlue: indexFileGlue(report),
+        portabilityByFile,
+    }
 
     const entries: KillSignalEntry[] = []
-
     for (const [mod, files] of byModule) {
         if (files.length < 2) continue
-        const fileSet = new Set(files)
         const dirPath = resolveModuleDirPath(mod, files, report.config.resolveModuleDir)
-
-        let debtCount = 0
-        let affectedFiles = 0
-        let glueSignals = 0
-        let totalCommits12m = 0
-        for (const f of files) {
-            const d = fileDebt.get(f) ?? 0
-            if (d > 0) {
-                debtCount += d
-                affectedFiles++
-            }
-            glueSignals += fileGlue.get(f) ?? 0
-            totalCommits12m += report.git.hotspots.get(f)?.commits ?? 0
-        }
-
-        // Shallow directory matches inside this module
-        for (const sd of report.shallowDirs) {
-            if (sd.dir === dirPath || sd.dir.startsWith(`${dirPath}/`)) {
-                glueSignals += 2
-            }
-        }
-
-        let hotFunctionCount = 0
-        let maxCognitive = 0
-        for (const hf of report.hotFunctions) {
-            if (!fileSet.has(hf.file)) continue
-            hotFunctionCount++
-            if (hf.cognitive > maxCognitive) maxCognitive = hf.cognitive
-        }
-
-        let externalCoChanges = 0
-        for (const pair of report.git.hiddenCoChanges) {
-            const aIn = fileSet.has(pair.fileA)
-            const bIn = fileSet.has(pair.fileB)
-            if (aIn !== bIn) externalCoChanges++
-        }
-
-        const tests = collectTestsForFiles(fileSet, report, portabilityByFile)
-        let seedTestCount = 0
-        let mixedTestCount = 0
-        let whiteBoxTestCount = 0
-        for (const t of tests) {
-            if (t.classification === 'seed') seedTestCount++
-            else if (t.classification === 'mixed') mixedTestCount++
-            else whiteBoxTestCount++
-        }
-
-        const untestedHotCount = report.untestedHotspots.filter(u => fileSet.has(u.file)).length
-        const debtPerFile = Math.round((debtCount / files.length) * 100) / 100
-        const spreadRatio = Math.round((affectedFiles / files.length) * 100) / 100
-
-        // Check objective multi-dimensional triggers from death-iteration criteria
-        let triggerCount = 0
-        const reasons: string[] = []
-        if (debtCount >= 6 && debtPerFile >= 0.6) {
-            triggerCount++
-            reasons.push(`debt=${debtCount} (${debtPerFile}/file across ${affectedFiles}/${files.length} files)`)
-        }
-        else if (debtCount > 0) {
-            reasons.push(`debt=${debtCount} (${affectedFiles}/${files.length} files)`)
-        }
-        if (externalCoChanges >= 3) {
-            triggerCount++
-            reasons.push(`${externalCoChanges} external hidden co-change(s)`)
-        }
-        else if (externalCoChanges > 0) {
-            reasons.push(`${externalCoChanges} external co-change(s)`)
-        }
-        if (glueSignals >= 4) {
-            triggerCount++
-            reasons.push(`${glueSignals} glue/clone/indirection signal(s)`)
-        }
-        else if (glueSignals > 0) {
-            reasons.push(`${glueSignals} glue/clone signal(s)`)
-        }
-        if (spreadRatio >= 0.4 && totalCommits12m >= 15) {
-            triggerCount++
-            reasons.push(`spread=${Math.round(spreadRatio * 100)}% with ${totalCommits12m} commits/12m`)
-        }
-        else if (totalCommits12m > 0) {
-            reasons.push(`${totalCommits12m} commits/12m`)
-        }
-
-        let signal: KillSignalKind | null = null
-        if (files.length >= 3 && triggerCount >= 2 && (totalCommits12m >= 10 || !report.git.available)) {
-            signal = 'rewrite-candidate'
-        }
-        else if (debtCount >= 3 && (affectedFiles <= 2 || spreadRatio < 0.35)) {
-            signal = 'local-replace'
-        }
-        else if (debtCount >= 2 || externalCoChanges >= 2 || glueSignals >= 4) {
-            signal = 'watch'
-        }
-        if (!signal) continue
-
-        let readiness: KillReadiness = 'ready'
-        if (seedTestCount === 0 || (untestedHotCount >= 3 && seedTestCount < 2)) {
-            readiness = 'needs-seed-tests'
-        }
-        else if (whiteBoxTestCount > seedTestCount) {
-            readiness = 'high-coupling-tests'
-        }
-
-        const churnWeight = 1 + Math.log1p(totalCommits12m) * 0.5
-        const entropyScore = Math.round(
-            ((debtCount * 2 + externalCoChanges * 3 + glueSignals * 1.5 + hotFunctionCount * 2) * churnWeight) * 10,
-        ) / 10
-
-        entries.push({
-            module: mod,
-            dirPath,
-            fileCount: files.length,
-            affectedFiles,
-            spreadRatio,
-            debtCount,
-            debtPerFile,
-            hotFunctionCount,
-            maxCognitive,
-            externalCoChanges,
-            glueSignals,
-            totalCommits12m,
-            seedTestCount,
-            mixedTestCount,
-            whiteBoxTestCount,
-            untestedHotCount,
-            entropyScore,
-            signal,
-            readiness,
-            reasons,
-        })
+        const metrics = collectModuleKillMetrics(files, dirPath, report, indexes)
+        const entry = classifyModuleKillSignal(mod, dirPath, metrics, report.git.available)
+        if (entry) entries.push(entry)
     }
 
     const SIGNAL_RANK: Record<KillSignalKind, number> = {
@@ -438,166 +500,218 @@ function truncateText(s: string, maxLen: number): string {
     return s.length <= maxLen ? s : `${s.slice(0, maxLen - 3)}...`
 }
 
-function extractDeclarationSignature(sf: ts.SourceFile, node: ts.Node): string {
-    const textOf = (n: ts.Node) => collapseWhitespace(n.getText(sf))
+type ExportSigEntry = { kind: string, line: number, signature: string }
 
-    if (ts.isFunctionDeclaration(node)) {
-        const isAsync = node.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ? 'async ' : ''
-        const name = node.name?.text ?? 'default'
-        const tp = node.typeParameters ? `<${node.typeParameters.map(textOf).join(', ')}>` : ''
-        const params = node.parameters.map(textOf).join(', ')
-        const ret = node.type ? `: ${textOf(node.type)}` : ''
-        return truncateText(`${isAsync}function ${name}${tp}(${params})${ret}`, 220)
-    }
-
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-        const name = node.name.text
-        if (node.type) {
-            return truncateText(`const ${name}: ${textOf(node.type)}`, 220)
-        }
-        const init = node.initializer
-        if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
-            const isAsync = init.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ? 'async ' : ''
-            const tp = init.typeParameters ? `<${init.typeParameters.map(textOf).join(', ')}>` : ''
-            const params = init.parameters.map(textOf).join(', ')
-            const ret = init.type ? `: ${textOf(init.type)}` : ''
-            return truncateText(`const ${name} = ${isAsync}${tp}(${params})${ret} => ...`, 220)
-        }
-        return truncateText(`const ${name} = ${init ? textOf(init) : 'unknown'}`, 160)
-    }
-
-    if (ts.isClassDeclaration(node)) {
-        const name = node.name?.text ?? 'default'
-        const tp = node.typeParameters ? `<${node.typeParameters.map(textOf).join(', ')}>` : ''
-        const members: string[] = []
-        for (const m of node.members) {
-            const mods = ts.canHaveModifiers(m) ? ts.getModifiers(m) : undefined
-            const isPriv = mods?.some(
-                mod => mod.kind === ts.SyntaxKind.PrivateKeyword || mod.kind === ts.SyntaxKind.ProtectedKeyword,
-            )
-            if (isPriv) continue
-            if (ts.isConstructorDeclaration(m)) {
-                members.push(`constructor(${m.parameters.map(textOf).join(', ')})`)
-            }
-            else if (ts.isMethodDeclaration(m) && m.name) {
-                const isAsync = m.modifiers?.some(mod => mod.kind === ts.SyntaxKind.AsyncKeyword) ? 'async ' : ''
-                const ret = m.type ? `: ${textOf(m.type)}` : ''
-                members.push(`${isAsync}${textOf(m.name)}(${m.parameters.map(textOf).join(', ')})${ret}`)
-            }
-            else if (ts.isGetAccessorDeclaration(m) && m.name) {
-                const ret = m.type ? `: ${textOf(m.type)}` : ''
-                members.push(`get ${textOf(m.name)}()${ret}`)
-            }
-            else if (ts.isPropertyDeclaration(m) && m.name && m.type) {
-                members.push(`${textOf(m.name)}: ${textOf(m.type)}`)
-            }
-        }
-        const shown = members.slice(0, 8).join('; ')
-        const more = members.length > 8 ? `; /* +${members.length - 8} members */` : ''
-        return truncateText(`class ${name}${tp} { ${shown}${more} }`, 260)
-    }
-
-    if (ts.isInterfaceDeclaration(node)) {
-        const name = node.name.text
-        const tp = node.typeParameters ? `<${node.typeParameters.map(textOf).join(', ')}>` : ''
-        const members = node.members.slice(0, 8).map(textOf).join('; ')
-        const more = node.members.length > 8 ? `; /* +${node.members.length - 8} fields */` : ''
-        return truncateText(`interface ${name}${tp} { ${members}${more} }`, 260)
-    }
-
-    if (ts.isTypeAliasDeclaration(node)) {
-        const name = node.name.text
-        const tp = node.typeParameters ? `<${node.typeParameters.map(textOf).join(', ')}>` : ''
-        return truncateText(`type ${name}${tp} = ${textOf(node.type)}`, 240)
-    }
-
-    if (ts.isEnumDeclaration(node)) {
-        const name = node.name.text
-        const members = node.members.slice(0, 8).map(m => textOf(m.name)).join(', ')
-        const more = node.members.length > 8 ? `, +${node.members.length - 8}` : ''
-        return truncateText(`enum ${name} { ${members}${more} }`, 200)
-    }
-
-    return truncateText(textOf(node), 180)
+function nodeText(sf: ts.SourceFile, node: ts.Node): string {
+    return collapseWhitespace(node.getText(sf))
 }
 
-export function extractExportSignaturesFromSource(rel: string, text: string): Map<string, { kind: string, line: number, signature: string }> {
+function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
+    return ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some(m => m.kind === kind) ?? false)
+}
+
+function formatTypeParams(sf: ts.SourceFile, typeParameters?: ts.NodeArray<ts.TypeParameterDeclaration>): string {
+    return typeParameters ? `<${typeParameters.map(t => nodeText(sf, t)).join(', ')}>` : ''
+}
+
+function formatParamList(sf: ts.SourceFile, parameters: ts.NodeArray<ts.ParameterDeclaration>): string {
+    return parameters.map(p => nodeText(sf, p)).join(', ')
+}
+
+function formatFunctionDeclSignature(sf: ts.SourceFile, node: ts.FunctionDeclaration): string {
+    const isAsync = hasModifier(node, ts.SyntaxKind.AsyncKeyword) ? 'async ' : ''
+    const name = node.name?.text ?? 'default'
+    const tp = formatTypeParams(sf, node.typeParameters)
+    const params = formatParamList(sf, node.parameters)
+    const ret = node.type ? `: ${nodeText(sf, node.type)}` : ''
+    return truncateText(`${isAsync}function ${name}${tp}(${params})${ret}`, 220)
+}
+
+function formatVariableDeclSignature(sf: ts.SourceFile, node: ts.VariableDeclaration, name: string): string {
+    if (node.type) {
+        return truncateText(`const ${name}: ${nodeText(sf, node.type)}`, 220)
+    }
+    const init = node.initializer
+    if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+        const isAsync = hasModifier(init, ts.SyntaxKind.AsyncKeyword) ? 'async ' : ''
+        const tp = formatTypeParams(sf, init.typeParameters)
+        const params = formatParamList(sf, init.parameters)
+        const ret = init.type ? `: ${nodeText(sf, init.type)}` : ''
+        return truncateText(`const ${name} = ${isAsync}${tp}(${params})${ret} => ...`, 220)
+    }
+    return truncateText(`const ${name} = ${init ? nodeText(sf, init) : 'unknown'}`, 160)
+}
+
+function formatPublicClassMember(sf: ts.SourceFile, m: ts.ClassElement): string | null {
+    if (hasModifier(m, ts.SyntaxKind.PrivateKeyword) || hasModifier(m, ts.SyntaxKind.ProtectedKeyword)) {
+        return null
+    }
+    if (ts.isConstructorDeclaration(m)) {
+        return `constructor(${formatParamList(sf, m.parameters)})`
+    }
+    if (ts.isMethodDeclaration(m) && m.name) {
+        const isAsync = hasModifier(m, ts.SyntaxKind.AsyncKeyword) ? 'async ' : ''
+        const ret = m.type ? `: ${nodeText(sf, m.type)}` : ''
+        return `${isAsync}${nodeText(sf, m.name)}(${formatParamList(sf, m.parameters)})${ret}`
+    }
+    if (ts.isGetAccessorDeclaration(m) && m.name) {
+        const ret = m.type ? `: ${nodeText(sf, m.type)}` : ''
+        return `get ${nodeText(sf, m.name)}()${ret}`
+    }
+    if (ts.isPropertyDeclaration(m) && m.name && m.type) {
+        return `${nodeText(sf, m.name)}: ${nodeText(sf, m.type)}`
+    }
+    return null
+}
+
+function formatClassDeclSignature(sf: ts.SourceFile, node: ts.ClassDeclaration): string {
+    const name = node.name?.text ?? 'default'
+    const tp = formatTypeParams(sf, node.typeParameters)
+    const members: string[] = []
+    for (const m of node.members) {
+        const formatted = formatPublicClassMember(sf, m)
+        if (formatted) members.push(formatted)
+    }
+    const shown = members.slice(0, 8).join('; ')
+    const more = members.length > 8 ? `; /* +${members.length - 8} members */` : ''
+    return truncateText(`class ${name}${tp} { ${shown}${more} }`, 260)
+}
+
+function extractDeclarationSignature(sf: ts.SourceFile, node: ts.Node): string {
+    if (ts.isFunctionDeclaration(node)) return formatFunctionDeclSignature(sf, node)
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+        return formatVariableDeclSignature(sf, node, node.name.text)
+    }
+    if (ts.isClassDeclaration(node)) return formatClassDeclSignature(sf, node)
+    if (ts.isInterfaceDeclaration(node)) {
+        const tp = formatTypeParams(sf, node.typeParameters)
+        const members = node.members.slice(0, 8).map(m => nodeText(sf, m)).join('; ')
+        const more = node.members.length > 8 ? `; /* +${node.members.length - 8} fields */` : ''
+        return truncateText(`interface ${node.name.text}${tp} { ${members}${more} }`, 260)
+    }
+    if (ts.isTypeAliasDeclaration(node)) {
+        const tp = formatTypeParams(sf, node.typeParameters)
+        return truncateText(`type ${node.name.text}${tp} = ${nodeText(sf, node.type)}`, 240)
+    }
+    if (ts.isEnumDeclaration(node)) {
+        const members = node.members.slice(0, 8).map(m => nodeText(sf, m.name)).join(', ')
+        const more = node.members.length > 8 ? `, +${node.members.length - 8}` : ''
+        return truncateText(`enum ${node.name.text} { ${members}${more} }`, 200)
+    }
+    return truncateText(nodeText(sf, node), 180)
+}
+
+function lineOfNode(sf: ts.SourceFile, node: ts.Node): number {
+    return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+}
+
+function recordNamedOrDefaultExport(
+    sf: ts.SourceFile,
+    stmt: ts.FunctionDeclaration | ts.ClassDeclaration,
+    kind: 'fn' | 'class',
+    isExp: boolean,
+    isDef: boolean,
+    localDecls: Map<string, ExportSigEntry>,
+    exported: Map<string, ExportSigEntry>,
+): void {
+    const name = isDef ? 'default' : stmt.name?.text
+    if (!name) return
+    const entry: ExportSigEntry = { kind, line: lineOfNode(sf, stmt), signature: extractDeclarationSignature(sf, stmt) }
+    if (stmt.name) localDecls.set(stmt.name.text, entry)
+    if (isExp) exported.set(name, entry)
+}
+
+function recordVariableStatementExports(
+    sf: ts.SourceFile,
+    stmt: ts.VariableStatement,
+    isExp: boolean,
+    localDecls: Map<string, ExportSigEntry>,
+    exported: Map<string, ExportSigEntry>,
+): void {
+    for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) continue
+        const isFnInit = decl.initializer && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+        const entry: ExportSigEntry = {
+            kind: isFnInit ? 'fn' : 'const',
+            line: lineOfNode(sf, decl),
+            signature: extractDeclarationSignature(sf, decl),
+        }
+        localDecls.set(decl.name.text, entry)
+        if (isExp) exported.set(decl.name.text, entry)
+    }
+}
+
+function recordExplicitExportStmt(
+    sf: ts.SourceFile,
+    stmt: ts.Statement,
+    localDecls: ReadonlyMap<string, ExportSigEntry>,
+    exported: Map<string, ExportSigEntry>,
+): void {
+    if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+            const localName = (el.propertyName ?? el.name).text
+            const expName = el.name.text
+            const found = localDecls.get(localName)
+            exported.set(expName, found ?? { kind: 'export', line: lineOfNode(sf, el), signature: `export { ${expName} }` })
+        }
+        return
+    }
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+        if (ts.isIdentifier(stmt.expression) && localDecls.has(stmt.expression.text)) {
+            exported.set('default', localDecls.get(stmt.expression.text)!)
+            return
+        }
+        exported.set('default', {
+            kind: 'default',
+            line: lineOfNode(sf, stmt),
+            signature: truncateText(`export default ${nodeText(sf, stmt.expression)}`, 180),
+        })
+    }
+}
+
+function recordTypeOrEnumDecl(
+    sf: ts.SourceFile,
+    stmt: ts.InterfaceDeclaration | ts.TypeAliasDeclaration | ts.EnumDeclaration,
+    kind: 'interface' | 'type' | 'enum',
+    isExp: boolean,
+    localDecls: Map<string, ExportSigEntry>,
+    exported: Map<string, ExportSigEntry>,
+): void {
+    const entry: ExportSigEntry = { kind, line: lineOfNode(sf, stmt), signature: extractDeclarationSignature(sf, stmt) }
+    localDecls.set(stmt.name.text, entry)
+    if (isExp) exported.set(stmt.name.text, entry)
+}
+
+export function extractExportSignaturesFromSource(rel: string, text: string): Map<string, ExportSigEntry> {
     const scriptKind = rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
     const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, scriptKind)
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
-
-    const localDecls = new Map<string, { kind: string, line: number, signature: string }>()
-    const exported = new Map<string, { kind: string, line: number, signature: string }>()
-
-    const hasExportMod = (node: ts.Node): boolean =>
-        ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword) ?? false)
-    const hasDefaultMod = (node: ts.Node): boolean =>
-        ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword) ?? false)
+    const localDecls = new Map<string, ExportSigEntry>()
+    const exported = new Map<string, ExportSigEntry>()
 
     for (const stmt of sf.statements) {
-        const isExp = hasExportMod(stmt)
-        const isDef = hasDefaultMod(stmt)
+        const isExp = hasModifier(stmt, ts.SyntaxKind.ExportKeyword)
+        const isDef = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)
 
         if (ts.isFunctionDeclaration(stmt)) {
-            const name = isDef ? 'default' : stmt.name?.text
-            if (!name) continue
-            const entry = { kind: 'fn', line: lineOf(stmt.getStart(sf)), signature: extractDeclarationSignature(sf, stmt) }
-            if (stmt.name) localDecls.set(stmt.name.text, entry)
-            if (isExp) exported.set(name, entry)
+            recordNamedOrDefaultExport(sf, stmt, 'fn', isExp, isDef, localDecls, exported)
         }
         else if (ts.isClassDeclaration(stmt)) {
-            const name = isDef ? 'default' : stmt.name?.text
-            if (!name) continue
-            const entry = { kind: 'class', line: lineOf(stmt.getStart(sf)), signature: extractDeclarationSignature(sf, stmt) }
-            if (stmt.name) localDecls.set(stmt.name.text, entry)
-            if (isExp) exported.set(name, entry)
+            recordNamedOrDefaultExport(sf, stmt, 'class', isExp, isDef, localDecls, exported)
         }
         else if (ts.isInterfaceDeclaration(stmt)) {
-            const entry = { kind: 'interface', line: lineOf(stmt.getStart(sf)), signature: extractDeclarationSignature(sf, stmt) }
-            localDecls.set(stmt.name.text, entry)
-            if (isExp) exported.set(stmt.name.text, entry)
+            recordTypeOrEnumDecl(sf, stmt, 'interface', isExp, localDecls, exported)
         }
         else if (ts.isTypeAliasDeclaration(stmt)) {
-            const entry = { kind: 'type', line: lineOf(stmt.getStart(sf)), signature: extractDeclarationSignature(sf, stmt) }
-            localDecls.set(stmt.name.text, entry)
-            if (isExp) exported.set(stmt.name.text, entry)
+            recordTypeOrEnumDecl(sf, stmt, 'type', isExp, localDecls, exported)
         }
         else if (ts.isEnumDeclaration(stmt)) {
-            const entry = { kind: 'enum', line: lineOf(stmt.getStart(sf)), signature: extractDeclarationSignature(sf, stmt) }
-            localDecls.set(stmt.name.text, entry)
-            if (isExp) exported.set(stmt.name.text, entry)
+            recordTypeOrEnumDecl(sf, stmt, 'enum', isExp, localDecls, exported)
         }
         else if (ts.isVariableStatement(stmt)) {
-            for (const decl of stmt.declarationList.declarations) {
-                if (!ts.isIdentifier(decl.name)) continue
-                const kind = decl.initializer && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
-                    ? 'fn'
-                    : 'const'
-                const entry = { kind, line: lineOf(decl.getStart(sf)), signature: extractDeclarationSignature(sf, decl) }
-                localDecls.set(decl.name.text, entry)
-                if (isExp) exported.set(decl.name.text, entry)
-            }
+            recordVariableStatementExports(sf, stmt, isExp, localDecls, exported)
         }
-        else if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
-            for (const el of stmt.exportClause.elements) {
-                const localName = (el.propertyName ?? el.name).text
-                const expName = el.name.text
-                const found = localDecls.get(localName)
-                if (found) exported.set(expName, found)
-                else exported.set(expName, { kind: 'export', line: lineOf(el.getStart(sf)), signature: `export { ${expName} }` })
-            }
-        }
-        else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-            if (ts.isIdentifier(stmt.expression) && localDecls.has(stmt.expression.text)) {
-                exported.set('default', localDecls.get(stmt.expression.text)!)
-            }
-            else {
-                exported.set('default', {
-                    kind: 'default',
-                    line: lineOf(stmt.getStart(sf)),
-                    signature: truncateText(`export default ${collapseWhitespace(stmt.expression.getText(sf))}`, 180),
-                })
-            }
+        else {
+            recordExplicitExportStmt(sf, stmt, localDecls, exported)
         }
     }
 
@@ -623,118 +737,160 @@ function firstStringArg(args: ts.NodeArray<ts.Expression>): string | undefined {
     return undefined
 }
 
-export function extractSideEffectsFromSource(rel: string, text: string): SideEffectAnchor[] {
-    const scriptKind = rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-    const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, scriptKind)
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+interface SideEffectImportSets {
+    fsAliases: Set<string>
+    fsDirectFns: Set<string>
+    cpAliases: Set<string>
+    cpDirectFns: Set<string>
+    netAliases: Set<string>
+    netDirectFns: Set<string>
+}
 
-    const fsAliases = new Set<string>()
-    const fsDirectFns = new Set<string>()
-    const cpAliases = new Set<string>()
-    const cpDirectFns = new Set<string>()
-    const netAliases = new Set<string>()
-    const netDirectFns = new Set<string>()
+const FS_MODULE_SPECS = new Set(['fs', 'node:fs', 'fs/promises', 'node:fs/promises'])
+const CP_MODULE_SPECS = new Set(['child_process', 'node:child_process'])
+const NET_MODULE_SPECS = new Set(['http', 'node:http', 'https', 'node:https', 'net', 'node:net'])
+
+function classifySideEffectModule(mod: string): 'fs' | 'cp' | 'net' | null {
+    if (FS_MODULE_SPECS.has(mod)) return 'fs'
+    if (CP_MODULE_SPECS.has(mod)) return 'cp'
+    if (NET_MODULE_SPECS.has(mod)) return 'net'
+    return null
+}
+
+function collectSideEffectImports(sf: ts.SourceFile): SideEffectImportSets {
+    const sets: SideEffectImportSets = {
+        fsAliases: new Set<string>(),
+        fsDirectFns: new Set<string>(),
+        cpAliases: new Set<string>(),
+        cpDirectFns: new Set<string>(),
+        netAliases: new Set<string>(),
+        netDirectFns: new Set<string>(),
+    }
+    const aliasBuckets = { fs: sets.fsAliases, cp: sets.cpAliases, net: sets.netAliases }
+    const directBuckets = { fs: sets.fsDirectFns, cp: sets.cpDirectFns, net: sets.netDirectFns }
 
     for (const stmt of sf.statements) {
         if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
-        const mod = stmt.moduleSpecifier.text
         const clause = stmt.importClause
         if (!clause) continue
-        const isFs = mod === 'fs' || mod === 'node:fs' || mod === 'fs/promises' || mod === 'node:fs/promises'
-        const isCp = mod === 'child_process' || mod === 'node:child_process'
-        const isNet = mod === 'http' || mod === 'node:http' || mod === 'https' || mod === 'node:https' || mod === 'net' || mod === 'node:net'
-        if (!isFs && !isCp && !isNet) continue
+        const category = classifySideEffectModule(stmt.moduleSpecifier.text)
+        if (!category) continue
 
-        if (clause.name) {
-            if (isFs) fsAliases.add(clause.name.text)
-            if (isCp) cpAliases.add(clause.name.text)
-            if (isNet) netAliases.add(clause.name.text)
-        }
+        if (clause.name) aliasBuckets[category].add(clause.name.text)
         const nb = clause.namedBindings
         if (nb && ts.isNamespaceImport(nb)) {
-            if (isFs) fsAliases.add(nb.name.text)
-            if (isCp) cpAliases.add(nb.name.text)
-            if (isNet) netAliases.add(nb.name.text)
+            aliasBuckets[category].add(nb.name.text)
         }
         else if (nb && ts.isNamedImports(nb)) {
-            for (const el of nb.elements) {
-                const local = el.name.text
-                if (isFs) fsDirectFns.add(local)
-                if (isCp) cpDirectFns.add(local)
-                if (isNet) netDirectFns.add(local)
-            }
+            for (const el of nb.elements) directBuckets[category].add(el.name.text)
         }
     }
+    return sets
+}
+
+function matchIdentifierSideEffect(
+    rel: string,
+    line: number,
+    name: string,
+    args: ts.NodeArray<ts.Expression>,
+    imports: SideEffectImportSets,
+): SideEffectAnchor | null {
+    if (imports.fsDirectFns.has(name) && FS_IO_METHODS.has(name)) {
+        return { kind: 'fs', file: rel, line, api: name, detail: firstStringArg(args) }
+    }
+    if (imports.cpDirectFns.has(name) && CHILD_PROC_METHODS.has(name)) {
+        return { kind: 'process', file: rel, line, api: name, detail: firstStringArg(args) }
+    }
+    if (imports.netDirectFns.has(name) && NET_METHODS.has(name)) {
+        return { kind: 'network', file: rel, line, api: name, detail: firstStringArg(args) }
+    }
+    if (name === 'fetch') {
+        return { kind: 'network', file: rel, line, api: 'fetch', detail: firstStringArg(args) }
+    }
+    return null
+}
+
+function isIpcTarget(baseObj: string, targetText: string): boolean {
+    return baseObj === 'ipcMain'
+        || baseObj === 'ipcRenderer'
+        || targetText.endsWith('webContents')
+        || targetText.endsWith('.ipc')
+}
+
+function matchPropertySideEffect(
+    sf: ts.SourceFile,
+    rel: string,
+    line: number,
+    expr: ts.PropertyAccessExpression,
+    args: ts.NodeArray<ts.Expression>,
+    imports: SideEffectImportSets,
+): SideEffectAnchor | null {
+    const method = expr.name.text
+    const targetText = expr.expression.getText(sf)
+    const baseObj = ts.isIdentifier(expr.expression) ? expr.expression.text : ''
+
+    if ((imports.fsAliases.has(baseObj) || targetText.endsWith('.promises')) && FS_IO_METHODS.has(method)) {
+        return { kind: 'fs', file: rel, line, api: `${targetText}.${method}`, detail: firstStringArg(args) }
+    }
+    if (imports.cpAliases.has(baseObj) && CHILD_PROC_METHODS.has(method)) {
+        return { kind: 'process', file: rel, line, api: `${baseObj}.${method}`, detail: firstStringArg(args) }
+    }
+    if (imports.netAliases.has(baseObj) && NET_METHODS.has(method)) {
+        return { kind: 'network', file: rel, line, api: `${baseObj}.${method}`, detail: firstStringArg(args) }
+    }
+    if (IPC_METHODS.has(method) && isIpcTarget(baseObj, targetText)) {
+        return { kind: 'ipc', file: rel, line, api: `${targetText}.${method}`, detail: firstStringArg(args) }
+    }
+    if (STORAGE_OBJECTS.has(baseObj)) {
+        return { kind: 'storage', file: rel, line, api: `${baseObj}.${method}`, detail: firstStringArg(args) }
+    }
+    return null
+}
+
+function inspectNodeSideEffect(
+    sf: ts.SourceFile,
+    rel: string,
+    node: ts.Node,
+    imports: SideEffectImportSets,
+): SideEffectAnchor | null {
+    if (ts.isCallExpression(node)) {
+        const expr = node.expression
+        const line = lineOfNode(sf, node)
+        if (ts.isIdentifier(expr)) {
+            return matchIdentifierSideEffect(rel, line, expr.text, node.arguments, imports)
+        }
+        if (ts.isPropertyAccessExpression(expr)) {
+            return matchPropertySideEffect(sf, rel, line, expr, node.arguments, imports)
+        }
+        return null
+    }
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'WebSocket') {
+        return {
+            kind: 'network',
+            file: rel,
+            line: lineOfNode(sf, node),
+            api: 'new WebSocket',
+            detail: node.arguments ? firstStringArg(node.arguments) : undefined,
+        }
+    }
+    return null
+}
+
+export function extractSideEffectsFromSource(rel: string, text: string): SideEffectAnchor[] {
+    const scriptKind = rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+    const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, scriptKind)
+    const imports = collectSideEffectImports(sf)
 
     const anchors: SideEffectAnchor[] = []
     const seen = new Set<string>()
-    const push = (a: SideEffectAnchor) => {
-        const key = `${a.kind}|${a.file}|${a.line}|${a.api}`
-        if (seen.has(key)) return
-        seen.add(key)
-        anchors.push(a)
-    }
-
     const walk = (node: ts.Node) => {
-        if (ts.isCallExpression(node)) {
-            const expr = node.expression
-            const line = lineOf(node.getStart(sf))
-            if (ts.isIdentifier(expr)) {
-                const name = expr.text
-                if (fsDirectFns.has(name) && FS_IO_METHODS.has(name)) {
-                    push({ kind: 'fs', file: rel, line, api: name, detail: firstStringArg(node.arguments) })
-                }
-                else if (cpDirectFns.has(name) && CHILD_PROC_METHODS.has(name)) {
-                    push({ kind: 'process', file: rel, line, api: name, detail: firstStringArg(node.arguments) })
-                }
-                else if (netDirectFns.has(name) && NET_METHODS.has(name)) {
-                    push({ kind: 'network', file: rel, line, api: name, detail: firstStringArg(node.arguments) })
-                }
-                else if (name === 'fetch') {
-                    push({ kind: 'network', file: rel, line, api: 'fetch', detail: firstStringArg(node.arguments) })
-                }
+        const anchor = inspectNodeSideEffect(sf, rel, node, imports)
+        if (anchor) {
+            const key = `${anchor.kind}|${anchor.file}|${anchor.line}|${anchor.api}`
+            if (!seen.has(key)) {
+                seen.add(key)
+                anchors.push(anchor)
             }
-            else if (ts.isPropertyAccessExpression(expr)) {
-                const method = expr.name.text
-                const targetText = expr.expression.getText(sf)
-                const baseObj = ts.isIdentifier(expr.expression) ? expr.expression.text : ''
-
-                if (
-                    (fsAliases.has(baseObj) || targetText.endsWith('.promises'))
-                    && FS_IO_METHODS.has(method)
-                ) {
-                    push({ kind: 'fs', file: rel, line, api: `${targetText}.${method}`, detail: firstStringArg(node.arguments) })
-                }
-                else if (cpAliases.has(baseObj) && CHILD_PROC_METHODS.has(method)) {
-                    push({ kind: 'process', file: rel, line, api: `${baseObj}.${method}`, detail: firstStringArg(node.arguments) })
-                }
-                else if (netAliases.has(baseObj) && NET_METHODS.has(method)) {
-                    push({ kind: 'network', file: rel, line, api: `${baseObj}.${method}`, detail: firstStringArg(node.arguments) })
-                }
-                else if (
-                    IPC_METHODS.has(method)
-                    && (
-                        baseObj === 'ipcMain'
-                        || baseObj === 'ipcRenderer'
-                        || targetText.endsWith('webContents')
-                        || targetText.endsWith('.ipc')
-                    )
-                ) {
-                    push({ kind: 'ipc', file: rel, line, api: `${targetText}.${method}`, detail: firstStringArg(node.arguments) })
-                }
-                else if (STORAGE_OBJECTS.has(baseObj)) {
-                    push({ kind: 'storage', file: rel, line, api: `${baseObj}.${method}`, detail: firstStringArg(node.arguments) })
-                }
-            }
-        }
-        else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'WebSocket') {
-            push({
-                kind: 'network',
-                file: rel,
-                line: lineOf(node.getStart(sf)),
-                api: 'new WebSocket',
-                detail: node.arguments ? firstStringArg(node.arguments) : undefined,
-            })
         }
         ts.forEachChild(node, walk)
     }
@@ -771,38 +927,50 @@ function collectFixCommits(root: string, scopePath: string): { commits: FixCommi
     }
 }
 
-export function distillModule(
+function addToStringSetMap(map: Map<string, Set<string>>, key: string, value: string): void {
+    let set = map.get(key)
+    if (!set) {
+        set = new Set<string>()
+        map.set(key, set)
+    }
+    set.add(value)
+}
+
+function readSourceText(root: string, rel: string, provided?: ReadonlyMap<string, string>): string | undefined {
+    const existing = provided?.get(rel)
+    if (existing !== undefined) return existing
+    try {
+        return fs.readFileSync(path.join(root, rel), 'utf8')
+    }
+    catch {
+        return undefined
+    }
+}
+
+function loadScopeSources(
     root: string,
-    report: ArchReport,
-    scope: ResolvedScope,
-    testPortability: TestPortabilityReport,
-    opts: { sources?: ReadonlyMap<string, string>, includeGitLog?: boolean } = {},
-): ModuleGenePackage {
-    const scopeFiles = scope.files
+    scopeFiles: ReadonlySet<string>,
+    provided?: ReadonlyMap<string, string>,
+): { sources: Map<string, string>, totalLines: number } {
     const sources = new Map<string, string>()
     let totalLines = 0
-
     for (const rel of scopeFiles) {
-        let text = opts.sources?.get(rel)
-        if (text === undefined) {
-            try {
-                text = fs.readFileSync(path.join(root, rel), 'utf8')
-            }
-            catch {
-                continue
-            }
-        }
+        const text = readSourceText(root, rel, provided)
+        if (text === undefined) continue
         sources.set(rel, text)
         totalLines += text.split('\n').length
     }
+    return { sources, totalLines }
+}
 
-    // 1. Collect all exports in scope and find which ones are imported by files OUTSIDE scope
-    const signaturesByFile = new Map<string, Map<string, { kind: string, line: number, signature: string }>>()
-    for (const [rel, text] of sources) {
-        signaturesByFile.set(rel, extractExportSignaturesFromSource(rel, text))
-    }
-
-    // Map (targetFile::symbol) -> external caller files
+function indexScopeImportCallers(
+    report: ArchReport,
+    scopeFiles: ReadonlySet<string>,
+): {
+    externalCallersByExport: Map<string, Set<string>>
+    internalCallersByExport: Map<string, Set<string>>
+    wildcardImportedFiles: Set<string>
+} {
     const externalCallersByExport = new Map<string, Set<string>>()
     const internalCallersByExport = new Map<string, Set<string>>()
     const wildcardImportedFiles = new Set<string>()
@@ -816,18 +984,55 @@ export function distillModule(
                     if (isExternalCaller) wildcardImportedFiles.add(toFile)
                     continue
                 }
-                const key = `${toFile}::${sym}`
                 const bucket = isExternalCaller ? externalCallersByExport : internalCallersByExport
-                let set = bucket.get(key)
-                if (!set) {
-                    set = new Set<string>()
-                    bucket.set(key, set)
-                }
-                set.add(fromFile)
+                addToStringSetMap(bucket, `${toFile}::${sym}`, fromFile)
             }
         }
     }
+    return { externalCallersByExport, internalCallersByExport, wildcardImportedFiles }
+}
 
+function recordExternalFileTypeImports(
+    extFile: string,
+    extText: string,
+    scopeFiles: ReadonlySet<string>,
+    resolveScopeEdge: (fromRel: string, spec: string) => string | null,
+    externalCallersByExport: Map<string, Set<string>>,
+    wildcardImportedFiles: Set<string>,
+): void {
+    const sf = ts.createSourceFile(extFile, extText, ts.ScriptTarget.Latest, false)
+    for (const stmt of sf.statements) {
+        if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
+        const target = resolveScopeEdge(extFile, stmt.moduleSpecifier.text)
+        if (!target || !scopeFiles.has(target)) continue
+        const clause = stmt.importClause
+        if (!clause) continue
+
+        if (clause.isTypeOnly && clause.name) {
+            addToStringSetMap(externalCallersByExport, `${target}::default`, extFile)
+        }
+        const nb = clause.namedBindings
+        if (nb && ts.isNamedImports(nb)) {
+            for (const el of nb.elements) {
+                if (clause.isTypeOnly || el.isTypeOnly) {
+                    addToStringSetMap(externalCallersByExport, `${target}::${(el.propertyName ?? el.name).text}`, extFile)
+                }
+            }
+        }
+        else if (nb && ts.isNamespaceImport(nb) && clause.isTypeOnly) {
+            wildcardImportedFiles.add(target)
+        }
+    }
+}
+
+function recordExternalTypeImports(
+    root: string,
+    report: ArchReport,
+    scopeFiles: ReadonlySet<string>,
+    providedSources: ReadonlyMap<string, string> | undefined,
+    externalCallersByExport: Map<string, Set<string>>,
+    wildcardImportedFiles: Set<string>,
+): void {
     // Also capture `import type { Foo }` / inline `type Foo` from external files pointing into scope
     // (`fileImportSymbols` tracks runtime value imports; type contracts are equally binding for v2).
     const externalTypeImporters = new Set<string>()
@@ -839,45 +1044,31 @@ export function distillModule(
     const scopeFileSet = new Set(report.graph.files)
     const resolveScopeEdge = createResolver(scopeFileSet, report.config.aliases)
     for (const extFile of externalTypeImporters) {
-        let extText = opts.sources?.get(extFile)
-        if (extText === undefined) {
-            try {
-                extText = fs.readFileSync(path.join(root, extFile), 'utf8')
-            }
-            catch {
-                continue
-            }
-        }
-        const sf = ts.createSourceFile(extFile, extText, ts.ScriptTarget.Latest, false)
-        for (const stmt of sf.statements) {
-            if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
-            const target = resolveScopeEdge(extFile, stmt.moduleSpecifier.text)
-            if (!target || !scopeFiles.has(target)) continue
-            const clause = stmt.importClause
-            if (!clause) continue
-            const record = (sym: string) => {
-                const key = `${target}::${sym}`
-                let set = externalCallersByExport.get(key)
-                if (!set) {
-                    set = new Set<string>()
-                    externalCallersByExport.set(key, set)
-                }
-                set.add(extFile)
-            }
-            if (clause.isTypeOnly && clause.name) record('default')
-            const nb = clause.namedBindings
-            if (nb && ts.isNamedImports(nb)) {
-                for (const el of nb.elements) {
-                    if (clause.isTypeOnly || el.isTypeOnly) {
-                        record((el.propertyName ?? el.name).text)
-                    }
-                }
-            }
-            else if (nb && ts.isNamespaceImport(nb) && clause.isTypeOnly) {
-                wildcardImportedFiles.add(target)
-            }
-        }
+        const extText = readSourceText(root, extFile, providedSources)
+        if (extText === undefined) continue
+        recordExternalFileTypeImports(extFile, extText, scopeFiles, resolveScopeEdge, externalCallersByExport, wildcardImportedFiles)
     }
+}
+
+function collectScopeExportContracts(
+    root: string,
+    report: ArchReport,
+    scopeFiles: ReadonlySet<string>,
+    sources: ReadonlyMap<string, string>,
+    providedSources: ReadonlyMap<string, string> | undefined,
+): {
+    exportedSymbolCount: number
+    internalOnlyExportCount: number
+    externalContracts: ExternalContractItem[]
+    testOnlyInScope: { file: string, symbol: string, line: number, testFiles: string[] }[]
+} {
+    const signaturesByFile = new Map<string, Map<string, ExportSigEntry>>()
+    for (const [rel, text] of sources) {
+        signaturesByFile.set(rel, extractExportSignaturesFromSource(rel, text))
+    }
+
+    const { externalCallersByExport, internalCallersByExport, wildcardImportedFiles } = indexScopeImportCallers(report, scopeFiles)
+    recordExternalTypeImports(root, report, scopeFiles, providedSources, externalCallersByExport, wildcardImportedFiles)
 
     const testOnlyInScope = report.apiHygiene.testOnlyExports
         .filter(t => scopeFiles.has(t.file))
@@ -927,8 +1118,13 @@ export function distillModule(
         || a.file.localeCompare(b.file)
         || a.line - b.line,
     )
+    return { exportedSymbolCount, internalOnlyExportCount, externalContracts, testOnlyInScope }
+}
 
-    // 2. Upstream dependencies (external npm packages + cross-module internal deps)
+function collectUpstreamDependencies(
+    report: ArchReport,
+    scopeFiles: ReadonlySet<string>,
+): { upstreamPackages: UpstreamPackageDep[], upstreamModules: UpstreamModuleDep[] } {
     const pkgFiles = new Map<string, Set<string>>()
     const modEdgeMap = new Map<string, { edgeCount: number, illegalEdgeCount: number, targets: Set<string> }>()
     const illegalEdgeKey = new Set(report.violations.map(v => `${v.from}|${v.to}|${v.line}`))
@@ -939,12 +1135,7 @@ export function distillModule(
             const pkg = edge.spec.startsWith('@')
                 ? edge.spec.split('/').slice(0, 2).join('/')
                 : edge.spec.split('/')[0]
-            let set = pkgFiles.get(pkg)
-            if (!set) {
-                set = new Set<string>()
-                pkgFiles.set(pkg, set)
-            }
-            set.add(edge.from)
+            addToStringSetMap(pkgFiles, pkg, edge.from)
             continue
         }
         if (scopeFiles.has(edge.to)) continue
@@ -974,7 +1165,14 @@ export function distillModule(
         }))
         .sort((a, b) => b.illegalEdgeCount - a.illegalEdgeCount || b.edgeCount - a.edgeCount || a.module.localeCompare(b.module))
 
-    // 3. Persistence & side-effect boundaries
+    return { upstreamPackages, upstreamModules }
+}
+
+function collectScopeSideEffects(
+    sources: ReadonlyMap<string, string>,
+    report: ArchReport,
+    scopeFiles: ReadonlySet<string>,
+): SideEffectAnchor[] {
     const sideEffects: SideEffectAnchor[] = []
     for (const [rel, text] of sources) {
         sideEffects.push(...extractSideEffectsFromSource(rel, text))
@@ -997,42 +1195,16 @@ export function distillModule(
         network: 4,
         'shared-mutable-state': 5,
     }
-    sideEffects.sort((a, b) =>
+    return sideEffects.sort((a, b) =>
         SIDE_KIND_RANK[a.kind] - SIDE_KIND_RANK[b.kind]
         || a.file.localeCompare(b.file)
         || a.line - b.line,
     )
+}
 
-    // 4. Historical pitfalls (git fix commits + hidden external co-changes)
-    const { commits: fixCommits, scanned: fixCommitsScanned } = opts.includeGitLog === false
-        ? { commits: [], scanned: 0 }
-        : collectFixCommits(root, scope.path)
-
-    const hiddenExternalCoChanges = report.git.hiddenCoChanges
-        .filter(p => scopeFiles.has(p.fileA) !== scopeFiles.has(p.fileB))
-        .map(p => ({
-            localFile: scopeFiles.has(p.fileA) ? p.fileA : p.fileB,
-            externalFile: scopeFiles.has(p.fileA) ? p.fileB : p.fileA,
-            sharedCommits: p.sharedRevisions,
-            degree: p.degree,
-        }))
-        .sort((a, b) => b.degree - a.degree || b.sharedCommits - a.sharedCommits)
-
-    // 5. Verification seeds vs white-box tests
-    const portabilityByFile = new Map<string, TestPortabilityEntry>()
-    for (const e of testPortability.entries) portabilityByFile.set(e.file, e)
-    const allTests = collectTestsForFiles(scopeFiles, report, portabilityByFile)
-    const seedTests = allTests.filter(t => t.classification === 'seed')
-    const mixedTests = allTests.filter(t => t.classification === 'mixed')
-    const whiteBoxTests = allTests.filter(t => t.classification === 'white-box')
-    const untestedHotspots = report.untestedHotspots.filter(u => scopeFiles.has(u.file))
-
-    const directSeeds = seedTests.filter(t => t.coverage === 'direct')
-    const cmdTargets = (directSeeds.length > 0 ? directSeeds : seedTests).slice(0, 12).map(t => t.file)
-    const seedTestCommand = cmdTargets.length > 0 ? `bunx vitest run ${cmdTargets.join(' ')}` : null
-
-    // 6. v1 structural rot ledger
-    const v1Rot = {
+function computeScopeV1Rot(report: ArchReport, scope: ResolvedScope): ModuleGenePackage['v1Rot'] {
+    const scopeFiles = scope.files
+    return {
         violationsOut: report.violations.filter(v => scopeFiles.has(v.from)).length,
         violationsIn: report.violations.filter(v => scopeFiles.has(v.to) && !scopeFiles.has(v.from)).length,
         fileCycles: report.staticFileCycles.filter(c => c.some(f => scopeFiles.has(f))).length
@@ -1061,8 +1233,10 @@ export function distillModule(
             + report.frontend.perfBugs.filter(r => scopeFiles.has(r.file)).length,
         constantParams: report.apiHygiene.constantParams.filter(c => scopeFiles.has(c.file)).length,
     }
+}
 
-    const reactGenes: ReactComponentGene[] = report.reactGraph.anatomies
+function collectScopeReactGenes(report: ArchReport, scopeFiles: ReadonlySet<string>): ReactComponentGene[] {
+    return report.reactGraph.anatomies
         .filter(a => scopeFiles.has(a.file))
         .map(a => ({
             file: a.file,
@@ -1081,24 +1255,20 @@ export function distillModule(
             renderedChildren: a.renderedChildren,
         }))
         .sort((a, b) => b.lcom4 - a.lcom4 || b.stateCount - a.stateCount || a.file.localeCompare(b.file))
+}
 
+function collectScopeStateContracts(report: ArchReport, scopeFiles: ReadonlySet<string>): StateContractGene[] {
     const entityById = new Map(report.stateIr.entities.map(e => [e.id, e]))
     const extReadersByEntity = new Map<string, Set<string>>()
     const extWritersByEntity = new Map<string, Set<string>>()
+
     for (const r of report.stateIr.reads) {
-        if (!scopeFiles.has(r.file)) {
-            let set = extReadersByEntity.get(r.entityId)
-            if (!set) { set = new Set(); extReadersByEntity.set(r.entityId, set) }
-            set.add(r.file)
-        }
+        if (!scopeFiles.has(r.file)) addToStringSetMap(extReadersByEntity, r.entityId, r.file)
     }
     for (const w of report.stateIr.writes) {
-        if (!scopeFiles.has(w.file)) {
-            let set = extWritersByEntity.get(w.entityId)
-            if (!set) { set = new Set(); extWritersByEntity.set(w.entityId, set) }
-            set.add(w.file)
-        }
+        if (!scopeFiles.has(w.file)) addToStringSetMap(extWritersByEntity, w.entityId, w.file)
     }
+
     const stateContracts: StateContractGene[] = []
     const seenStateContract = new Set<string>()
     for (const e of report.stateIr.entities) {
@@ -1147,8 +1317,65 @@ export function distillModule(
             externalWriters: extWritersByEntity.get(e.id)?.size ?? 0,
         })
     }
-    stateContracts.sort((a, b) => a.role.localeCompare(b.role) || b.externalReaders - a.externalReaders || a.name.localeCompare(b.name))
+    return stateContracts.sort((a, b) => a.role.localeCompare(b.role) || b.externalReaders - a.externalReaders || a.name.localeCompare(b.name))
+}
 
+export function distillModule(
+    root: string,
+    report: ArchReport,
+    scope: ResolvedScope,
+    testPortability: TestPortabilityReport,
+    opts: { sources?: ReadonlyMap<string, string>, includeGitLog?: boolean } = {},
+): ModuleGenePackage {
+    const scopeFiles = scope.files
+    const { sources, totalLines } = loadScopeSources(root, scopeFiles, opts.sources)
+
+    // 1. Collect all exports in scope and find which ones are imported by files OUTSIDE scope
+    const {
+        exportedSymbolCount,
+        internalOnlyExportCount,
+        externalContracts,
+        testOnlyInScope,
+    } = collectScopeExportContracts(root, report, scopeFiles, sources, opts.sources)
+
+    // 2. Upstream dependencies (external npm packages + cross-module internal deps)
+    const { upstreamPackages, upstreamModules } = collectUpstreamDependencies(report, scopeFiles)
+
+    // 3. Persistence & side-effect boundaries
+    const sideEffects = collectScopeSideEffects(sources, report, scopeFiles)
+
+    // 4. Historical pitfalls (git fix commits + hidden external co-changes)
+    const { commits: fixCommits, scanned: fixCommitsScanned } = opts.includeGitLog === false
+        ? { commits: [], scanned: 0 }
+        : collectFixCommits(root, scope.path)
+
+    const hiddenExternalCoChanges = report.git.hiddenCoChanges
+        .filter(p => scopeFiles.has(p.fileA) !== scopeFiles.has(p.fileB))
+        .map(p => ({
+            localFile: scopeFiles.has(p.fileA) ? p.fileA : p.fileB,
+            externalFile: scopeFiles.has(p.fileA) ? p.fileB : p.fileA,
+            sharedCommits: p.sharedRevisions,
+            degree: p.degree,
+        }))
+        .sort((a, b) => b.degree - a.degree || b.sharedCommits - a.sharedCommits)
+
+    // 5. Verification seeds vs white-box tests
+    const portabilityByFile = new Map<string, TestPortabilityEntry>()
+    for (const e of testPortability.entries) portabilityByFile.set(e.file, e)
+    const allTests = collectTestsForFiles(scopeFiles, report, portabilityByFile)
+    const seedTests = allTests.filter(t => t.classification === 'seed')
+    const mixedTests = allTests.filter(t => t.classification === 'mixed')
+    const whiteBoxTests = allTests.filter(t => t.classification === 'white-box')
+    const untestedHotspots = report.untestedHotspots.filter(u => scopeFiles.has(u.file))
+
+    const directSeeds = seedTests.filter(t => t.coverage === 'direct')
+    const cmdTargets = (directSeeds.length > 0 ? directSeeds : seedTests).slice(0, 12).map(t => t.file)
+    const seedTestCommand = cmdTargets.length > 0 ? `bunx vitest run ${cmdTargets.join(' ')}` : null
+
+    // 6. v1 structural rot ledger, React genes, and state contracts
+    const v1Rot = computeScopeV1Rot(report, scope)
+    const reactGenes = collectScopeReactGenes(report, scopeFiles)
+    const stateContracts = collectScopeStateContracts(report, scopeFiles)
     const killSignal = report.killSignals.find(k => k.dirPath === scope.path || k.module === scope.path)
 
     return {

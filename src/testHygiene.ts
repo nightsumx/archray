@@ -388,70 +388,83 @@ interface FsBindings {
     nonFsIdentifiers: Set<string>
 }
 
+function recordFsNamespaceBinding(
+    name: string,
+    isFs: boolean,
+    isPromisesMod: boolean,
+    bindings: FsBindings,
+): void {
+    if (!isFs) {
+        bindings.nonFsIdentifiers.add(name)
+        return
+    }
+    if (isPromisesMod) bindings.fsPromisesNamespaces.add(name)
+    else bindings.fsNamespaces.add(name)
+}
+
+function recordFsNamedImportElement(
+    el: ts.ImportSpecifier,
+    isFs: boolean,
+    bindings: FsBindings,
+): void {
+    if (el.isTypeOnly) return
+    const local = el.name.text
+    if (!isFs) {
+        bindings.nonFsIdentifiers.add(local)
+        return
+    }
+    const orig = el.propertyName ? el.propertyName.text : local
+    if (orig === 'rmSync') bindings.rmSyncNames.add(local)
+    else if (orig === 'rm') bindings.rmNames.add(local)
+    else if (orig === 'promises') bindings.fsPromisesNamespaces.add(local)
+}
+
+function recordFsModuleImport(
+    modSpec: string,
+    stmt: ts.ImportDeclaration,
+    bindings: FsBindings,
+): void {
+    const ic = stmt.importClause
+    if (!ic) return
+    const isFs = FS_MODULES.has(modSpec)
+    const isPromisesMod = modSpec === 'fs/promises' || modSpec === 'node:fs/promises'
+
+    if (ic.name) {
+        recordFsNamespaceBinding(ic.name.text, isFs, isPromisesMod, bindings)
+    }
+    if (!ic.namedBindings) return
+    if (ts.isNamespaceImport(ic.namedBindings)) {
+        recordFsNamespaceBinding(ic.namedBindings.name.text, isFs, isPromisesMod, bindings)
+    }
+    else if (ts.isNamedImports(ic.namedBindings)) {
+        for (const el of ic.namedBindings.elements) {
+            recordFsNamedImportElement(el, isFs, bindings)
+        }
+    }
+}
+
 function collectFsBindings(sf: ts.SourceFile): FsBindings {
-    const rmSyncNames = new Set<string>(['rmSync'])
-    const rmNames = new Set<string>(['rm'])
-    const fsNamespaces = new Set<string>(STANDARD_FS_RECEIVERS)
-    const fsPromisesNamespaces = new Set<string>(['fsp', 'fsPromises'])
-    const nonFsIdentifiers = new Set<string>()
-
-    const recordModuleBindings = (modSpec: string, stmt: ts.ImportDeclaration) => {
-        const isFs = FS_MODULES.has(modSpec)
-        const isPromisesMod = modSpec === 'fs/promises' || modSpec === 'node:fs/promises'
-        const ic = stmt.importClause
-        if (!ic) return
-
-        if (ic.name) {
-            if (isFs) {
-                if (isPromisesMod) fsPromisesNamespaces.add(ic.name.text)
-                else fsNamespaces.add(ic.name.text)
-            }
-            else {
-                nonFsIdentifiers.add(ic.name.text)
-            }
-        }
-        if (ic.namedBindings) {
-            if (ts.isNamespaceImport(ic.namedBindings)) {
-                const name = ic.namedBindings.name.text
-                if (isFs) {
-                    if (isPromisesMod) fsPromisesNamespaces.add(name)
-                    else fsNamespaces.add(name)
-                }
-                else {
-                    nonFsIdentifiers.add(name)
-                }
-            }
-            else if (ts.isNamedImports(ic.namedBindings)) {
-                for (const el of ic.namedBindings.elements) {
-                    if (el.isTypeOnly) continue
-                    const orig = el.propertyName ? el.propertyName.text : el.name.text
-                    const local = el.name.text
-                    if (isFs) {
-                        if (orig === 'rmSync') rmSyncNames.add(local)
-                        else if (orig === 'rm') rmNames.add(local)
-                        else if (orig === 'promises') fsPromisesNamespaces.add(local)
-                    }
-                    else {
-                        nonFsIdentifiers.add(local)
-                    }
-                }
-            }
-        }
+    const bindings: FsBindings = {
+        rmSyncNames: new Set<string>(['rmSync']),
+        rmNames: new Set<string>(['rm']),
+        fsNamespaces: new Set<string>(STANDARD_FS_RECEIVERS),
+        fsPromisesNamespaces: new Set<string>(['fsp', 'fsPromises']),
+        nonFsIdentifiers: new Set<string>(),
     }
 
     for (const stmt of sf.statements) {
         if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            recordModuleBindings(stmt.moduleSpecifier.text, stmt)
+            recordFsModuleImport(stmt.moduleSpecifier.text, stmt, bindings)
         }
         else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
             // Locally declared `function rm(...)` shadows global/imported rm
             if (stmt.name.text === 'rm' || stmt.name.text === 'rmSync') {
-                nonFsIdentifiers.add(stmt.name.text)
+                bindings.nonFsIdentifiers.add(stmt.name.text)
             }
         }
     }
 
-    return { rmSyncNames, rmNames, fsNamespaces, fsPromisesNamespaces, nonFsIdentifiers }
+    return bindings
 }
 
 function matchFsRmCallee(callee: ts.Expression, bindings: FsBindings): string | null {
@@ -628,69 +641,111 @@ interface ChildProcessBindings {
     namespaces: Set<string>
 }
 
+function recordCpDirectFn(
+    orig: string,
+    local: string,
+    directFns: Map<string, CpCallKind>,
+): void {
+    if (EXEC_ARRAY_FNS.has(orig)) directFns.set(local, 'array')
+    else if (EXEC_SHELL_FNS.has(orig)) directFns.set(local, 'shell')
+}
+
+function collectCpFromImportDecl(
+    stmt: ts.ImportDeclaration,
+    directFns: Map<string, CpCallKind>,
+    namespaces: Set<string>,
+    promisifyNames: Set<string>,
+): void {
+    if (!ts.isStringLiteral(stmt.moduleSpecifier)) return
+    const spec = stmt.moduleSpecifier.text
+    const ic = stmt.importClause
+    if (!ic) return
+
+    if (spec === 'util' || spec === 'node:util') {
+        if (ic.namedBindings && ts.isNamedImports(ic.namedBindings)) {
+            for (const el of ic.namedBindings.elements) {
+                const orig = el.propertyName ? el.propertyName.text : el.name.text
+                if (orig === 'promisify') promisifyNames.add(el.name.text)
+            }
+        }
+        return
+    }
+
+    if (!CHILD_PROCESS_MODULES.has(spec)) return
+
+    if (ic.name) namespaces.add(ic.name.text)
+    if (!ic.namedBindings) return
+    if (ts.isNamespaceImport(ic.namedBindings)) {
+        namespaces.add(ic.namedBindings.name.text)
+    }
+    else if (ts.isNamedImports(ic.namedBindings)) {
+        for (const el of ic.namedBindings.elements) {
+            if (el.isTypeOnly) continue
+            const orig = el.propertyName ? el.propertyName.text : el.name.text
+            recordCpDirectFn(orig, el.name.text, directFns)
+        }
+    }
+}
+
+function collectCpFromRequireDecl(
+    decl: ts.VariableDeclaration,
+    directFns: Map<string, CpCallKind>,
+    namespaces: Set<string>,
+): void {
+    if (!decl.initializer) return
+    const init = unwrapExpr(decl.initializer)
+    if (!ts.isCallExpression(init) || !init.arguments[0]) return
+    const callee = unwrapExpr(init.expression)
+    if (!ts.isIdentifier(callee) || callee.text !== 'require') return
+    const mod = getStringLiteralValue(unwrapExpr(init.arguments[0]))
+    if (!mod || !CHILD_PROCESS_MODULES.has(mod)) return
+
+    if (ts.isIdentifier(decl.name)) {
+        namespaces.add(decl.name.text)
+        return
+    }
+    if (!ts.isObjectBindingPattern(decl.name)) return
+    for (const el of decl.name.elements) {
+        if (!ts.isIdentifier(el.name)) continue
+        const orig = el.propertyName ? getPropertyNameText(el.propertyName) : el.name.text
+        if (orig) recordCpDirectFn(orig, el.name.text, directFns)
+    }
+}
+
+function isPromisifyCallee(expr: ts.Expression, promisifyNames: ReadonlySet<string>): boolean {
+    const calleeChain = extractAccessChain(expr)
+    if (!calleeChain) return false
+    if (calleeChain.length === 1) return promisifyNames.has(calleeChain[0]!)
+    return calleeChain.length === 2 && calleeChain[1] === 'promisify'
+}
+
+function recordPromisifyCpVarDecl(
+    decl: ts.VariableDeclaration,
+    promisifyNames: ReadonlySet<string>,
+    directFns: Map<string, CpCallKind>,
+    namespaces: ReadonlySet<string>,
+): void {
+    if (!ts.isIdentifier(decl.name) || !decl.initializer) return
+    const init = unwrapExpr(decl.initializer)
+    if (!ts.isCallExpression(init) || !init.arguments[0]) return
+    if (!isPromisifyCallee(init.expression, promisifyNames)) return
+    const wrappedKind = classifyCpCallee(init.arguments[0], directFns, namespaces)
+    if (wrappedKind) directFns.set(decl.name.text, wrappedKind)
+}
+
 function collectChildProcessBindings(sf: ts.SourceFile): ChildProcessBindings {
     const directFns = new Map<string, CpCallKind>()
     const namespaces = new Set<string>()
     const promisifyNames = new Set<string>(['promisify'])
 
     for (const stmt of sf.statements) {
-        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            const spec = stmt.moduleSpecifier.text
-            const ic = stmt.importClause
-            if (!ic) continue
-
-            if (spec === 'util' || spec === 'node:util') {
-                if (ic.namedBindings && ts.isNamedImports(ic.namedBindings)) {
-                    for (const el of ic.namedBindings.elements) {
-                        const orig = el.propertyName ? el.propertyName.text : el.name.text
-                        if (orig === 'promisify') promisifyNames.add(el.name.text)
-                    }
-                }
-                continue
-            }
-
-            if (!CHILD_PROCESS_MODULES.has(spec)) continue
-
-            if (ic.name) namespaces.add(ic.name.text)
-            if (ic.namedBindings) {
-                if (ts.isNamespaceImport(ic.namedBindings)) {
-                    namespaces.add(ic.namedBindings.name.text)
-                }
-                else if (ts.isNamedImports(ic.namedBindings)) {
-                    for (const el of ic.namedBindings.elements) {
-                        if (el.isTypeOnly) continue
-                        const orig = el.propertyName ? el.propertyName.text : el.name.text
-                        const local = el.name.text
-                        if (EXEC_ARRAY_FNS.has(orig)) directFns.set(local, 'array')
-                        else if (EXEC_SHELL_FNS.has(orig)) directFns.set(local, 'shell')
-                    }
-                }
-            }
+        if (ts.isImportDeclaration(stmt)) {
+            collectCpFromImportDecl(stmt, directFns, namespaces, promisifyNames)
         }
         else if (ts.isVariableStatement(stmt)) {
             // Support CommonJS `const { execFileSync } = require('node:child_process')`
             for (const decl of stmt.declarationList.declarations) {
-                if (!decl.initializer) continue
-                const init = unwrapExpr(decl.initializer)
-                if (!ts.isCallExpression(init)) continue
-                const callee = unwrapExpr(init.expression)
-                if (ts.isIdentifier(callee) && callee.text === 'require' && init.arguments[0]) {
-                    const mod = getStringLiteralValue(unwrapExpr(init.arguments[0]))
-                    if (!mod || !CHILD_PROCESS_MODULES.has(mod)) continue
-                    if (ts.isIdentifier(decl.name)) {
-                        namespaces.add(decl.name.text)
-                    }
-                    else if (ts.isObjectBindingPattern(decl.name)) {
-                        for (const el of decl.name.elements) {
-                            const orig = el.propertyName
-                                ? getPropertyNameText(el.propertyName)
-                                : (ts.isIdentifier(el.name) ? el.name.text : null)
-                            if (!orig || !ts.isIdentifier(el.name)) continue
-                            if (EXEC_ARRAY_FNS.has(orig)) directFns.set(el.name.text, 'array')
-                            else if (EXEC_SHELL_FNS.has(orig)) directFns.set(el.name.text, 'shell')
-                        }
-                    }
-                }
+                collectCpFromRequireDecl(decl, directFns, namespaces)
             }
         }
     }
@@ -698,19 +753,8 @@ function collectChildProcessBindings(sf: ts.SourceFile): ChildProcessBindings {
     // Track `const execFileAsync = promisify(execFile)` / `promisify(cp.execFile)`
     if (directFns.size > 0 || namespaces.size > 0) {
         const scanPromisify = (n: ts.Node) => {
-            if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
-                const init = unwrapExpr(n.initializer)
-                if (ts.isCallExpression(init) && init.arguments[0]) {
-                    const calleeChain = extractAccessChain(init.expression)
-                    const isPromisify = calleeChain !== null && (
-                        (calleeChain.length === 1 && promisifyNames.has(calleeChain[0]!))
-                        || (calleeChain.length === 2 && calleeChain[1] === 'promisify')
-                    )
-                    if (isPromisify) {
-                        const wrappedKind = classifyCpCallee(init.arguments[0], directFns, namespaces)
-                        if (wrappedKind) directFns.set(n.name.text, wrappedKind)
-                    }
-                }
+            if (ts.isVariableDeclaration(n)) {
+                recordPromisifyCpVarDecl(n, promisifyNames, directFns, namespaces)
             }
             ts.forEachChild(n, scanPromisify)
         }

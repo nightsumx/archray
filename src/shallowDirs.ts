@@ -47,13 +47,38 @@ function parentDirsOf(file: string, roots: readonly string[]): string[] {
     return out
 }
 
-export function detectShallowDirectories(
-    graph: FunctionStateGraph,
-    roots: readonly string[] = PROD_ROOTS,
-): ShallowDirEntry[] {
+interface ShownSymbolItem {
+    name: string
+    file: string
+    callers: number
+    kind: SymbolNode['kind']
+    paramCount?: number
+}
+
+interface DirUnit {
+    dir: string
+    files: Set<string>
+}
+
+interface ShallowDirIndexes {
+    importersBySymId: Map<string, Set<string>>
+    starImportersByFile: Map<string, Set<string>>
+    symsByFile: Map<string, SymbolNode[]>
+}
+
+function addToSetMap(map: Map<string, Set<string>>, key: string, value: string): void {
+    let set = map.get(key)
+    if (!set) {
+        set = new Set()
+        map.set(key, set)
+    }
+    set.add(value)
+}
+
+function claimDirectoryUnits(files: readonly string[], roots: readonly string[]): DirUnit[] {
     // 1. Collect all candidate directories under configured source roots
     const dirToSubtreeFiles = new Map<string, string[]>()
-    for (const f of graph.files) {
+    for (const f of files) {
         for (const d of parentDirsOf(f, roots)) {
             let list = dirToSubtreeFiles.get(d)
             if (!list) {
@@ -72,57 +97,51 @@ export function detectShallowDirectories(
     })
 
     const claimed = new Set<string>()
-    const dirUnits: { dir: string, files: Set<string> }[] = []
+    const dirUnits: DirUnit[] = []
     for (const dir of sortedDirs) {
         const unclaimed = (dirToSubtreeFiles.get(dir) ?? []).filter(f => !claimed.has(f))
         if (unclaimed.length < SHALLOW_DIR_MIN_FILES) continue
         for (const f of unclaimed) claimed.add(f)
         dirUnits.push({ dir, files: new Set(unclaimed) })
     }
+    return dirUnits
+}
 
-    if (dirUnits.length === 0) return []
-
-    // 3. Pre-index direct symbol imports and namespace imports per target file
+function indexImportSymbols(
+    fileImportSymbols: FunctionStateGraph['fileImportSymbols'],
+): { importersBySymId: Map<string, Set<string>>, starImportersByFile: Map<string, Set<string>> } {
     const importersBySymId = new Map<string, Set<string>>()
     const starImportersByFile = new Map<string, Set<string>>()
-    for (const [callerFile, byTarget] of graph.fileImportSymbols) {
+    for (const [callerFile, byTarget] of fileImportSymbols) {
         for (const [targetFile, syms] of byTarget) {
             for (const s of syms) {
                 if (s === '*') {
-                    let set = starImportersByFile.get(targetFile)
-                    if (!set) {
-                        set = new Set()
-                        starImportersByFile.set(targetFile, set)
-                    }
-                    set.add(callerFile)
+                    addToSetMap(starImportersByFile, targetFile, callerFile)
                 }
                 else {
-                    const id = `${targetFile}::${s}`
-                    let set = importersBySymId.get(id)
-                    if (!set) {
-                        set = new Set()
-                        importersBySymId.set(id, set)
-                    }
-                    set.add(callerFile)
+                    addToSetMap(importersBySymId, `${targetFile}::${s}`, callerFile)
                 }
             }
         }
     }
+    return { importersBySymId, starImportersByFile }
+}
 
+function groupSymbolsByFile(symbols: ReadonlyMap<string, SymbolNode>): Map<string, SymbolNode[]> {
     // Group symbols by file (deduplicating default alias at the same line as a named symbol)
-    const symsByFile = new Map<string, SymbolNode[]>()
     const namedLinesByFile = new Map<string, Set<number>>()
-    for (const sym of graph.symbols.values()) {
-        if (sym.name !== 'default') {
-            let lines = namedLinesByFile.get(sym.file)
-            if (!lines) {
-                lines = new Set()
-                namedLinesByFile.set(sym.file, lines)
-            }
-            lines.add(sym.line)
+    for (const sym of symbols.values()) {
+        if (sym.name === 'default') continue
+        let lines = namedLinesByFile.get(sym.file)
+        if (!lines) {
+            lines = new Set()
+            namedLinesByFile.set(sym.file, lines)
         }
+        lines.add(sym.line)
     }
-    for (const sym of graph.symbols.values()) {
+
+    const symsByFile = new Map<string, SymbolNode[]>()
+    for (const sym of symbols.values()) {
         if (sym.name === 'default' && namedLinesByFile.get(sym.file)?.has(sym.line)) continue
         let list = symsByFile.get(sym.file)
         if (!list) {
@@ -131,114 +150,153 @@ export function detectShallowDirectories(
         }
         list.push(sym)
     }
+    return symsByFile
+}
+
+function countExternalCallers(
+    sym: SymbolNode,
+    dirFiles: ReadonlySet<string>,
+    graph: FunctionStateGraph,
+    importersBySymId: ReadonlyMap<string, Set<string>>,
+    starCallers: ReadonlySet<string> | undefined,
+): number {
+    const extCallers = new Set<string>()
+    for (const callerId of graph.symIn.get(sym.id) ?? []) {
+        const callerFile = callerId.split('::')[0]
+        if (!dirFiles.has(callerFile)) extCallers.add(callerFile)
+    }
+    for (const callerFile of importersBySymId.get(sym.id) ?? []) {
+        if (!dirFiles.has(callerFile)) extCallers.add(callerFile)
+    }
+    if (starCallers) {
+        for (const callerFile of starCallers) {
+            if (!dirFiles.has(callerFile)) extCallers.add(callerFile)
+        }
+    }
+    return extCallers.size
+}
+
+function collectDirectoryExposure(
+    dirFiles: ReadonlySet<string>,
+    graph: FunctionStateGraph,
+    indexes: ShallowDirIndexes,
+): { shownItems: ShownSymbolItem[], hidden: number } {
+    const shownItems: ShownSymbolItem[] = []
+    let hidden = 0
+
+    for (const f of dirFiles) {
+        const fileSyms = indexes.symsByFile.get(f) ?? []
+        const starCallers = indexes.starImportersByFile.get(f)
+        for (const sym of fileSyms) {
+            if (!sym.exported) {
+                hidden++
+                continue
+            }
+            const callers = countExternalCallers(sym, dirFiles, graph, indexes.importersBySymId, starCallers)
+            if (callers > 0) {
+                shownItems.push({
+                    name: sym.name,
+                    file: f,
+                    callers,
+                    kind: sym.kind,
+                    paramCount: sym.paramCount,
+                })
+            }
+        }
+    }
+    return { shownItems, hidden }
+}
+
+function isSharedNameFamily(shownItems: readonly ShownSymbolItem[]): boolean {
+    const filesPerExportName = new Map<string, Set<string>>()
+    for (const item of shownItems) {
+        addToSetMap(filesPerExportName, item.name, item.file)
+    }
+    let sharedNameItems = 0
+    for (const item of shownItems) {
+        if ((filesPerExportName.get(item.name)?.size ?? 0) >= 2) sharedNameItems++
+    }
+    return sharedNameItems / shownItems.length >= SHALLOW_FAMILY_SHARED_NAME_RATIO
+}
+
+function isParallelAdapterFamily(shownItems: readonly ShownSymbolItem[]): boolean {
+    // Parallel adapter family: >=3 files each exporting a single handler function with matching paramCount (>=70%)
+    const shownByFile = new Map<string, ShownSymbolItem[]>()
+    for (const item of shownItems) {
+        const list = shownByFile.get(item.file) ?? []
+        list.push(item)
+        shownByFile.set(item.file, list)
+    }
+    const singleFnFiles = [...shownByFile.values()].filter(list => list.length === 1 && list[0].kind === 'fn')
+    if (singleFnFiles.length < 3 || singleFnFiles.length < Math.ceil(shownByFile.size * 0.7)) {
+        return false
+    }
+    const arityCounts = new Map<number, number>()
+    let fnTotal = 0
+    for (const [item] of singleFnFiles) {
+        if (item.paramCount === undefined) continue
+        fnTotal++
+        arityCounts.set(item.paramCount, (arityCounts.get(item.paramCount) ?? 0) + 1)
+    }
+    const maxSameArity = Math.max(0, ...arityCounts.values())
+    return fnTotal >= 3 && maxSameArity / fnTotal >= 0.7
+}
+
+function evaluateDirectoryUnit(
+    unit: DirUnit,
+    graph: FunctionStateGraph,
+    indexes: ShallowDirIndexes,
+): ShallowDirEntry | null {
+    const { dir, files } = unit
+    const { shownItems, hidden } = collectDirectoryExposure(files, graph, indexes)
+
+    const shown = shownItems.length
+    if (shown < SHALLOW_DIR_MIN_SHOWN) return null
+
+    const total = shown + hidden
+    const interfaceRatio = total === 0 ? 0 : shown / total
+    if (interfaceRatio < SHALLOW_DIR_MIN_RATIO) return null
+
+    // Anti-FP Filter 1: Catalog (< 1.5 externally used exports per file)
+    if (shown / files.size < SHALLOW_CATALOG_MAX_PER_FILE) return null
+
+    // Anti-FP Filter 2: Family (parallel platform/provider implementations)
+    if (isSharedNameFamily(shownItems)) return null
+    if (isParallelAdapterFamily(shownItems)) return null
+
+    // Anti-FP Filter 3: Low Reuse (avg external caller files per shown item < 2.0)
+    const totalCallers = shownItems.reduce((sum, item) => sum + item.callers, 0)
+    const avgExternalCallers = totalCallers / shown
+    if (avgExternalCallers < SHALLOW_LOW_REUSE_MIN_CALLERS) return null
+
+    shownItems.sort((a, b) => b.callers - a.callers || a.name.localeCompare(b.name))
+    return {
+        dir,
+        fileCount: files.size,
+        shown,
+        hidden,
+        interfaceRatio: Number(interfaceRatio.toFixed(3)),
+        avgExternalCallers: Number(avgExternalCallers.toFixed(2)),
+        topShown: shownItems.slice(0, 6).map(i => ({ name: i.name, file: i.file, callers: i.callers })),
+    }
+}
+
+export function detectShallowDirectories(
+    graph: FunctionStateGraph,
+    roots: readonly string[] = PROD_ROOTS,
+): ShallowDirEntry[] {
+    const dirUnits = claimDirectoryUnits(graph.files, roots)
+    if (dirUnits.length === 0) return []
+
+    // 3. Pre-index direct symbol imports, namespace imports, and symbols per file
+    const { importersBySymId, starImportersByFile } = indexImportSymbols(graph.fileImportSymbols)
+    const symsByFile = groupSymbolsByFile(graph.symbols)
+    const indexes: ShallowDirIndexes = { importersBySymId, starImportersByFile, symsByFile }
 
     const findings: ShallowDirEntry[] = []
-
-    for (const { dir, files } of dirUnits) {
-        const shownItems: {
-            name: string
-            file: string
-            callers: number
-            kind: SymbolNode['kind']
-            paramCount?: number
-        }[] = []
-        let hidden = 0
-
-        for (const f of files) {
-            const fileSyms = symsByFile.get(f) ?? []
-            const starCallers = starImportersByFile.get(f)
-            for (const sym of fileSyms) {
-                if (!sym.exported) {
-                    hidden++
-                    continue
-                }
-                const extCallers = new Set<string>()
-                for (const callerId of graph.symIn.get(sym.id) ?? []) {
-                    const callerFile = callerId.split('::')[0]
-                    if (!files.has(callerFile)) extCallers.add(callerFile)
-                }
-                for (const callerFile of importersBySymId.get(sym.id) ?? []) {
-                    if (!files.has(callerFile)) extCallers.add(callerFile)
-                }
-                if (starCallers) {
-                    for (const callerFile of starCallers) {
-                        if (!files.has(callerFile)) extCallers.add(callerFile)
-                    }
-                }
-                if (extCallers.size > 0) {
-                    shownItems.push({
-                        name: sym.name,
-                        file: f,
-                        callers: extCallers.size,
-                        kind: sym.kind,
-                        paramCount: sym.paramCount,
-                    })
-                }
-            }
-        }
-
-        const shown = shownItems.length
-        if (shown < SHALLOW_DIR_MIN_SHOWN) continue
-
-        const total = shown + hidden
-        const interfaceRatio = total === 0 ? 0 : shown / total
-        if (interfaceRatio < SHALLOW_DIR_MIN_RATIO) continue
-
-        // Anti-FP Filter 1: Catalog (< 1.5 externally used exports per file)
-        if (shown / files.size < SHALLOW_CATALOG_MAX_PER_FILE) continue
-
-        // Anti-FP Filter 2: Family (parallel platform/provider implementations)
-        const filesPerExportName = new Map<string, Set<string>>()
-        for (const item of shownItems) {
-            let set = filesPerExportName.get(item.name)
-            if (!set) {
-                set = new Set()
-                filesPerExportName.set(item.name, set)
-            }
-            set.add(item.file)
-        }
-        let sharedNameItems = 0
-        for (const item of shownItems) {
-            if ((filesPerExportName.get(item.name)?.size ?? 0) >= 2) sharedNameItems++
-        }
-        if (sharedNameItems / shown >= SHALLOW_FAMILY_SHARED_NAME_RATIO) continue
-
-        // Parallel adapter family: >=3 files each exporting a single handler function with matching paramCount (>=70%)
-        const shownByFile = new Map<string, typeof shownItems>()
-        for (const item of shownItems) {
-            const list = shownByFile.get(item.file) ?? []
-            list.push(item)
-            shownByFile.set(item.file, list)
-        }
-        const singleFnFiles = [...shownByFile.values()].filter(list => list.length === 1 && list[0].kind === 'fn')
-        if (singleFnFiles.length >= 3 && singleFnFiles.length >= Math.ceil(shownByFile.size * 0.7)) {
-            const arityCounts = new Map<number, number>()
-            let fnTotal = 0
-            for (const [item] of singleFnFiles) {
-                if (item.paramCount !== undefined) {
-                    fnTotal++
-                    arityCounts.set(item.paramCount, (arityCounts.get(item.paramCount) ?? 0) + 1)
-                }
-            }
-            const maxSameArity = Math.max(0, ...arityCounts.values())
-            if (fnTotal >= 3 && maxSameArity / fnTotal >= 0.7) continue
-        }
-
-        // Anti-FP Filter 3: Low Reuse (avg external caller files per shown item < 2.0)
-        const totalCallers = shownItems.reduce((sum, item) => sum + item.callers, 0)
-        const avgExternalCallers = totalCallers / shown
-        if (avgExternalCallers < SHALLOW_LOW_REUSE_MIN_CALLERS) continue
-
-        shownItems.sort((a, b) => b.callers - a.callers || a.name.localeCompare(b.name))
-        findings.push({
-            dir,
-            fileCount: files.size,
-            shown,
-            hidden,
-            interfaceRatio: Number(interfaceRatio.toFixed(3)),
-            avgExternalCallers: Number(avgExternalCallers.toFixed(2)),
-            topShown: shownItems.slice(0, 6).map(i => ({ name: i.name, file: i.file, callers: i.callers })),
-        })
+    for (const unit of dirUnits) {
+        const entry = evaluateDirectoryUnit(unit, graph, indexes)
+        if (entry) findings.push(entry)
     }
 
     return findings.sort((a, b) =>

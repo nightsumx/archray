@@ -12,6 +12,8 @@
 // without parsing. All AST parsing goes through `getParsedSourceFile`.
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { getFileImports, lineOfPos, unwrapExpr } from './astUtils'
+import type { SemanticFacts } from './semanticFacts'
 
 export type AtomRenderBugKind =
     | 'atom-in-render'
@@ -253,20 +255,6 @@ function isValtioModule(spec: string): boolean {
 // AST Helpers & Suppression
 // ---------------------------------------------------------------------------
 
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
-}
-
 interface SuppressionInfo {
     inlineLines: Set<number>
     commentOnlyLines: Set<number>
@@ -286,8 +274,8 @@ function collectSuppressionInfo(sf: ts.SourceFile): SuppressionInfo {
         if (tok === ts.SyntaxKind.EndOfFileToken) break
         if (tok === ts.SyntaxKind.SingleLineCommentTrivia || tok === ts.SyntaxKind.MultiLineCommentTrivia) {
             if (!SUPPRESSION_COMMENT_RE.test(scanner.getTokenText())) continue
-            const startLine = sf.getLineAndCharacterOfPosition(scanner.getTokenPos()).line + 1
-            const endLine = sf.getLineAndCharacterOfPosition(scanner.getTextPos()).line + 1
+            const startLine = lineOfPos(sf, scanner.getTokenPos())
+            const endLine = lineOfPos(sf, scanner.getTextPos())
             for (let ln = startLine; ln <= endLine; ln++) {
                 inlineLines.add(ln)
                 const rawLine = (lines[ln - 1] ?? '').trim()
@@ -350,7 +338,7 @@ function isSuppressedAtNode(
 }
 
 function makeLineOf(sf: ts.SourceFile): (pos: number) => number {
-    return (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+    return (pos: number) => lineOfPos(sf, pos)
 }
 
 function getHookCallName(call: ts.CallExpression): string | null {
@@ -654,11 +642,119 @@ interface FileBindings {
     reExports: ReExportEntry[]
 }
 
+function recordLibraryImportBinding(
+    spec: string,
+    imported: string,
+    localName: string,
+    jotaiNamed: Map<string, string>,
+    jotaiNamespaces: Set<string>,
+    recoilNamed: Map<string, string>,
+    recoilNamespaces: Set<string>,
+    valtioNamed: Map<string, string>,
+    valtioNamespaces: Set<string>,
+): boolean {
+    let namedMap: Map<string, string>
+    let nsSet: Set<string>
+    if (isJotaiModule(spec)) {
+        namedMap = jotaiNamed
+        nsSet = jotaiNamespaces
+    }
+    else if (isRecoilModule(spec)) {
+        namedMap = recoilNamed
+        nsSet = recoilNamespaces
+    }
+    else if (isValtioModule(spec)) {
+        namedMap = valtioNamed
+        nsSet = valtioNamespaces
+    }
+    else {
+        return false
+    }
+
+    if (imported === '*') {
+        nsSet.add(localName)
+    }
+    else if (imported !== 'default') {
+        namedMap.set(localName, imported)
+    }
+    return true
+}
+
+function recordExportDeclaration(
+    stmt: ts.ExportDeclaration,
+    normFile: string,
+    allNormFiles: ReadonlySet<string>,
+    reExports: ReExportEntry[],
+    addExport: (localName: string, exportName: string) => void,
+): void {
+    if (stmt.isTypeOnly) return
+    if (stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const spec = stmt.moduleSpecifier.text
+        const resolvedFile = resolveSpecifier(normFile, spec, allNormFiles)
+        if (!resolvedFile) return
+        if (!stmt.exportClause) {
+            reExports.push({ sourceSpec: spec, resolvedFile, exportedName: '*', importedName: '*' })
+        }
+        else if (ts.isNamedExports(stmt.exportClause)) {
+            for (const el of stmt.exportClause.elements) {
+                if (el.isTypeOnly) continue
+                const origName = el.propertyName ? el.propertyName.text : el.name.text
+                reExports.push({ sourceSpec: spec, resolvedFile, exportedName: el.name.text, importedName: origName })
+            }
+        }
+        else if (ts.isNamespaceExport(stmt.exportClause)) {
+            reExports.push({ sourceSpec: spec, resolvedFile, exportedName: stmt.exportClause.name.text, importedName: '*' })
+        }
+        return
+    }
+    if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+            if (el.isTypeOnly) continue
+            const localName = el.propertyName ? el.propertyName.text : el.name.text
+            addExport(localName, el.name.text)
+        }
+    }
+}
+
+function recordStatementExports(
+    stmt: ts.Statement,
+    normFile: string,
+    allNormFiles: ReadonlySet<string>,
+    reExports: ReExportEntry[],
+    addExport: (localName: string, exportName: string) => void,
+): void {
+    if (ts.isExportDeclaration(stmt)) {
+        recordExportDeclaration(stmt, normFile, allNormFiles, reExports, addExport)
+        return
+    }
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+        const expr = unwrapExpr(stmt.expression)
+        addExport(ts.isIdentifier(expr) ? expr.text : '__default__', 'default')
+        return
+    }
+    if (ts.isVariableStatement(stmt)) {
+        const hasExport = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
+        if (!hasExport) return
+        for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name)) addExport(decl.name.text, decl.name.text)
+        }
+        return
+    }
+    if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
+        const hasExport = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
+        const hasDefault = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword)
+        if (hasExport && stmt.name) {
+            addExport(stmt.name.text, hasDefault ? 'default' : stmt.name.text)
+        }
+    }
+}
+
 function extractFileBindings(
     normFile: string,
     origFile: string,
     sf: ts.SourceFile,
     allNormFiles: ReadonlySet<string>,
+    facts?: SemanticFacts,
 ): FileBindings {
     const jotaiNamed = new Map<string, string>()
     const jotaiNamespaces = new Set<string>()
@@ -678,138 +774,34 @@ function extractFileBindings(
         exportedToLocal.set(exportName, localName)
     }
 
-    for (const stmt of sf.statements) {
-        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            const clause = stmt.importClause
-            if (!clause || clause.isTypeOnly) continue
-            const spec = stmt.moduleSpecifier.text
+    for (const imp of getFileImports(origFile, sf, facts).values()) {
+        if (imp.isTypeOnly) continue
+        const spec = imp.source
+        const isLib = recordLibraryImportBinding(
+            spec,
+            imp.imported,
+            imp.localName,
+            jotaiNamed,
+            jotaiNamespaces,
+            recoilNamed,
+            recoilNamespaces,
+            valtioNamed,
+            valtioNamespaces,
+        )
+        if (!isLib) {
+            const resolvedFile = resolveSpecifier(normFile, spec, allNormFiles)
+            if (resolvedFile) {
+                localImports.set(imp.localName, {
+                    sourceSpec: spec,
+                    resolvedFile,
+                    importedName: imp.imported,
+                })
+            }
+        }
+    }
 
-            if (isJotaiModule(spec) || isRecoilModule(spec) || isValtioModule(spec)) {
-                const namedMap = isJotaiModule(spec)
-                    ? jotaiNamed
-                    : isRecoilModule(spec)
-                        ? recoilNamed
-                        : valtioNamed
-                const nsSet = isJotaiModule(spec)
-                    ? jotaiNamespaces
-                    : isRecoilModule(spec)
-                        ? recoilNamespaces
-                        : valtioNamespaces
-                if (clause.namedBindings) {
-                    if (ts.isNamespaceImport(clause.namedBindings)) {
-                        nsSet.add(clause.namedBindings.name.text)
-                    }
-                    else if (ts.isNamedImports(clause.namedBindings)) {
-                        for (const el of clause.namedBindings.elements) {
-                            if (el.isTypeOnly) continue
-                            const origName = el.propertyName ? el.propertyName.text : el.name.text
-                            namedMap.set(el.name.text, origName)
-                        }
-                    }
-                }
-            }
-            else {
-                const resolvedFile = resolveSpecifier(normFile, spec, allNormFiles)
-                if (resolvedFile) {
-                    if (clause.name) {
-                        localImports.set(clause.name.text, {
-                            sourceSpec: spec,
-                            resolvedFile,
-                            importedName: 'default',
-                        })
-                    }
-                    if (clause.namedBindings) {
-                        if (ts.isNamespaceImport(clause.namedBindings)) {
-                            localImports.set(clause.namedBindings.name.text, {
-                                sourceSpec: spec,
-                                resolvedFile,
-                                importedName: '*',
-                            })
-                        }
-                        else if (ts.isNamedImports(clause.namedBindings)) {
-                            for (const el of clause.namedBindings.elements) {
-                                if (el.isTypeOnly) continue
-                                const origName = el.propertyName ? el.propertyName.text : el.name.text
-                                localImports.set(el.name.text, {
-                                    sourceSpec: spec,
-                                    resolvedFile,
-                                    importedName: origName,
-                                })
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        else if (ts.isExportDeclaration(stmt)) {
-            if (stmt.isTypeOnly) continue
-            if (stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
-                const spec = stmt.moduleSpecifier.text
-                const resolvedFile = resolveSpecifier(normFile, spec, allNormFiles)
-                if (!resolvedFile) continue
-                if (!stmt.exportClause) {
-                    reExports.push({
-                        sourceSpec: spec,
-                        resolvedFile,
-                        exportedName: '*',
-                        importedName: '*',
-                    })
-                }
-                else if (ts.isNamedExports(stmt.exportClause)) {
-                    for (const el of stmt.exportClause.elements) {
-                        if (el.isTypeOnly) continue
-                        const origName = el.propertyName ? el.propertyName.text : el.name.text
-                        reExports.push({
-                            sourceSpec: spec,
-                            resolvedFile,
-                            exportedName: el.name.text,
-                            importedName: origName,
-                        })
-                    }
-                }
-                else if (ts.isNamespaceExport(stmt.exportClause)) {
-                    reExports.push({
-                        sourceSpec: spec,
-                        resolvedFile,
-                        exportedName: stmt.exportClause.name.text,
-                        importedName: '*',
-                    })
-                }
-            }
-            else if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
-                for (const el of stmt.exportClause.elements) {
-                    if (el.isTypeOnly) continue
-                    const localName = el.propertyName ? el.propertyName.text : el.name.text
-                    addExport(localName, el.name.text)
-                }
-            }
-        }
-        else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-            const expr = unwrapExpr(stmt.expression)
-            if (ts.isIdentifier(expr)) {
-                addExport(expr.text, 'default')
-            }
-            else {
-                addExport('__default__', 'default')
-            }
-        }
-        else if (ts.isVariableStatement(stmt)) {
-            const hasExport = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
-            if (hasExport) {
-                for (const decl of stmt.declarationList.declarations) {
-                    if (ts.isIdentifier(decl.name)) {
-                        addExport(decl.name.text, decl.name.text)
-                    }
-                }
-            }
-        }
-        else if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
-            const hasExport = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
-            const hasDefault = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword)
-            if (hasExport && stmt.name) {
-                addExport(stmt.name.text, hasDefault ? 'default' : stmt.name.text)
-            }
-        }
+    for (const stmt of sf.statements) {
+        recordStatementExports(stmt, normFile, allNormFiles, reExports, addExport)
     }
 
     return {
@@ -1512,6 +1504,65 @@ function checkAtomInRender(
     walk(fn.body)
 }
 
+const JOTAI_USE_ATOM_SET = new Set(['useAtom'])
+const RECOIL_USE_STATE_SET = new Set(['useRecoilState'])
+
+function checkWriteOnlyHookDecl(
+    decl: ts.VariableDeclaration,
+    fnBody: ts.ConciseBody,
+    componentName: string,
+    bindings: FileBindings,
+    hasJotai: boolean,
+    hasRecoil: boolean,
+    memoLeaks: AtomMemoLeak[],
+): void {
+    if (!ts.isArrayBindingPattern(decl.name) || !decl.initializer) return
+    const init = unwrapExpr(decl.initializer)
+    if (!ts.isCallExpression(init)) return
+
+    const isJotai = hasJotai
+        && matchLibCall(init, bindings.jotaiNamed, bindings.jotaiNamespaces, JOTAI_USE_ATOM_SET) !== null
+    const isRecoil = !isJotai
+        && hasRecoil
+        && matchLibCall(init, bindings.recoilNamed, bindings.recoilNamespaces, RECOIL_USE_STATE_SET) !== null
+    if ((!isJotai && !isRecoil) || decl.name.elements.length < 2) return
+
+    const el0 = decl.name.elements[0]
+    const el1 = decl.name.elements[1]
+    if (ts.isOmittedExpression(el1)) return
+
+    const firstIgnored = ts.isOmittedExpression(el0)
+        || (ts.isBindingElement(el0)
+            && ts.isIdentifier(el0.name)
+            && !isIdentifierReferencedInScope(fnBody, el0.name.text, el0.name))
+    if (!firstIgnored || isSuppressedAtNode(bindings.sf, decl, bindings.suppressions, bindings.lineOf)) return
+
+    const argText = init.arguments[0] ? init.arguments[0].getText(bindings.sf).trim() : 'atom'
+    const line = bindings.lineOf(init.getStart(bindings.sf))
+    if (isJotai) {
+        memoLeaks.push({
+            kind: 'atom-write-only-use-atom',
+            file: bindings.origFile,
+            component: componentName,
+            symbol: argText,
+            line,
+            detail: `useAtom(${argText}) in ${componentName} discards the atom value and only binds the setter, causing unnecessary re-renders on every update.`,
+            fix: `Use useSetAtom(${argText}) instead of useAtom(${argText}) so this component does not subscribe to value updates.`,
+        })
+    }
+    else {
+        memoLeaks.push({
+            kind: 'recoil-write-only-state',
+            file: bindings.origFile,
+            component: componentName,
+            symbol: argText,
+            line,
+            detail: `useRecoilState(${argText}) in ${componentName} discards the state value and only binds the setter, causing unnecessary re-renders on every update.`,
+            fix: `Use useSetRecoilState(${argText}) instead of useRecoilState(${argText}) so this component does not subscribe to state updates.`,
+        })
+    }
+}
+
 function checkWriteOnlyStateHooks(
     fn: FunctionNode,
     componentName: string,
@@ -1519,74 +1570,21 @@ function checkWriteOnlyStateHooks(
     memoLeaks: AtomMemoLeak[],
 ): void {
     if (!fn.body) return
-    const jotaiUseAtomSet = new Set(['useAtom'])
-    const recoilUseStateSet = new Set(['useRecoilState'])
     const hasJotai = bindings.jotaiNamed.size > 0 || bindings.jotaiNamespaces.size > 0
     const hasRecoil = bindings.recoilNamed.size > 0 || bindings.recoilNamespaces.size > 0
     if (!hasJotai && !hasRecoil) return
 
+    const fnBody = fn.body
     const walk = (n: ts.Node) => {
         if (ts.isTypeNode(n)) return
-        if (n !== fn.body && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
-
-        if (ts.isVariableDeclaration(n) && ts.isArrayBindingPattern(n.name) && n.initializer) {
-            const init = unwrapExpr(n.initializer)
-            if (ts.isCallExpression(init)) {
-                const isJotai = hasJotai
-                    && matchLibCall(init, bindings.jotaiNamed, bindings.jotaiNamespaces, jotaiUseAtomSet) !== null
-                const isRecoil = !isJotai
-                    && hasRecoil
-                    && matchLibCall(init, bindings.recoilNamed, bindings.recoilNamespaces, recoilUseStateSet) !== null
-
-                if ((isJotai || isRecoil) && n.name.elements.length >= 2) {
-                    const el0 = n.name.elements[0]
-                    const el1 = n.name.elements[1]
-                    // Element 1 must be bound (not omitted)
-                    if (!ts.isOmittedExpression(el1)) {
-                        let firstIgnored = false
-                        if (ts.isOmittedExpression(el0)) {
-                            firstIgnored = true
-                        }
-                        else if (ts.isBindingElement(el0) && ts.isIdentifier(el0.name)) {
-                            const referenced = isIdentifierReferencedInScope(fn.body!, el0.name.text, el0.name)
-                            if (!referenced) {
-                                firstIgnored = true
-                            }
-                        }
-
-                        if (firstIgnored && !isSuppressedAtNode(bindings.sf, n, bindings.suppressions, bindings.lineOf)) {
-                            const argText = init.arguments[0] ? init.arguments[0].getText(bindings.sf).trim() : 'atom'
-                            if (isJotai) {
-                                memoLeaks.push({
-                                    kind: 'atom-write-only-use-atom',
-                                    file: bindings.origFile,
-                                    component: componentName,
-                                    symbol: argText,
-                                    line: bindings.lineOf(init.getStart(bindings.sf)),
-                                    detail: `useAtom(${argText}) in ${componentName} discards the atom value and only binds the setter, causing unnecessary re-renders on every update.`,
-                                    fix: `Use useSetAtom(${argText}) instead of useAtom(${argText}) so this component does not subscribe to value updates.`,
-                                })
-                            }
-                            else {
-                                memoLeaks.push({
-                                    kind: 'recoil-write-only-state',
-                                    file: bindings.origFile,
-                                    component: componentName,
-                                    symbol: argText,
-                                    line: bindings.lineOf(init.getStart(bindings.sf)),
-                                    detail: `useRecoilState(${argText}) in ${componentName} discards the state value and only binds the setter, causing unnecessary re-renders on every update.`,
-                                    fix: `Use useSetRecoilState(${argText}) instead of useRecoilState(${argText}) so this component does not subscribe to state updates.`,
-                                })
-                            }
-                        }
-                    }
-                }
-            }
+        if (n !== fnBody && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
+        if (ts.isVariableDeclaration(n)) {
+            checkWriteOnlyHookDecl(n, fnBody, componentName, bindings, hasJotai, hasRecoil, memoLeaks)
         }
         ts.forEachChild(n, walk)
     }
 
-    walk(fn.body)
+    walk(fnBody)
 }
 
 // --- Valtio: Raw Proxy Reads in Render ---
@@ -1594,6 +1592,31 @@ function checkWriteOnlyStateHooks(
 interface ValtioLocalProxyContext {
     directProxyNames: Set<string>
     namespaceProxyProps: Map<string, Set<string>> // nsLocalName -> Set<exportName>
+}
+
+function collectNamespaceProxyExports(
+    resolvedFile: string,
+    allProxies: ReadonlyMap<string, ValtioProxyDef>,
+    getBindings: (nf: string) => FileBindings | null,
+): Set<string> {
+    const proxyExports = new Set<string>()
+    const targetBindings = getBindings(resolvedFile)
+    if (!targetBindings) return proxyExports
+
+    for (const expName of targetBindings.exportedToLocal.keys()) {
+        const resolved = resolveExportedSymbol(resolvedFile, expName, getBindings)
+        if (resolved && allProxies.has(`${resolved.normFile}::${resolved.localName}`)) {
+            proxyExports.add(expName)
+        }
+    }
+    for (const re of targetBindings.reExports) {
+        if (re.exportedName === '*') continue
+        const resolved = resolveExportedSymbol(resolvedFile, re.exportedName, getBindings)
+        if (resolved && allProxies.has(`${resolved.normFile}::${resolved.localName}`)) {
+            proxyExports.add(re.exportedName)
+        }
+    }
+    return proxyExports
 }
 
 function buildValtioProxyContextForComponent(
@@ -1616,34 +1639,13 @@ function buildValtioProxyContextForComponent(
     for (const [localName, imp] of bindings.localImports) {
         if (!imp.resolvedFile) continue
         if (imp.importedName === '*') {
-            // Check all exported proxies reachable from this namespace module
-            const targetBindings = getBindings(imp.resolvedFile)
-            if (targetBindings) {
-                const proxyExports = new Set<string>()
-                for (const expName of targetBindings.exportedToLocal.keys()) {
-                    const resolved = resolveExportedSymbol(imp.resolvedFile, expName, getBindings)
-                    if (resolved && allProxies.has(`${resolved.normFile}::${resolved.localName}`)) {
-                        proxyExports.add(expName)
-                    }
-                }
-                for (const re of targetBindings.reExports) {
-                    if (re.exportedName !== '*') {
-                        const resolved = resolveExportedSymbol(imp.resolvedFile, re.exportedName, getBindings)
-                        if (resolved && allProxies.has(`${resolved.normFile}::${resolved.localName}`)) {
-                            proxyExports.add(re.exportedName)
-                        }
-                    }
-                }
-                if (proxyExports.size > 0) {
-                    namespaceProxyProps.set(localName, proxyExports)
-                }
-            }
+            const proxyExports = collectNamespaceProxyExports(imp.resolvedFile, allProxies, getBindings)
+            if (proxyExports.size > 0) namespaceProxyProps.set(localName, proxyExports)
+            continue
         }
-        else {
-            const resolved = resolveExportedSymbol(imp.resolvedFile, imp.importedName, getBindings)
-            if (resolved && allProxies.has(`${resolved.normFile}::${resolved.localName}`)) {
-                directProxyNames.add(localName)
-            }
+        const resolved = resolveExportedSymbol(imp.resolvedFile, imp.importedName, getBindings)
+        if (resolved && allProxies.has(`${resolved.normFile}::${resolved.localName}`)) {
+            directProxyNames.add(localName)
         }
     }
 
@@ -2237,15 +2239,106 @@ function extractRawImportTargets(
     return targets
 }
 
+function collectAtomFamilyPerfBugs(
+    primaryFiles: readonly FileBindings[],
+    atomFamilies: Map<string, AtomFamilyDef>,
+    normToSource: ReadonlyMap<string, string>,
+    getBindings: (nf: string) => FileBindings | null,
+    perfBugs: AtomPerfBug[],
+): void {
+    if (atomFamilies.size === 0) return
+    const hasExportedFamily = [...atomFamilies.values()].some(f => f.exported)
+    const scannedForEviction = new Set<string>()
+
+    for (const b of primaryFiles) {
+        scannedForEviction.add(b.normFile)
+        scanFileForFamilyEvictions(b, atomFamilies, getBindings)
+    }
+
+    if (hasExportedFamily) {
+        for (const [normFile, content] of normToSource) {
+            if (scannedForEviction.has(normFile)) continue
+            if (!FAMILY_EVICTION_MENTION_RE.test(content)) continue
+            const b = getBindings(normFile)
+            if (b) scanFileForFamilyEvictions(b, atomFamilies, getBindings)
+        }
+    }
+
+    for (const fam of atomFamilies.values()) {
+        if (!fam.hasEviction && !fam.suppressed) {
+            perfBugs.push({
+                kind: 'atom-family-unbounded',
+                file: fam.origFile,
+                symbol: fam.displayName,
+                line: fam.line,
+                detail: `Jotai atomFamily "${fam.displayName}" has no .setShouldRemove() eviction policy or .remove() cleanup call anywhere in the scanned sources.`,
+                fix: 'Configure family.setShouldRemove(...) or call family.remove(param) on cleanup to prevent unbounded atom cache growth.',
+            })
+        }
+    }
+}
+
+function collectComponentCheckFiles(
+    primaryFiles: readonly FileBindings[],
+    valtioProxies: ReadonlyMap<string, ValtioProxyDef>,
+    normToSource: ReadonlyMap<string, string>,
+    allNormFiles: ReadonlySet<string>,
+    getBindings: (nf: string) => FileBindings | null,
+): Map<string, FileBindings> {
+    const componentCheckFiles = new Map<string, FileBindings>()
+    for (const b of primaryFiles) {
+        componentCheckFiles.set(b.normFile, b)
+    }
+
+    const exportedProxyFiles = new Set<string>()
+    for (const p of valtioProxies.values()) {
+        if (p.exported) exportedProxyFiles.add(p.normFile)
+    }
+    if (exportedProxyFiles.size === 0) return componentCheckFiles
+
+    // Expand through barrel re-export files (up to 3 hops)
+    const proxyReachableFiles = new Set<string>(exportedProxyFiles)
+    for (let hop = 0; hop < 3; hop++) {
+        let added = false
+        for (const [normFile, content] of normToSource) {
+            if (proxyReachableFiles.has(normFile) || !content.includes('export')) continue
+            const targets = extractRawImportTargets(normFile, content, allNormFiles)
+            if (targets.some(t => proxyReachableFiles.has(t))) {
+                proxyReachableFiles.add(normFile)
+                added = true
+            }
+        }
+        if (!added) break
+    }
+
+    // Parse any component file importing from a proxy-exporting or barrel file
+    for (const [normFile, content] of normToSource) {
+        if (componentCheckFiles.has(normFile) || !content.includes('import')) continue
+        const targets = extractRawImportTargets(normFile, content, allNormFiles)
+        if (targets.some(t => proxyReachableFiles.has(t))) {
+            const b = getBindings(normFile)
+            if (b) componentCheckFiles.set(normFile, b)
+        }
+    }
+    return componentCheckFiles
+}
+
+function compareFindingEntry(
+    a: { file: string, line: number, kind: string, symbol: string },
+    b: { file: string, line: number, kind: string, symbol: string },
+): number {
+    return a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind) || a.symbol.localeCompare(b.symbol)
+}
+
 export function analyzeAtomEcosystem(
     sources: ReadonlyMap<string, string>,
+    facts?: SemanticFacts,
 ): EcosystemAtomFindings {
     const renderBugs: AtomRenderBug[] = []
     const memoLeaks: AtomMemoLeak[] = []
     const effectHazards: AtomEffectHazard[] = []
     const perfBugs: AtomPerfBug[] = []
 
-    // Build normalized path index (skipping non-code and test files)
     const normToOrig = new Map<string, string>()
     const normToSource = new Map<string, string>()
     for (const [origFile, content] of sources) {
@@ -2268,7 +2361,7 @@ export function analyzeAtomEcosystem(
         const origFile = normToOrig.get(normFile)
         if (content === undefined || origFile === undefined) return null
         const sf = getParsedSourceFile(origFile, content)
-        const b = extractFileBindings(normFile, origFile, sf, allNormFiles)
+        const b = extractFileBindings(normFile, origFile, sf, allNormFiles, facts)
         bindingsCache.set(normFile, b)
         return b
     }
@@ -2301,104 +2394,29 @@ export function analyzeAtomEcosystem(
         return { renderBugs, memoLeaks, effectHazards, perfBugs }
     }
 
-    // Pass 2: Cross-file Jotai derived atom cycle detection
+    // Pass 2 & 3: Cross-file Jotai derived atom cycles & Recoil duplicate keys
     renderBugs.push(...detectDerivedAtomCycles(derivedAtoms, getBindings))
-
-    // Pass 3: Cross-file Recoil duplicate key detection
     renderBugs.push(...detectDuplicateRecoilKeys(recoilKeySites))
 
-    // Pass 4: Jotai atomFamily eviction tracking (same-file + cross-file importers calling .remove / .setShouldRemove)
-    if (atomFamilies.size > 0) {
-        const hasExportedFamily = [...atomFamilies.values()].some(f => f.exported)
-        const scannedForEviction = new Set<string>()
+    // Pass 4: Jotai atomFamily eviction tracking
+    collectAtomFamilyPerfBugs(primaryFiles, atomFamilies, normToSource, getBindings, perfBugs)
 
-        for (const b of primaryFiles) {
-            scannedForEviction.add(b.normFile)
-            scanFileForFamilyEvictions(b, atomFamilies, getBindings)
-        }
-
-        if (hasExportedFamily) {
-            for (const [normFile, content] of normToSource) {
-                if (scannedForEviction.has(normFile)) continue
-                if (!FAMILY_EVICTION_MENTION_RE.test(content)) continue
-                const b = getBindings(normFile)
-                if (!b) continue
-                scanFileForFamilyEvictions(b, atomFamilies, getBindings)
-            }
-        }
-
-        for (const fam of atomFamilies.values()) {
-            if (!fam.hasEviction && !fam.suppressed) {
-                perfBugs.push({
-                    kind: 'atom-family-unbounded',
-                    file: fam.origFile,
-                    symbol: fam.displayName,
-                    line: fam.line,
-                    detail: `Jotai atomFamily "${fam.displayName}" has no .setShouldRemove() eviction policy or .remove() cleanup call anywhere in the scanned sources.`,
-                    fix: 'Configure family.setShouldRemove(...) or call family.remove(param) on cleanup to prevent unbounded atom cache growth.',
-                })
-            }
-        }
-    }
-
-    // Pass 5: Discover additional files that import exported Valtio proxies (even without importing `valtio`)
-    const componentCheckFiles = new Map<string, FileBindings>()
-    for (const b of primaryFiles) {
-        componentCheckFiles.set(b.normFile, b)
-    }
-
-    const exportedProxyFiles = new Set<string>()
-    for (const p of valtioProxies.values()) {
-        if (p.exported) exportedProxyFiles.add(p.normFile)
-    }
-
-    if (exportedProxyFiles.size > 0) {
-        // Expand through barrel re-export files (up to 3 hops)
-        const proxyReachableFiles = new Set<string>(exportedProxyFiles)
-        for (let hop = 0; hop < 3; hop++) {
-            let added = false
-            for (const [normFile, content] of normToSource) {
-                if (proxyReachableFiles.has(normFile)) continue
-                if (!content.includes('export')) continue
-                const targets = extractRawImportTargets(normFile, content, allNormFiles)
-                if (targets.some(t => proxyReachableFiles.has(t))) {
-                    proxyReachableFiles.add(normFile)
-                    added = true
-                }
-            }
-            if (!added) break
-        }
-
-        // Parse any component file importing from a proxy-exporting or barrel file
-        for (const [normFile, content] of normToSource) {
-            if (componentCheckFiles.has(normFile)) continue
-            if (!content.includes('import')) continue
-            const targets = extractRawImportTargets(normFile, content, allNormFiles)
-            if (targets.some(t => proxyReachableFiles.has(t))) {
-                const b = getBindings(normFile)
-                if (b) componentCheckFiles.set(normFile, b)
-            }
-        }
-    }
-
-    // Pass 6: Run component & hook diagnostics
+    // Pass 5 & 6: Discover Valtio proxy consumers & run component/hook diagnostics
+    const componentCheckFiles = collectComponentCheckFiles(
+        primaryFiles,
+        valtioProxies,
+        normToSource,
+        allNormFiles,
+        getBindings,
+    )
     for (const b of componentCheckFiles.values()) {
         analyzeComponentsAndHooksInFile(b, valtioProxies, getBindings, renderBugs, memoLeaks, effectHazards)
     }
 
-    // Deterministic sorting
-    renderBugs.sort((a, b) =>
-        a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind) || a.symbol.localeCompare(b.symbol),
-    )
-    memoLeaks.sort((a, b) =>
-        a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind) || a.symbol.localeCompare(b.symbol),
-    )
-    effectHazards.sort((a, b) =>
-        a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind) || a.symbol.localeCompare(b.symbol),
-    )
-    perfBugs.sort((a, b) =>
-        a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind) || a.symbol.localeCompare(b.symbol),
-    )
+    renderBugs.sort(compareFindingEntry)
+    memoLeaks.sort(compareFindingEntry)
+    effectHazards.sort(compareFindingEntry)
+    perfBugs.sort(compareFindingEntry)
 
     return { renderBugs, memoLeaks, effectHazards, perfBugs }
 }

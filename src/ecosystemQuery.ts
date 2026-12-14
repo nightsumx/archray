@@ -12,6 +12,8 @@
 //      - `query-fn-ignores-signal`     : inline `queryFn` calling `fetch(...)` without forwarding `signal` / an `AbortSignal`
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { getFileImports, lineOfPos, unwrapExpr } from './astUtils'
+import type { SemanticFacts } from './semanticFacts'
 
 export type QueryRenderBugKind =
     | 'query-client-in-render'
@@ -247,20 +249,6 @@ function isConcreteFunction(node: ts.Node): node is ConcreteFunction {
     )
 }
 
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
-}
-
 function collectSuppressionInfo(sf: ts.SourceFile): SuppressionInfo {
     const inlineLines = new Set<number>()
     const commentOnlyLines = new Set<number>()
@@ -333,7 +321,87 @@ function isSuppressedAtNode(
     return false
 }
 
-function collectEcosystemImports(sf: ts.SourceFile): EcosystemImports {
+function recordReactImport(orig: string, local: string, imports: EcosystemImports): void {
+    switch (orig) {
+        case 'default':
+        case '*':
+            imports.reactNamespaces.add(local)
+            break
+        case 'useState':
+            imports.useStateNames.add(local)
+            break
+        case 'useReducer':
+            imports.useReducerNames.add(local)
+            break
+        case 'useRef':
+            imports.useRefNames.add(local)
+            break
+        case 'useMemo':
+            imports.useMemoNames.add(local)
+            break
+        case 'useCallback':
+            imports.useCallbackNames.add(local)
+            break
+        case 'useEffect':
+            imports.useEffectNames.add(local)
+            break
+        case 'useLayoutEffect':
+            imports.useLayoutEffectNames.add(local)
+            break
+        case 'useContext':
+            imports.useContextNames.add(local)
+            break
+        case 'memo':
+        case 'forwardRef':
+            imports.memoOrForwardRefNames.add(local)
+            break
+    }
+}
+
+function recordTanstackImport(orig: string, local: string, imports: EcosystemImports): void {
+    imports.hasTanstack = true
+    imports.hasAny = true
+    if (orig === 'default' || orig === '*') {
+        imports.tanstackNamespaces.add(local)
+    }
+    else if (orig === 'QueryClient') {
+        imports.queryClientNames.add(local)
+    }
+    else if (TANSTACK_QUERY_HOOKS.has(orig)) {
+        imports.queryHookNames.set(local, orig)
+    }
+    else if (orig === 'queryOptions' || orig === 'infiniteQueryOptions') {
+        imports.queryOptionsNames.add(local)
+    }
+}
+
+function recordSwrImport(mod: string, orig: string, local: string, imports: EcosystemImports): void {
+    imports.hasSwr = true
+    imports.hasAny = true
+    if (orig === '*') {
+        imports.swrNamespaces.add(local)
+        return
+    }
+    if (orig === 'default') {
+        if (!SWR_DATA_HOOK_MODULES.has(mod)) return
+        const canonical = mod === 'swr/immutable'
+            ? 'useSWRImmutable'
+            : mod === 'swr/infinite'
+                ? 'useSWRInfinite'
+                : 'useSWR'
+        imports.swrHookNames.set(local, canonical)
+        return
+    }
+    if (orig === 'SWRConfig') {
+        imports.swrConfigNames.add(local)
+    }
+}
+
+function collectEcosystemImports(
+    rawFile: string,
+    sf: ts.SourceFile,
+    facts?: SemanticFacts,
+): EcosystemImports {
     const imports: EcosystemImports = {
         hasAny: false,
         hasTanstack: false,
@@ -357,110 +425,16 @@ function collectEcosystemImports(sf: ts.SourceFile): EcosystemImports {
         memoOrForwardRefNames: new Set(['memo', 'forwardRef']),
     }
 
-    for (const stmt of sf.statements) {
-        if (!ts.isImportDeclaration(stmt)) continue
-        if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue
-        const clause = stmt.importClause
-        if (!clause || clause.isTypeOnly) continue
-
-        const mod = stmt.moduleSpecifier.text
-
-        if (mod === 'react') {
-            if (clause.name) imports.reactNamespaces.add(clause.name.text)
-            const bindings = clause.namedBindings
-            if (bindings) {
-                if (ts.isNamespaceImport(bindings)) {
-                    imports.reactNamespaces.add(bindings.name.text)
-                }
-                else if (ts.isNamedImports(bindings)) {
-                    for (const spec of bindings.elements) {
-                        if (spec.isTypeOnly) continue
-                        const orig = spec.propertyName?.text ?? spec.name.text
-                        const local = spec.name.text
-                        if (orig === 'useState') imports.useStateNames.add(local)
-                        else if (orig === 'useReducer') imports.useReducerNames.add(local)
-                        else if (orig === 'useRef') imports.useRefNames.add(local)
-                        else if (orig === 'useMemo') imports.useMemoNames.add(local)
-                        else if (orig === 'useCallback') imports.useCallbackNames.add(local)
-                        else if (orig === 'useEffect') imports.useEffectNames.add(local)
-                        else if (orig === 'useLayoutEffect') imports.useLayoutEffectNames.add(local)
-                        else if (orig === 'useContext') imports.useContextNames.add(local)
-                        else if (orig === 'memo' || orig === 'forwardRef') imports.memoOrForwardRefNames.add(local)
-                    }
-                }
-            }
-            continue
+    for (const imp of getFileImports(rawFile, sf, facts).values()) {
+        if (imp.isTypeOnly) continue
+        if (imp.source === 'react') {
+            recordReactImport(imp.imported, imp.localName, imports)
         }
-
-        if (TANSTACK_MODULES.has(mod)) {
-            let boundRuntime = false
-            const bindings = clause.namedBindings
-            if (bindings) {
-                if (ts.isNamespaceImport(bindings)) {
-                    imports.tanstackNamespaces.add(bindings.name.text)
-                    boundRuntime = true
-                }
-                else if (ts.isNamedImports(bindings)) {
-                    for (const spec of bindings.elements) {
-                        if (spec.isTypeOnly) continue
-                        boundRuntime = true
-                        const orig = spec.propertyName?.text ?? spec.name.text
-                        const local = spec.name.text
-                        if (orig === 'QueryClient') imports.queryClientNames.add(local)
-                        else if (TANSTACK_QUERY_HOOKS.has(orig)) imports.queryHookNames.set(local, orig)
-                        else if (orig === 'queryOptions' || orig === 'infiniteQueryOptions') {
-                            imports.queryOptionsNames.add(local)
-                        }
-                    }
-                }
-            }
-            if (clause.name) {
-                imports.tanstackNamespaces.add(clause.name.text)
-                boundRuntime = true
-            }
-            if (boundRuntime) {
-                imports.hasTanstack = true
-                imports.hasAny = true
-            }
-            continue
+        else if (TANSTACK_MODULES.has(imp.source)) {
+            recordTanstackImport(imp.imported, imp.localName, imports)
         }
-
-        if (SWR_MODULES.has(mod)) {
-            let boundRuntime = false
-            const defaultHookCanonical = mod === 'swr/immutable'
-                ? 'useSWRImmutable'
-                : mod === 'swr/infinite'
-                    ? 'useSWRInfinite'
-                    : 'useSWR'
-            if (clause.name) {
-                boundRuntime = true
-                if (SWR_DATA_HOOK_MODULES.has(mod)) {
-                    imports.swrHookNames.set(clause.name.text, defaultHookCanonical)
-                }
-            }
-            const bindings = clause.namedBindings
-            if (bindings) {
-                if (ts.isNamespaceImport(bindings)) {
-                    boundRuntime = true
-                    imports.swrNamespaces.add(bindings.name.text)
-                }
-                else if (ts.isNamedImports(bindings)) {
-                    for (const spec of bindings.elements) {
-                        if (spec.isTypeOnly) continue
-                        boundRuntime = true
-                        const orig = spec.propertyName?.text ?? spec.name.text
-                        const local = spec.name.text
-                        if (orig === 'SWRConfig') imports.swrConfigNames.add(local)
-                        else if (orig === 'default' && SWR_DATA_HOOK_MODULES.has(mod)) {
-                            imports.swrHookNames.set(local, defaultHookCanonical)
-                        }
-                    }
-                }
-            }
-            if (boundRuntime) {
-                imports.hasSwr = true
-                imports.hasAny = true
-            }
+        else if (SWR_MODULES.has(imp.source)) {
+            recordSwrImport(imp.source, imp.imported, imp.localName, imports)
         }
     }
 
@@ -731,22 +705,225 @@ function collectReferencedIdentifiers(node: ts.Node, out: Set<string>): void {
     walk(node, new Set())
 }
 
+function recordQueryDestructuringIntoScope(
+    binding: ts.ObjectBindingPattern,
+    hookName: string,
+    scope: UnitScope,
+): void {
+    for (const el of binding.elements) {
+        const propName = el.propertyName
+            ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) ? el.propertyName.text : null)
+            : (ts.isIdentifier(el.name) ? el.name.text : null)
+        if (!propName) continue
+        const bound = new Set<string>()
+        collectBindingNames(el.name, bound)
+        if (propName === 'data') {
+            for (const b of bound) {
+                scope.queryDataVars.add(b)
+                scope.queryStatusVars.add(b)
+                scope.queryDataSourceHook.set(b, hookName)
+                scope.reactiveVars.set(b, { name: b, source: 'hook' })
+            }
+        }
+        else if (QUERY_RESULT_STATUS_PROPS.has(propName)) {
+            for (const b of bound) {
+                scope.queryStatusVars.add(b)
+            }
+        }
+    }
+}
+
+function recordStateHookBindingIntoScope(bindingName: ts.BindingName, scope: UnitScope): void {
+    if (ts.isArrayBindingPattern(bindingName)) {
+        const stateEl = bindingName.elements[0]
+        const setterEl = bindingName.elements[1]
+        let primaryStateName: string | null = null
+        if (stateEl && !ts.isOmittedExpression(stateEl)) {
+            const names = new Set<string>()
+            collectBindingNames(stateEl.name, names)
+            for (const s of names) {
+                if (!primaryStateName) primaryStateName = s
+                scope.stateVars.add(s)
+                scope.reactiveVars.set(s, { name: s, source: 'state' })
+            }
+        }
+        if (setterEl && !ts.isOmittedExpression(setterEl) && ts.isIdentifier(setterEl.name)) {
+            scope.stateSetters.set(setterEl.name.text, primaryStateName)
+        }
+        return
+    }
+    if (ts.isIdentifier(bindingName)) {
+        scope.stateVars.add(bindingName.text)
+        scope.reactiveVars.set(bindingName.text, { name: bindingName.text, source: 'state' })
+    }
+}
+
+function recordOtherHookBindingIntoScope(
+    bindingName: ts.BindingName,
+    otherHook: string,
+    scope: UnitScope,
+): void {
+    if (NON_REACTIVE_HOOKS.has(otherHook) || SERVICE_HOOK_SUFFIX_RE.test(otherHook)) {
+        return
+    }
+    if (ts.isArrayBindingPattern(bindingName)) {
+        for (let idx = 0; idx < bindingName.elements.length; idx++) {
+            const el = bindingName.elements[idx]
+            if (ts.isOmittedExpression(el)) continue
+            const bound = new Set<string>()
+            collectBindingNames(el.name, bound)
+            for (const b of bound) {
+                if (idx === 1 && (SETTER_OR_ACTION_RE.test(b) || otherHook === 'useTransition')) continue
+                if (CALLBACK_PROP_RE.test(b) || SETTER_OR_ACTION_RE.test(b)) continue
+                scope.reactiveVars.set(b, { name: b, source: 'hook' })
+            }
+        }
+        return
+    }
+    const bound = new Set<string>()
+    collectBindingNames(bindingName, bound)
+    for (const b of bound) {
+        if (CALLBACK_PROP_RE.test(b) || SETTER_OR_ACTION_RE.test(b)) continue
+        scope.reactiveVars.set(b, { name: b, source: 'hook' })
+    }
+}
+
+function recordHookCallInitializer(
+    bindingName: ts.BindingName,
+    init: ts.CallExpression,
+    imports: EcosystemImports,
+    scope: UnitScope,
+): boolean {
+    if (
+        matchReactHookCall(init, imports.useStateNames, imports.reactNamespaces)
+        || matchReactHookCall(init, imports.useReducerNames, imports.reactNamespaces)
+    ) {
+        recordStateHookBindingIntoScope(bindingName, scope)
+        return true
+    }
+
+    if (matchReactHookCall(init, imports.useRefNames, imports.reactNamespaces)) {
+        if (ts.isIdentifier(bindingName)) scope.refVars.add(bindingName.text)
+        return true
+    }
+
+    if (matchReactHookCall(init, imports.useCallbackNames, imports.reactNamespaces)) {
+        const cbArg = init.arguments[0] ? unwrapExpr(init.arguments[0]) : null
+        if (ts.isIdentifier(bindingName) && cbArg && (ts.isArrowFunction(cbArg) || ts.isFunctionExpression(cbArg))) {
+            scope.localFns.set(bindingName.text, cbArg)
+        }
+        return true
+    }
+
+    if (matchReactHookCall(init, imports.useMemoNames, imports.reactNamespaces)) {
+        const refs = new Set<string>()
+        collectReferencedIdentifiers(init, refs)
+        const reactiveDeps = expandReactiveDeps(refs, scope.reactiveVars)
+        if (reactiveDeps.size > 0) {
+            const bound = new Set<string>()
+            collectBindingNames(bindingName, bound)
+            for (const b of bound) {
+                scope.reactiveVars.set(b, { name: b, source: 'derived', derivedFrom: reactiveDeps })
+            }
+        }
+        return true
+    }
+
+    if (matchReactHookCall(init, imports.useContextNames, imports.reactNamespaces)) {
+        const bound = new Set<string>()
+        collectBindingNames(bindingName, bound)
+        for (const b of bound) {
+            if (CALLBACK_PROP_RE.test(b) || SETTER_OR_ACTION_RE.test(b)) continue
+            scope.reactiveVars.set(b, { name: b, source: 'context' })
+        }
+        return true
+    }
+
+    const queryHook = matchTanstackQueryHook(init, imports) ?? matchSwrHook(init, imports)
+    if (queryHook) {
+        if (ts.isObjectBindingPattern(bindingName)) {
+            recordQueryDestructuringIntoScope(bindingName, queryHook, scope)
+        }
+        else if (ts.isIdentifier(bindingName)) {
+            scope.queryResultVars.add(bindingName.text)
+            scope.queryDataSourceHook.set(bindingName.text, queryHook)
+            scope.reactiveVars.set(bindingName.text, { name: bindingName.text, source: 'hook' })
+        }
+        return true
+    }
+
+    const otherHook = extractHookCallName(init, imports)
+    if (otherHook) {
+        recordOtherHookBindingIntoScope(bindingName, otherHook, scope)
+        return true
+    }
+
+    return false
+}
+
+function recordScopeVariableDeclaration(
+    node: ts.VariableDeclaration,
+    imports: EcosystemImports,
+    scope: UnitScope,
+): void {
+    if (!node.initializer) return
+    const init = unwrapExpr(node.initializer)
+
+    if (ts.isIdentifier(node.name)) {
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+            scope.localFns.set(node.name.text, init)
+            return
+        }
+        scope.localConsts.set(node.name.text, init)
+    }
+
+    if (ts.isCallExpression(init) && recordHookCallInitializer(node.name, init, imports, scope)) {
+        return
+    }
+
+    // Secondary destructuring from a query result object: `const { data } = query`
+    if (ts.isIdentifier(init) && scope.queryResultVars.has(init.text) && ts.isObjectBindingPattern(node.name)) {
+        recordQueryDestructuringIntoScope(node.name, scope.queryDataSourceHook.get(init.text) ?? 'useQuery', scope)
+        return
+    }
+
+    // Plain derived local variable referencing reactive vars (e.g. `const url = \`/users/${userId}\``)
+    const refs = new Set<string>()
+    collectReferencedIdentifiers(init, refs)
+    const reactiveDeps = expandReactiveDeps(refs, scope.reactiveVars)
+    if (reactiveDeps.size === 0) return
+
+    const bound = new Set<string>()
+    collectBindingNames(node.name, bound)
+    for (const b of bound) {
+        if (CALLBACK_PROP_RE.test(b) || SETTER_OR_ACTION_RE.test(b)) continue
+        scope.reactiveVars.set(b, { name: b, source: 'derived', derivedFrom: reactiveDeps })
+    }
+}
+
 function collectUnitScope(
     fn: ConcreteFunction,
     name: string,
     kind: 'component' | 'hook',
     imports: EcosystemImports,
 ): UnitScope {
-    const reactiveVars = new Map<string, ReactiveVarInfo>()
-    const stateSetters = new Map<string, string | null>()
-    const stateVars = new Set<string>()
-    const refVars = new Set<string>()
-    const localConsts = new Map<string, ts.Expression>()
-    const localFns = new Map<string, ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration>()
-    const queryDataVars = new Set<string>()
-    const queryResultVars = new Set<string>()
-    const queryStatusVars = new Set<string>()
-    const queryDataSourceHook = new Map<string, string>()
+    const body = fn.body!
+    const scope: UnitScope = {
+        name,
+        kind,
+        fn,
+        body,
+        reactiveVars: new Map(),
+        stateSetters: new Map(),
+        stateVars: new Set(),
+        refVars: new Set(),
+        localConsts: new Map(),
+        localFns: new Map(),
+        queryDataVars: new Set(),
+        queryResultVars: new Set(),
+        queryStatusVars: new Set(),
+        queryDataSourceHook: new Map(),
+    }
 
     // 1. Collect function parameters (props / hook params)
     for (const param of fn.parameters) {
@@ -754,33 +931,7 @@ function collectUnitScope(
         collectBindingNames(param.name, paramNames)
         for (const pName of paramNames) {
             if (CALLBACK_PROP_RE.test(pName) || SETTER_OR_ACTION_RE.test(pName)) continue
-            reactiveVars.set(pName, { name: pName, source: 'param' })
-        }
-    }
-
-    const body = fn.body!
-
-    const recordQueryDestructuring = (binding: ts.ObjectBindingPattern, hookName: string) => {
-        for (const el of binding.elements) {
-            const propName = el.propertyName
-                ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) ? el.propertyName.text : null)
-                : (ts.isIdentifier(el.name) ? el.name.text : null)
-            if (!propName) continue
-            const bound = new Set<string>()
-            collectBindingNames(el.name, bound)
-            if (propName === 'data') {
-                for (const b of bound) {
-                    queryDataVars.add(b)
-                    queryStatusVars.add(b)
-                    queryDataSourceHook.set(b, hookName)
-                    reactiveVars.set(b, { name: b, source: 'hook' })
-                }
-            }
-            else if (QUERY_RESULT_STATUS_PROPS.has(propName)) {
-                for (const b of bound) {
-                    queryStatusVars.add(b)
-                }
-            }
+            scope.reactiveVars.set(pName, { name: pName, source: 'param' })
         }
     }
 
@@ -788,180 +939,19 @@ function collectUnitScope(
         if (ts.isTypeNode(node)) return
         if (node !== body && (ts.isFunctionLike(node) || ts.isClassLike(node))) {
             if (ts.isFunctionDeclaration(node) && node.name) {
-                localFns.set(node.name.text, node)
+                scope.localFns.set(node.name.text, node)
             }
             return
         }
-
         if (ts.isVariableDeclaration(node) && node.initializer) {
-            const init = unwrapExpr(node.initializer)
-
-            if (ts.isIdentifier(node.name)) {
-                if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-                    localFns.set(node.name.text, init)
-                    return
-                }
-                localConsts.set(node.name.text, init)
-            }
-
-            if (ts.isCallExpression(init)) {
-                // useState / useReducer
-                if (
-                    matchReactHookCall(init, imports.useStateNames, imports.reactNamespaces)
-                    || matchReactHookCall(init, imports.useReducerNames, imports.reactNamespaces)
-                ) {
-                    if (ts.isArrayBindingPattern(node.name)) {
-                        const stateEl = node.name.elements[0]
-                        const setterEl = node.name.elements[1]
-                        let primaryStateName: string | null = null
-                        if (stateEl && !ts.isOmittedExpression(stateEl)) {
-                            const names = new Set<string>()
-                            collectBindingNames(stateEl.name, names)
-                            for (const s of names) {
-                                if (!primaryStateName) primaryStateName = s
-                                stateVars.add(s)
-                                reactiveVars.set(s, { name: s, source: 'state' })
-                            }
-                        }
-                        if (setterEl && !ts.isOmittedExpression(setterEl) && ts.isIdentifier(setterEl.name)) {
-                            stateSetters.set(setterEl.name.text, primaryStateName)
-                        }
-                    }
-                    else if (ts.isIdentifier(node.name)) {
-                        stateVars.add(node.name.text)
-                        reactiveVars.set(node.name.text, { name: node.name.text, source: 'state' })
-                    }
-                    return
-                }
-
-                // useRef -> never reactive
-                if (matchReactHookCall(init, imports.useRefNames, imports.reactNamespaces)) {
-                    if (ts.isIdentifier(node.name)) refVars.add(node.name.text)
-                    return
-                }
-
-                // useCallback -> never reactive
-                if (matchReactHookCall(init, imports.useCallbackNames, imports.reactNamespaces)) {
-                    const cbArg = init.arguments[0] ? unwrapExpr(init.arguments[0]) : null
-                    if (ts.isIdentifier(node.name) && cbArg && (ts.isArrowFunction(cbArg) || ts.isFunctionExpression(cbArg))) {
-                        localFns.set(node.name.text, cbArg)
-                    }
-                    return
-                }
-
-                // useMemo -> derived reactive if it references any reactive variable
-                if (matchReactHookCall(init, imports.useMemoNames, imports.reactNamespaces)) {
-                    const refs = new Set<string>()
-                    collectReferencedIdentifiers(init, refs)
-                    const reactiveDeps = expandReactiveDeps(refs, reactiveVars)
-                    if (reactiveDeps.size > 0) {
-                        const bound = new Set<string>()
-                        collectBindingNames(node.name, bound)
-                        for (const b of bound) {
-                            reactiveVars.set(b, { name: b, source: 'derived', derivedFrom: reactiveDeps })
-                        }
-                    }
-                    return
-                }
-
-                // useContext -> reactive
-                if (matchReactHookCall(init, imports.useContextNames, imports.reactNamespaces)) {
-                    const bound = new Set<string>()
-                    collectBindingNames(node.name, bound)
-                    for (const b of bound) {
-                        if (CALLBACK_PROP_RE.test(b) || SETTER_OR_ACTION_RE.test(b)) continue
-                        reactiveVars.set(b, { name: b, source: 'context' })
-                    }
-                    return
-                }
-
-                // TanStack Query / SWR hooks
-                const queryHook = matchTanstackQueryHook(init, imports) ?? matchSwrHook(init, imports)
-                if (queryHook) {
-                    if (ts.isObjectBindingPattern(node.name)) {
-                        recordQueryDestructuring(node.name, queryHook)
-                    }
-                    else if (ts.isIdentifier(node.name)) {
-                        queryResultVars.add(node.name.text)
-                        queryDataSourceHook.set(node.name.text, queryHook)
-                        reactiveVars.set(node.name.text, { name: node.name.text, source: 'hook' })
-                    }
-                    return
-                }
-
-                // Other custom hooks (e.g. useAuthStore, useParams, useSearchParams, useAtom, useSelector)
-                const otherHook = extractHookCallName(init, imports)
-                if (otherHook) {
-                    if (NON_REACTIVE_HOOKS.has(otherHook) || SERVICE_HOOK_SUFFIX_RE.test(otherHook)) {
-                        return
-                    }
-                    if (ts.isArrayBindingPattern(node.name)) {
-                        for (let idx = 0; idx < node.name.elements.length; idx++) {
-                            const el = node.name.elements[idx]
-                            if (ts.isOmittedExpression(el)) continue
-                            const bound = new Set<string>()
-                            collectBindingNames(el.name, bound)
-                            for (const b of bound) {
-                                if (idx === 1 && (SETTER_OR_ACTION_RE.test(b) || otherHook === 'useTransition')) continue
-                                if (CALLBACK_PROP_RE.test(b) || SETTER_OR_ACTION_RE.test(b)) continue
-                                reactiveVars.set(b, { name: b, source: 'hook' })
-                            }
-                        }
-                    }
-                    else {
-                        const bound = new Set<string>()
-                        collectBindingNames(node.name, bound)
-                        for (const b of bound) {
-                            if (CALLBACK_PROP_RE.test(b) || SETTER_OR_ACTION_RE.test(b)) continue
-                            reactiveVars.set(b, { name: b, source: 'hook' })
-                        }
-                    }
-                    return
-                }
-            }
-
-            // Secondary destructuring from a query result object: `const { data } = query`
-            if (ts.isIdentifier(init) && queryResultVars.has(init.text) && ts.isObjectBindingPattern(node.name)) {
-                recordQueryDestructuring(node.name, queryDataSourceHook.get(init.text) ?? 'useQuery')
-                return
-            }
-
-            // Plain derived local variable referencing reactive vars (e.g. `const url = \`/users/${userId}\``)
-            const refs = new Set<string>()
-            collectReferencedIdentifiers(init, refs)
-            const reactiveDeps = expandReactiveDeps(refs, reactiveVars)
-            if (reactiveDeps.size > 0) {
-                const bound = new Set<string>()
-                collectBindingNames(node.name, bound)
-                for (const b of bound) {
-                    if (CALLBACK_PROP_RE.test(b) || SETTER_OR_ACTION_RE.test(b)) continue
-                    reactiveVars.set(b, { name: b, source: 'derived', derivedFrom: reactiveDeps })
-                }
-            }
+            recordScopeVariableDeclaration(node, imports, scope)
             return
         }
-
         ts.forEachChild(node, visitStatementOrNode)
     }
 
     visitStatementOrNode(body)
-
-    return {
-        name,
-        kind,
-        fn,
-        body,
-        reactiveVars,
-        stateSetters,
-        stateVars,
-        refVars,
-        localConsts,
-        localFns,
-        queryDataVars,
-        queryResultVars,
-        queryStatusVars,
-        queryDataSourceHook,
-    }
+    return scope
 }
 
 function expandReactiveDeps(
@@ -1123,6 +1113,59 @@ function extractMemberChain(node: ts.Expression): { root: string, path: string[]
     return null
 }
 
+function walkKeySpreadElement(
+    n: ts.SpreadElement,
+    localConsts: ReadonlyMap<string, ts.Expression>,
+    visitedConsts: Set<string>,
+    walkNode: (node: ts.Node) => void,
+): boolean {
+    const inner = unwrapExpr(n.expression)
+    if (ts.isArrayLiteralExpression(inner)) {
+        walkNode(inner)
+        return false
+    }
+    if (ts.isIdentifier(inner)) {
+        const resolved = localConsts.get(inner.text)
+        if (resolved && !visitedConsts.has(inner.text)) {
+            visitedConsts.add(inner.text)
+            walkNode(resolved)
+            visitedConsts.delete(inner.text)
+            return false
+        }
+    }
+    return true
+}
+
+function walkKeyCallExpression(
+    n: ts.CallExpression,
+    localFns: ReadonlyMap<string, ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration>,
+    visitedConsts: Set<string>,
+    imports: EcosystemImports,
+    walkNode: (node: ts.Node) => void,
+): void {
+    const callee = unwrapExpr(n.expression)
+    if (ts.isIdentifier(callee) && n.arguments.length === 0) {
+        const localFn = localFns.get(callee.text)
+        if (localFn?.body && !visitedConsts.has(`fn:${callee.text}`)) {
+            visitedConsts.add(`fn:${callee.text}`)
+            walkNode(localFn.body)
+            visitedConsts.delete(`fn:${callee.text}`)
+            return
+        }
+    }
+    if (matchReactHookCall(n, imports.useMemoNames, imports.reactNamespaces)) {
+        const cb = n.arguments[0] ? unwrapExpr(n.arguments[0]) : null
+        if (cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) {
+            walkNode(cb.body)
+            return
+        }
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+        walkNode(callee.expression)
+    }
+    for (const arg of n.arguments) walkNode(arg)
+}
+
 function collectAccessPathsInKey(
     expr: ts.Expression,
     localConsts: ReadonlyMap<string, ts.Expression>,
@@ -1137,90 +1180,39 @@ function collectAccessPathsInKey(
         if (ts.isTypeNode(n) || ts.isTypeQueryNode(n)) return
 
         if (ts.isSpreadElement(n)) {
-            const inner = unwrapExpr(n.expression)
-            if (ts.isArrayLiteralExpression(inner)) {
-                walk(inner)
-                return
-            }
-            if (ts.isIdentifier(inner)) {
-                const resolved = localConsts.get(inner.text)
-                if (resolved && !visitedConsts.has(inner.text)) {
-                    visitedConsts.add(inner.text)
-                    walk(resolved)
-                    visitedConsts.delete(inner.text)
-                    return
-                }
-            }
-            opaque = true
+            if (walkKeySpreadElement(n, localConsts, visitedConsts, walk)) opaque = true
             return
         }
-
-        // Resolve local zero-arg key helper function calls: `getKey()`
         if (ts.isCallExpression(n)) {
-            const callee = unwrapExpr(n.expression)
-            if (ts.isIdentifier(callee) && n.arguments.length === 0) {
-                const localFn = localFns.get(callee.text)
-                if (localFn?.body && !visitedConsts.has(`fn:${callee.text}`)) {
-                    visitedConsts.add(`fn:${callee.text}`)
-                    walk(localFn.body)
-                    visitedConsts.delete(`fn:${callee.text}`)
-                    return
-                }
-            }
-            // Also unwrap `useMemo(() => [...], [...])`
-            if (matchReactHookCall(n, imports.useMemoNames, imports.reactNamespaces)) {
-                const cb = n.arguments[0] ? unwrapExpr(n.arguments[0]) : null
-                if (cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) {
-                    walk(cb.body)
-                    return
-                }
-            }
-            // Walk call arguments and callee expression (skipping method name itself)
-            if (ts.isPropertyAccessExpression(callee)) {
-                walk(callee.expression)
-            }
-            for (const arg of n.arguments) walk(arg)
+            walkKeyCallExpression(n, localFns, visitedConsts, imports, walk)
             return
         }
-
         if (ts.isPropertyAccessExpression(n)) {
-            // If this is the callee of a call expression (like `id.trim()`), the receiver is the data path
             const chain = extractMemberChain(n)
-            if (chain) {
-                paths.push(chain.path)
-                // Also record root if a local const is being accessed
-                return
-            }
-            walk(n.expression)
+            if (chain) paths.push(chain.path)
+            else walk(n.expression)
             return
         }
-
         if (ts.isElementAccessExpression(n)) {
             const chain = extractMemberChain(n)
             if (chain) paths.push(chain.path)
             const arg = unwrapExpr(n.argumentExpression)
-            if (!ts.isStringLiteral(arg) && !ts.isNumericLiteral(arg)) {
-                walk(arg)
-            }
+            if (!ts.isStringLiteral(arg) && !ts.isNumericLiteral(arg)) walk(arg)
             if (!chain) walk(n.expression)
             return
         }
-
         if (ts.isPropertyAssignment(n)) {
             if (ts.isComputedPropertyName(n.name)) walk(n.name.expression)
             walk(n.initializer)
             return
         }
-
         if (ts.isShorthandPropertyAssignment(n)) {
             paths.push([n.name.text])
             if (n.objectAssignmentInitializer) walk(n.objectAssignmentInitializer)
             return
         }
-
         if (ts.isIdentifier(n)) {
             paths.push([n.text])
-            // If this identifier is a local const derived expression (e.g. `const id = filter.id`), also walk its initializer
             const resolved = localConsts.get(n.text)
             if (resolved && !visitedConsts.has(n.text)) {
                 visitedConsts.add(n.text)
@@ -1237,6 +1229,126 @@ function collectAccessPathsInKey(
     return { paths, opaque }
 }
 
+function collectBlockDeclaredNames(block: ts.Block, target: Set<string>): void {
+    for (const stmt of block.statements) {
+        if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+                collectBindingNames(d.name, target)
+            }
+        }
+        else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+            target.add(stmt.name.text)
+        }
+    }
+}
+
+function walkReactiveCallExpr(
+    n: ts.CallExpression,
+    shadowed: ReadonlySet<string>,
+    reactiveVars: ReadonlyMap<string, ReactiveVarInfo>,
+    refs: AccessRef[],
+    walkNode: (node: ts.Node, s: ReadonlySet<string>) => void,
+): boolean {
+    const callee = unwrapExpr(n.expression)
+    if (ts.isIdentifier(callee)) {
+        if (!shadowed.has(callee.text) && reactiveVars.has(callee.text)) {
+            refs.push({ root: callee.text, path: [callee.text], isCalleeOnly: true, isServiceMethodReceiver: false })
+        }
+        for (const arg of n.arguments) walkNode(arg, shadowed)
+        return true
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+        const methodName = callee.name.text
+        const receiverChain = extractMemberChain(callee.expression)
+        if (receiverChain && !shadowed.has(receiverChain.root) && reactiveVars.has(receiverChain.root)) {
+            const info = reactiveVars.get(receiverChain.root)!
+            const isServiceReceiver = !SAFE_DATA_METHODS.has(methodName)
+                && (info.source === 'context' || info.source === 'hook' || info.source === 'param')
+            const isPropsCallback = receiverChain.root === 'props' && CALLBACK_PROP_RE.test(methodName)
+            if (!isPropsCallback) {
+                refs.push({
+                    root: receiverChain.root,
+                    path: receiverChain.path,
+                    isCalleeOnly: false,
+                    isServiceMethodReceiver: isServiceReceiver && info.source !== 'state',
+                })
+            }
+        }
+        else {
+            walkNode(callee.expression, shadowed)
+        }
+        for (const arg of n.arguments) walkNode(arg, shadowed)
+        return true
+    }
+    return false
+}
+
+function walkReactiveAccessExpr(
+    n: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+    shadowed: ReadonlySet<string>,
+    reactiveVars: ReadonlyMap<string, ReactiveVarInfo>,
+    refs: AccessRef[],
+    walkNode: (node: ts.Node, s: ReadonlySet<string>) => void,
+): void {
+    const chain = extractMemberChain(n)
+    if (ts.isPropertyAccessExpression(n)) {
+        if (chain && !shadowed.has(chain.root) && reactiveVars.has(chain.root)) {
+            if (chain.root === 'props' && chain.path.length >= 2 && (CALLBACK_PROP_RE.test(chain.path[1]) || chain.path[1] === 'children')) {
+                return
+            }
+            refs.push({ root: chain.root, path: chain.path, isCalleeOnly: false, isServiceMethodReceiver: false })
+            return
+        }
+        walkNode(n.expression, shadowed)
+        return
+    }
+    if (chain && !shadowed.has(chain.root) && reactiveVars.has(chain.root)) {
+        refs.push({ root: chain.root, path: chain.path, isCalleeOnly: false, isServiceMethodReceiver: false })
+    }
+    else {
+        walkNode(n.expression, shadowed)
+    }
+    const arg = unwrapExpr(n.argumentExpression)
+    if (!ts.isStringLiteral(arg) && !ts.isNumericLiteral(arg)) {
+        walkNode(arg, shadowed)
+    }
+}
+
+function walkReactiveScopeContainer(
+    n: ts.Node,
+    fnNode: ts.Node,
+    shadowed: ReadonlySet<string>,
+    walkNode: (node: ts.Node, s: ReadonlySet<string>) => void,
+): boolean {
+    if (ts.isBlock(n)) {
+        const nextShadow = new Set(shadowed)
+        collectBlockDeclaredNames(n, nextShadow)
+        for (const stmt of n.statements) walkNode(stmt, nextShadow)
+        return true
+    }
+    if (ts.isForStatement(n) || ts.isForInStatement(n) || ts.isForOfStatement(n)) {
+        const nextShadow = new Set(shadowed)
+        if (n.initializer && ts.isVariableDeclarationList(n.initializer)) {
+            for (const d of n.initializer.declarations) collectBindingNames(d.name, nextShadow)
+        }
+        ts.forEachChild(n, ch => walkNode(ch, nextShadow))
+        return true
+    }
+    if (ts.isCatchClause(n)) {
+        const nextShadow = new Set(shadowed)
+        if (n.variableDeclaration) collectBindingNames(n.variableDeclaration.name, nextShadow)
+        walkNode(n.block, nextShadow)
+        return true
+    }
+    if (n !== fnNode && isConcreteFunction(n)) {
+        const nextShadow = new Set(shadowed)
+        for (const p of n.parameters) collectBindingNames(p.name, nextShadow)
+        if (n.body) walkNode(n.body, nextShadow)
+        return true
+    }
+    return false
+}
+
 function collectReactiveRefsInFn(
     fnNode: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | ts.MethodDeclaration,
     reactiveVars: ReadonlyMap<string, ReactiveVarInfo>,
@@ -1247,65 +1359,21 @@ function collectReactiveRefsInFn(
     const initialShadow = new Set<string>()
     for (const p of fnNode.parameters) collectBindingNames(p.name, initialShadow)
 
-    const collectBlockDecls = (block: ts.Block, target: Set<string>) => {
-        for (const stmt of block.statements) {
-            if (ts.isVariableStatement(stmt)) {
-                for (const d of stmt.declarationList.declarations) {
-                    collectBindingNames(d.name, target)
-                }
-            }
-            else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-                target.add(stmt.name.text)
-            }
-        }
-    }
-
     const walk = (n: ts.Node, shadowed: ReadonlySet<string>) => {
         if (ts.isTypeNode(n) || ts.isTypeQueryNode(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) {
             return
         }
-
-        if (ts.isBlock(n)) {
-            const nextShadow = new Set(shadowed)
-            collectBlockDecls(n, nextShadow)
-            for (const stmt of n.statements) walk(stmt, nextShadow)
-            return
-        }
-
-        if (ts.isForStatement(n) || ts.isForInStatement(n) || ts.isForOfStatement(n)) {
-            const nextShadow = new Set(shadowed)
-            if (n.initializer && ts.isVariableDeclarationList(n.initializer)) {
-                for (const d of n.initializer.declarations) collectBindingNames(d.name, nextShadow)
-            }
-            ts.forEachChild(n, ch => walk(ch, nextShadow))
-            return
-        }
-
-        if (ts.isCatchClause(n)) {
-            const nextShadow = new Set(shadowed)
-            if (n.variableDeclaration) collectBindingNames(n.variableDeclaration.name, nextShadow)
-            walk(n.block, nextShadow)
-            return
-        }
-
-        if (n !== fnNode && isConcreteFunction(n)) {
-            const nextShadow = new Set(shadowed)
-            for (const p of n.parameters) collectBindingNames(p.name, nextShadow)
-            if (n.body) walk(n.body, nextShadow)
-            return
-        }
+        if (walkReactiveScopeContainer(n, fnNode, shadowed, walk)) return
 
         if (ts.isVariableDeclaration(n)) {
             if (n.initializer) walk(n.initializer, shadowed)
             return
         }
-
         if (ts.isPropertyAssignment(n)) {
             if (ts.isComputedPropertyName(n.name)) walk(n.name.expression, shadowed)
             walk(n.initializer, shadowed)
             return
         }
-
         if (ts.isShorthandPropertyAssignment(n)) {
             const id = n.name.text
             if (!shadowed.has(id) && reactiveVars.has(id)) {
@@ -1314,97 +1382,19 @@ function collectReactiveRefsInFn(
             if (n.objectAssignmentInitializer) walk(n.objectAssignmentInitializer, shadowed)
             return
         }
-
-        if (ts.isCallExpression(n)) {
-            const callee = unwrapExpr(n.expression)
-            // Direct call `fn(...)`: if `fn` is an identifier, it's being invoked as a function (callback/helper)
-            if (ts.isIdentifier(callee)) {
-                if (!shadowed.has(callee.text) && reactiveVars.has(callee.text)) {
-                    refs.push({ root: callee.text, path: [callee.text], isCalleeOnly: true, isServiceMethodReceiver: false })
-                }
-                for (const arg of n.arguments) walk(arg, shadowed)
-                return
-            }
-            // Method call `obj.method(...)`
-            if (ts.isPropertyAccessExpression(callee)) {
-                const methodName = callee.name.text
-                const receiverChain = extractMemberChain(callee.expression)
-                if (receiverChain && !shadowed.has(receiverChain.root) && reactiveVars.has(receiverChain.root)) {
-                    const info = reactiveVars.get(receiverChain.root)!
-                    const isServiceReceiver = !SAFE_DATA_METHODS.has(methodName)
-                        && (info.source === 'context' || info.source === 'hook' || info.source === 'param')
-                    // For `props.onSomething(...)`, ignore callback method calls on `props`
-                    const isPropsCallback = receiverChain.root === 'props' && CALLBACK_PROP_RE.test(methodName)
-                    if (!isPropsCallback) {
-                        refs.push({
-                            root: receiverChain.root,
-                            path: receiverChain.path,
-                            isCalleeOnly: false,
-                            isServiceMethodReceiver: isServiceReceiver && info.source !== 'state',
-                        })
-                    }
-                }
-                else {
-                    walk(callee.expression, shadowed)
-                }
-                for (const arg of n.arguments) walk(arg, shadowed)
-                return
-            }
-        }
-
-        if (ts.isPropertyAccessExpression(n)) {
-            const chain = extractMemberChain(n)
-            if (chain && !shadowed.has(chain.root) && reactiveVars.has(chain.root)) {
-                // Skip `props.onClick` / `props.children`
-                if (chain.root === 'props' && chain.path.length >= 2 && (CALLBACK_PROP_RE.test(chain.path[1]) || chain.path[1] === 'children')) {
-                    return
-                }
-                refs.push({
-                    root: chain.root,
-                    path: chain.path,
-                    isCalleeOnly: false,
-                    isServiceMethodReceiver: false,
-                })
-                return
-            }
-            walk(n.expression, shadowed)
+        if (ts.isCallExpression(n) && walkReactiveCallExpr(n, shadowed, reactiveVars, refs, walk)) {
             return
         }
-
-        if (ts.isElementAccessExpression(n)) {
-            const chain = extractMemberChain(n)
-            if (chain && !shadowed.has(chain.root) && reactiveVars.has(chain.root)) {
-                refs.push({
-                    root: chain.root,
-                    path: chain.path,
-                    isCalleeOnly: false,
-                    isServiceMethodReceiver: false,
-                })
-            }
-            else {
-                walk(n.expression, shadowed)
-            }
-            const arg = unwrapExpr(n.argumentExpression)
-            if (!ts.isStringLiteral(arg) && !ts.isNumericLiteral(arg)) {
-                walk(arg, shadowed)
-            }
+        if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+            walkReactiveAccessExpr(n, shadowed, reactiveVars, refs, walk)
             return
         }
-
         if (ts.isIdentifier(n)) {
-            if (
-                ts.isBreakOrContinueStatement(n.parent)
-                || (ts.isLabeledStatement(n.parent) && n.parent.label === n)
-            ) {
+            if (ts.isBreakOrContinueStatement(n.parent) || (ts.isLabeledStatement(n.parent) && n.parent.label === n)) {
                 return
             }
             if (!shadowed.has(n.text) && reactiveVars.has(n.text)) {
-                refs.push({
-                    root: n.text,
-                    path: [n.text],
-                    isCalleeOnly: false,
-                    isServiceMethodReceiver: false,
-                })
+                refs.push({ root: n.text, path: [n.text], isCalleeOnly: false, isServiceMethodReceiver: false })
             }
             return
         }
@@ -1518,6 +1508,70 @@ interface ExtractedQueryCall {
     isInlineFn: boolean
 }
 
+function resolveQueryFnExpr(
+    expr: ts.Expression,
+    localFns?: ReadonlyMap<string, ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration>,
+): { fnNode: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | null, isInlineFn: boolean } {
+    const init = unwrapExpr(expr)
+    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+        return { fnNode: init, isInlineFn: true }
+    }
+    if (ts.isIdentifier(init) && localFns?.has(init.text)) {
+        return { fnNode: localFns.get(init.text)!, isInlineFn: false }
+    }
+    return { fnNode: null, isInlineFn: false }
+}
+
+function unwrapQueryOptionsArg(expr: ts.Expression, imports: EcosystemImports): ts.Expression {
+    const u = unwrapExpr(expr)
+    if (!ts.isCallExpression(u) || !u.arguments[0]) return u
+    const callee = unwrapExpr(u.expression)
+    const isQueryOpts = (ts.isIdentifier(callee) && imports.queryOptionsNames.has(callee.text))
+        || (
+            ts.isPropertyAccessExpression(callee)
+            && ts.isIdentifier(callee.expression)
+            && imports.tanstackNamespaces.has(callee.expression.text)
+            && (callee.name.text === 'queryOptions' || callee.name.text === 'infiniteQueryOptions')
+        )
+    return isQueryOpts ? unwrapExpr(u.arguments[0]) : u
+}
+
+function extractQueryPropsFromObject(
+    obj: ts.ObjectLiteralExpression,
+    localFns?: ReadonlyMap<string, ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration>,
+): {
+    keyExpr: ts.Expression | null
+    fnNode: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | ts.MethodDeclaration | null
+    isInlineFn: boolean
+} {
+    let keyExpr: ts.Expression | null = null
+    let fnNode: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | ts.MethodDeclaration | null = null
+    let isInlineFn = false
+
+    for (const prop of obj.properties) {
+        if (ts.isPropertyAssignment(prop)) {
+            const propName = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null
+            if (propName === 'queryKey') keyExpr = prop.initializer
+            else if (propName === 'queryFn') ({ fnNode, isInlineFn } = resolveQueryFnExpr(prop.initializer, localFns))
+        }
+        else if (ts.isShorthandPropertyAssignment(prop)) {
+            if (prop.name.text === 'queryKey') keyExpr = prop.name
+            else if (prop.name.text === 'queryFn' && localFns?.has('queryFn')) {
+                fnNode = localFns.get('queryFn')!
+                isInlineFn = false
+            }
+        }
+        else if (ts.isMethodDeclaration(prop)) {
+            const propName = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null
+            if (propName === 'queryFn') {
+                fnNode = prop
+                isInlineFn = true
+            }
+        }
+    }
+    return { keyExpr, fnNode, isInlineFn }
+}
+
 function extractTanstackQueryCall(
     call: ts.CallExpression,
     imports: EcosystemImports,
@@ -1526,79 +1580,15 @@ function extractTanstackQueryCall(
     const hookName = matchTanstackQueryHook(call, imports)
     if (!hookName || call.arguments.length === 0) return null
 
-    let firstArg = unwrapExpr(call.arguments[0])
-    // Unwrap `queryOptions({ queryKey, queryFn })`
-    if (ts.isCallExpression(firstArg)) {
-        const callee = unwrapExpr(firstArg.expression)
-        const isQueryOpts = (ts.isIdentifier(callee) && imports.queryOptionsNames.has(callee.text))
-            || (
-                ts.isPropertyAccessExpression(callee)
-                && ts.isIdentifier(callee.expression)
-                && imports.tanstackNamespaces.has(callee.expression.text)
-                && (callee.name.text === 'queryOptions' || callee.name.text === 'infiniteQueryOptions')
-            )
-        if (isQueryOpts && firstArg.arguments[0]) {
-            firstArg = unwrapExpr(firstArg.arguments[0])
-        }
-    }
-
-    // Object options form: `useQuery({ queryKey, queryFn })`
+    const firstArg = unwrapQueryOptionsArg(call.arguments[0], imports)
     if (ts.isObjectLiteralExpression(firstArg)) {
-        let keyExpr: ts.Expression | null = null
-        let fnNode: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | ts.MethodDeclaration | null = null
-        let isInlineFn = false
-
-        for (const prop of firstArg.properties) {
-            if (ts.isPropertyAssignment(prop)) {
-                const propName = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null
-                if (propName === 'queryKey') {
-                    keyExpr = prop.initializer
-                }
-                else if (propName === 'queryFn') {
-                    const init = unwrapExpr(prop.initializer)
-                    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-                        fnNode = init
-                        isInlineFn = true
-                    }
-                    else if (ts.isIdentifier(init) && localFns?.has(init.text)) {
-                        fnNode = localFns.get(init.text)!
-                        isInlineFn = false
-                    }
-                }
-            }
-            else if (ts.isShorthandPropertyAssignment(prop)) {
-                if (prop.name.text === 'queryKey') {
-                    keyExpr = prop.name
-                }
-                else if (prop.name.text === 'queryFn' && localFns?.has('queryFn')) {
-                    fnNode = localFns.get('queryFn')!
-                    isInlineFn = false
-                }
-            }
-            else if (ts.isMethodDeclaration(prop)) {
-                const propName = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null
-                if (propName === 'queryFn') {
-                    fnNode = prop
-                    isInlineFn = true
-                }
-            }
-        }
-        return { hookName, keyExpr, fnNode, isInlineFn }
+        const props = extractQueryPropsFromObject(firstArg, localFns)
+        return { hookName, ...props }
     }
 
     // Legacy 2-arg / 3-arg form: `useQuery(queryKey, queryFn, options?)`
     if (call.arguments.length >= 2) {
-        const secondArg = unwrapExpr(call.arguments[1])
-        let fnNode: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | null = null
-        let isInlineFn = false
-        if (ts.isArrowFunction(secondArg) || ts.isFunctionExpression(secondArg)) {
-            fnNode = secondArg
-            isInlineFn = true
-        }
-        else if (ts.isIdentifier(secondArg) && localFns?.has(secondArg.text)) {
-            fnNode = localFns.get(secondArg.text)!
-            isInlineFn = false
-        }
+        const { fnNode, isInlineFn } = resolveQueryFnExpr(call.arguments[1], localFns)
         return { hookName, keyExpr: firstArg, fnNode, isInlineFn }
     }
 
@@ -1829,6 +1819,21 @@ function checkQueryDataEffectMirror(
     walkUnit(scope.body)
 }
 
+function recordTaintedVarStmt(
+    stmt: ts.VariableStatement,
+    scope: UnitScope,
+    localTainted: Set<string>,
+): void {
+    for (const d of stmt.declarationList.declarations) {
+        if (!d.initializer) continue
+        const hit = exprUsesQueryData(d.initializer, scope.queryDataVars, scope.queryResultVars, localTainted)
+        if (!hit) continue
+        const names = new Set<string>()
+        collectBindingNames(d.name, names)
+        for (const nm of names) localTainted.add(nm)
+    }
+}
+
 function findUnguardedMirrorInEffect(
     body: ts.ConciseBody,
     scope: UnitScope,
@@ -1856,53 +1861,28 @@ function findUnguardedMirrorInEffect(
             const callee = unwrapExpr(u.expression)
             if (ts.isIdentifier(callee) && scope.stateSetters.has(callee.text) && u.arguments.length >= 1) {
                 const arg0 = unwrapExpr(u.arguments[0])
-                // Functional updater `setState(prev => ...)` explicitly merges/checks previous state -> skip
-                if (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0)) {
-                    return null
-                }
+                if (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0)) return null
                 const dataRef = exprUsesQueryData(arg0, scope.queryDataVars, scope.queryResultVars, localTainted)
-                if (dataRef) {
-                    return { setter: callee.text, dataRef }
-                }
+                if (dataRef) return { setter: callee.text, dataRef }
             }
         }
         return null
     }
 
     const inspectStmtList = (stmts: readonly ts.Statement[], underGuard: boolean): { setter: string, dataRef: string } | null => {
-        let blockGuarded = underGuard
+        if (underGuard) return null
         for (const stmt of stmts) {
-            if (blockGuarded) return null
             if (ts.isVariableStatement(stmt)) {
-                for (const d of stmt.declarationList.declarations) {
-                    if (d.initializer) {
-                        const hit = exprUsesQueryData(d.initializer, scope.queryDataVars, scope.queryResultVars, localTainted)
-                        if (hit) {
-                            const names = new Set<string>()
-                            collectBindingNames(d.name, names)
-                            for (const nm of names) localTainted.add(nm)
-                        }
-                    }
-                }
+                recordTaintedVarStmt(stmt, scope, localTainted)
                 continue
             }
             if (ts.isIfStatement(stmt)) {
                 const isGuard = isDirtyOrInitGuardCondition(stmt.expression, scope)
-                // Early return guard protects the rest of the block: `if (isDirty) return` / `if (initializedRef.current) return`
-                if (isGuard && stmtExitsBlock(stmt.thenStatement)) {
-                    blockGuarded = true
-                    continue
-                }
-                if (isGuard) {
-                    // Guarded `if (!isDirty) { setDraft(data) }` -> skip both branches
-                    continue
-                }
-                const thenHit = inspectStmt(stmt.thenStatement, false)
-                if (thenHit) return thenHit
-                if (stmt.elseStatement) {
-                    const elseHit = inspectStmt(stmt.elseStatement, false)
-                    if (elseHit) return elseHit
-                }
+                if (isGuard && stmtExitsBlock(stmt.thenStatement)) return null
+                if (isGuard) continue
+                const branchHit = inspectStmt(stmt.thenStatement, false)
+                    ?? (stmt.elseStatement ? inspectStmt(stmt.elseStatement, false) : null)
+                if (branchHit) return branchHit
                 continue
             }
             const hit = inspectStmt(stmt, false)
@@ -2238,17 +2218,19 @@ function checkSwrCacheProviderInRender(
 // ---------------------------------------------------------------------------
 
 function analyzeFile(
+    rawFile: string,
     file: string,
     source: string,
     renderBugs: QueryRenderBug[],
     effectHazards: QueryEffectHazard[],
     perfBugs: QueryPerfBug[],
+    facts?: SemanticFacts,
 ): void {
     const sf = getParsedSourceFile(file, source)
-    const imports = collectEcosystemImports(sf)
+    const imports = collectEcosystemImports(rawFile, sf, facts)
     if (!imports.hasAny) return
 
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+    const lineOf = (pos: number) => lineOfPos(sf, pos)
     const suppressions = collectSuppressionInfo(sf)
 
     // File-wide check for inline queryFn ignoring AbortSignal
@@ -2275,6 +2257,7 @@ function analyzeFile(
 
 export function analyzeQueryEcosystem(
     sources: ReadonlyMap<string, string>,
+    facts?: SemanticFacts,
 ): EcosystemQueryFindings {
     const renderBugs: QueryRenderBug[] = []
     const memoLeaks: QueryMemoLeak[] = []
@@ -2286,7 +2269,7 @@ export function analyzeQueryEcosystem(
         if (!SUPPORTED_EXT_RE.test(file)) continue
         if (TEST_FILE_RE.test(file)) continue
         if (!FAST_GATE_RE.test(source)) continue
-        analyzeFile(file, source, renderBugs, effectHazards, perfBugs)
+        analyzeFile(rawFile, file, source, renderBugs, effectHazards, perfBugs, facts)
     }
 
     renderBugs.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))

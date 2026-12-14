@@ -17,6 +17,8 @@
 import path from 'node:path'
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { getFileImports, lineOfPos, unwrapExpr } from './astUtils'
+import type { SemanticFacts } from './semanticFacts'
 
 export type NextRscRenderBugKind =
     | 'rsc-client-api-in-server'
@@ -260,24 +262,6 @@ function isAnalyzableCodeFile(normFile: string): boolean {
     return true
 }
 
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
-}
-
-function lineOfPos(sf: ts.SourceFile, pos: number): number {
-    return sf.getLineAndCharacterOfPosition(pos).line + 1
-}
-
 function collectSuppressedLines(sf: ts.SourceFile): Set<number> {
     const suppressed = new Set<number>()
     if (!SUPPRESSION_COMMENT_RE.test(sf.text)) return suppressed
@@ -490,6 +474,32 @@ function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
     }
 }
 
+function collectVarDeclListNames(list: ts.VariableDeclarationList, out: Set<string>): void {
+    for (const decl of list.declarations) {
+        collectBindingNames(decl.name, out)
+    }
+}
+
+function collectStatementDeclaredNames(stmt: ts.Statement, out: Set<string>): void {
+    if (ts.isVariableStatement(stmt)) {
+        collectVarDeclListNames(stmt.declarationList, out)
+        return
+    }
+    if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+        out.add(stmt.name.text)
+        return
+    }
+    if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+        if (stmt.importClause.name) out.add(stmt.importClause.name.text)
+        const nb = stmt.importClause.namedBindings
+        if (!nb) return
+        if (ts.isNamespaceImport(nb)) out.add(nb.name.text)
+        else {
+            for (const el of nb.elements) out.add(el.name.text)
+        }
+    }
+}
+
 function collectScopeDeclaredNames(scope: ts.Node, out: Set<string>): void {
     if (ts.isFunctionLike(scope)) {
         for (const param of scope.parameters) {
@@ -508,43 +518,19 @@ function collectScopeDeclaredNames(scope: ts.Node, out: Set<string>): void {
     }
     if (ts.isForStatement(scope)) {
         if (scope.initializer && ts.isVariableDeclarationList(scope.initializer)) {
-            for (const decl of scope.initializer.declarations) {
-                collectBindingNames(decl.name, out)
-            }
+            collectVarDeclListNames(scope.initializer, out)
         }
         return
     }
     if (ts.isForOfStatement(scope) || ts.isForInStatement(scope)) {
         if (ts.isVariableDeclarationList(scope.initializer)) {
-            for (const decl of scope.initializer.declarations) {
-                collectBindingNames(decl.name, out)
-            }
+            collectVarDeclListNames(scope.initializer, out)
         }
         return
     }
     if (ts.isBlock(scope) || ts.isSourceFile(scope)) {
         for (const stmt of scope.statements) {
-            if (ts.isVariableStatement(stmt)) {
-                for (const decl of stmt.declarationList.declarations) {
-                    collectBindingNames(decl.name, out)
-                }
-            }
-            else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-                out.add(stmt.name.text)
-            }
-            else if (ts.isClassDeclaration(stmt) && stmt.name) {
-                out.add(stmt.name.text)
-            }
-            else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
-                if (stmt.importClause.name) out.add(stmt.importClause.name.text)
-                const nb = stmt.importClause.namedBindings
-                if (nb) {
-                    if (ts.isNamespaceImport(nb)) out.add(nb.name.text)
-                    else {
-                        for (const el of nb.elements) out.add(el.name.text)
-                    }
-                }
-            }
+            collectStatementDeclaredNames(stmt, out)
         }
     }
 }
@@ -750,51 +736,61 @@ function isNodeDescendantOf(node: ts.Node, ancestor: ts.Node): boolean {
     return false
 }
 
+function isBranchGuardedByParent(
+    cur: ts.Node,
+    parent: ts.Node,
+    targetNames: ReadonlySet<string>,
+): boolean {
+    if (ts.isIfStatement(parent)) {
+        const g = matchTypeofGuardExpr(parent.expression, targetNames)
+        if (g === 'defined' && cur === parent.thenStatement) return true
+        if (g === 'undefined' && parent.elseStatement && cur === parent.elseStatement) return true
+        return false
+    }
+    if (ts.isConditionalExpression(parent)) {
+        const g = matchTypeofGuardExpr(parent.condition, targetNames)
+        if (g === 'defined' && cur === parent.whenTrue) return true
+        if (g === 'undefined' && cur === parent.whenFalse) return true
+        return false
+    }
+    if (ts.isBinaryExpression(parent) && cur === parent.right) {
+        if (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+            return matchTypeofGuardExpr(parent.left, targetNames) === 'defined'
+        }
+        if (parent.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+            return matchTypeofGuardExpr(parent.left, targetNames) === 'undefined'
+        }
+    }
+    return false
+}
+
+function hasPriorEarlyExitGuard(
+    cur: ts.Node,
+    parent: ts.Block | ts.SourceFile,
+    targetNames: ReadonlySet<string>,
+): boolean {
+    for (const stmt of parent.statements) {
+        if (stmt === cur || isNodeDescendantOf(cur, stmt)) break
+        if (!ts.isIfStatement(stmt) || stmt.elseStatement) continue
+        if (
+            matchTypeofGuardExpr(stmt.expression, targetNames) === 'undefined'
+            && statementAlwaysExits(stmt.thenStatement)
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
 function isGuardedByTypeof(node: ts.Node, targetNames: ReadonlySet<string>): boolean {
     let cur: ts.Node | undefined = node
     while (cur && cur.parent) {
         const parent: ts.Node = cur.parent
-        if (ts.isIfStatement(parent)) {
-            const g = matchTypeofGuardExpr(parent.expression, targetNames)
-            if (g === 'defined' && cur === parent.thenStatement) return true
-            if (g === 'undefined' && parent.elseStatement && cur === parent.elseStatement) return true
+        if (isBranchGuardedByParent(cur, parent, targetNames)) return true
+        if ((ts.isBlock(parent) || ts.isSourceFile(parent)) && hasPriorEarlyExitGuard(cur, parent, targetNames)) {
+            return true
         }
-        else if (ts.isConditionalExpression(parent)) {
-            const g = matchTypeofGuardExpr(parent.condition, targetNames)
-            if (g === 'defined' && cur === parent.whenTrue) return true
-            if (g === 'undefined' && cur === parent.whenFalse) return true
-        }
-        else if (ts.isBinaryExpression(parent)) {
-            if (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && cur === parent.right) {
-                if (matchTypeofGuardExpr(parent.left, targetNames) === 'defined') return true
-            }
-            if (parent.operatorToken.kind === ts.SyntaxKind.BarBarToken && cur === parent.right) {
-                if (matchTypeofGuardExpr(parent.left, targetNames) === 'undefined') return true
-            }
-        }
-        else if (ts.isBlock(parent) || ts.isSourceFile(parent)) {
-            // Check prior statements in this block/file for early-return/throw guard:
-            // `if (typeof window === 'undefined') return ...`
-            for (const stmt of parent.statements) {
-                if (stmt === cur || isNodeDescendantOf(cur, stmt)) break
-                if (ts.isIfStatement(stmt) && !stmt.elseStatement) {
-                    if (
-                        matchTypeofGuardExpr(stmt.expression, targetNames) === 'undefined'
-                        && statementAlwaysExits(stmt.thenStatement)
-                    ) {
-                        return true
-                    }
-                }
-            }
-        }
-        else if (ts.isFunctionLike(parent)) {
-            // Stop at function boundaries (a guard outside a callback doesn't guarantee when the callback runs,
-            // EXCEPT wait: if a callback is created inside `if (typeof window !== 'undefined')`, it only executes
-            // on client too, so actually continuing past function boundary would be permissive; stopping is safer
-            // unless we want callbacks inside guarded blocks to be allowed. Continuing past inline callbacks
-            // created inside `if (typeof window !== 'undefined')` prevents FP on guarded event listeners!)
-            if (ts.isFunctionDeclaration(parent)) break
-        }
+        if (ts.isFunctionDeclaration(parent)) break
         cur = parent
     }
     return false
@@ -807,6 +803,7 @@ function parseFileInfo(
     normFile: string,
     source: string,
     normSet: ReadonlySet<string>,
+    facts?: SemanticFacts,
 ): ParsedFileInfo {
     const sf = getParsedSourceFile(rawFile, source)
     const { hasUseClient, hasUseServer } = detectDirectives(sf)
@@ -829,29 +826,21 @@ function parseFileInfo(
         })
     }
 
+    for (const imp of getFileImports(rawFile, sf, facts).values()) {
+        if (isNextPackageSpec(imp.source)) hasNextImport = true
+        if (imp.isTypeOnly) continue
+        if (imp.imported === '*') {
+            namespaceImports.set(imp.localName, imp.source)
+        }
+        else {
+            namedImports.set(imp.localName, { spec: imp.source, importedName: imp.imported })
+        }
+    }
+
     for (const stmt of sf.statements) {
         if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
             const spec = stmt.moduleSpecifier.text
             if (isNextPackageSpec(spec)) hasNextImport = true
-            const clause = stmt.importClause
-            if (clause && !clause.isTypeOnly) {
-                if (clause.name) {
-                    namedImports.set(clause.name.text, { spec, importedName: 'default' })
-                }
-                const nb = clause.namedBindings
-                if (nb) {
-                    if (ts.isNamespaceImport(nb)) {
-                        namespaceImports.set(nb.name.text, spec)
-                    }
-                    else {
-                        for (const el of nb.elements) {
-                            if (el.isTypeOnly) continue
-                            const importedName = el.propertyName ? el.propertyName.text : el.name.text
-                            namedImports.set(el.name.text, { spec, importedName })
-                        }
-                    }
-                }
-            }
             if (!hasTypeOnlyRuntimeSkip(stmt)) {
                 recordRuntimeEdge(spec, stmt)
             }
@@ -899,6 +888,95 @@ function parseFileInfo(
 
 // ─── Rule 1: rsc-client-api-in-server ────────────────────────────────────────
 
+type Rule1EmitFn = (node: ts.Node, symbol: string, detail: string, fix: string) => void
+
+function checkServerClientHookCall(
+    call: ts.CallExpression,
+    info: ParsedFileInfo,
+    emit: Rule1EmitFn,
+): void {
+    const { namedImports, namespaceImports } = info
+    const serverLabel = info.hasUseServer ? "Action ('use server')" : 'Component'
+    const callee = unwrapExpr(call.expression)
+
+    if (ts.isIdentifier(callee)) {
+        const localName = callee.text
+        const imported = namedImports.get(localName)
+        if (imported) {
+            const isReactPkg = imported.spec === 'react' || imported.spec === 'react-dom' || imported.spec.startsWith('react/')
+            const isNextNavPkg = imported.spec === 'next/navigation' || imported.spec === 'next/router'
+            if (isReactPkg && REACT_CLIENT_HOOKS.has(imported.importedName)) {
+                emit(
+                    call,
+                    imported.importedName,
+                    `Client-only React hook \`${imported.importedName}()\` is called inside a Server ${serverLabel} (${info.rawFile}).`,
+                    `Move interactive state/effects into a dedicated Client Component with a leading \`'use client'\` directive, or add \`'use client'\` if this file must run on the client.`,
+                )
+            }
+            else if (isNextNavPkg && NEXT_CLIENT_NAV_HOOKS.has(imported.importedName)) {
+                emit(
+                    call,
+                    imported.importedName,
+                    `Client-only Next.js navigation hook \`${imported.importedName}()\` from \`${imported.spec}\` is called inside a Server ${serverLabel}.`,
+                    `Extract navigation logic into a \`'use client'\` leaf component, or read route params/searchParams from Server Component props.`,
+                )
+            }
+        }
+        else if (REACT_CLIENT_HOOKS.has(localName) && !isIdentifierShadowed(callee, localName, true)) {
+            emit(
+                call,
+                localName,
+                `Client-only React hook \`${localName}()\` is called inside a Server ${serverLabel} (${info.rawFile}).`,
+                `Move interactive state/effects into a dedicated Client Component with a leading \`'use client'\` directive, or add \`'use client'\` if this file must run on the client.`,
+            )
+        }
+        return
+    }
+
+    if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
+        const objName = callee.expression.text
+        const propName = callee.name.text
+        const nsSpec = namespaceImports.get(objName) ?? namedImports.get(objName)?.spec
+        const isReactNs = nsSpec === 'react' || nsSpec === 'react-dom' || objName === 'React'
+        const isNextNavNs = nsSpec === 'next/navigation' || nsSpec === 'next/router'
+        if (isReactNs && REACT_CLIENT_HOOKS.has(propName)) {
+            emit(
+                call,
+                propName,
+                `Client-only React hook \`${objName}.${propName}()\` is called inside a Server ${serverLabel}.`,
+                `Move interactive state/effects into a dedicated Client Component with a leading \`'use client'\` directive.`,
+            )
+        }
+        else if (isNextNavNs && NEXT_CLIENT_NAV_HOOKS.has(propName)) {
+            emit(
+                call,
+                propName,
+                `Client-only Next.js navigation hook \`${objName}.${propName}()\` is called inside a Server ${serverLabel}.`,
+                `Extract navigation logic into a \`'use client'\` leaf component, or read params/searchParams from Server Component props.`,
+            )
+        }
+    }
+}
+
+function checkServerInteractiveJsx(
+    jsx: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+    emit: Rule1EmitFn,
+): void {
+    if (!ts.isIdentifier(jsx.tagName) || !/^[a-z]/.test(jsx.tagName.text)) return
+    const tag = jsx.tagName.text
+    for (const prop of jsx.attributes.properties) {
+        if (!ts.isJsxAttribute(prop) || !ts.isIdentifier(prop.name)) continue
+        const attrName = prop.name.text
+        if (!INTERACTIVE_JSX_EVENTS.has(attrName)) continue
+        emit(
+            prop,
+            `${tag}.${attrName}`,
+            `Interactive event handler \`${attrName}\` on intrinsic \`<${tag}>\` in a Server Component cannot be serialized across the RSC boundary.`,
+            `Extract the interactive \`<${tag}>\` into a small \`'use client'\` component, or use \`<form action={serverAction}>\` for server mutations.`,
+        )
+    }
+}
+
 function analyzeRule1ClientApiInServer(
     info: ParsedFileInfo,
     isNextAppRouterRepo: boolean,
@@ -910,10 +988,10 @@ function analyzeRule1ClientApiInServer(
     const isConfirmedServerFile = info.hasUseServer || isAppRouterServerFile
     if (!isConfirmedServerFile) return
 
-    const { sf, suppressedLines, namedImports, namespaceImports } = info
+    const { sf, suppressedLines } = info
     const seen = new Set<string>()
 
-    const emit = (node: ts.Node, symbol: string, detail: string, fix: string) => {
+    const emit: Rule1EmitFn = (node, symbol, detail, fix) => {
         if (isSuppressedAtNode(sf, node, suppressedLines)) return
         const line = lineOfPos(sf, node.getStart(sf))
         const dedupKey = `${symbol}:${line}`
@@ -933,99 +1011,25 @@ function analyzeRule1ClientApiInServer(
     const walk = (n: ts.Node) => {
         if (ts.isTypeNode(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return
 
-        // 1A. Client-only React hooks & Next.js navigation hooks
         if (ts.isCallExpression(n)) {
-            const callee = unwrapExpr(n.expression)
-            if (ts.isIdentifier(callee)) {
-                const localName = callee.text
-                const imported = namedImports.get(localName)
-                if (imported) {
-                    const isReactPkg = imported.spec === 'react' || imported.spec === 'react-dom' || imported.spec.startsWith('react/')
-                    const isNextNavPkg = imported.spec === 'next/navigation' || imported.spec === 'next/router'
-                    if (isReactPkg && REACT_CLIENT_HOOKS.has(imported.importedName)) {
-                        emit(
-                            n,
-                            imported.importedName,
-                            `Client-only React hook \`${imported.importedName}()\` is called inside a Server ${info.hasUseServer ? "Action ('use server')" : 'Component'} (${info.rawFile}).`,
-                            `Move interactive state/effects into a dedicated Client Component with a leading \`'use client'\` directive, or add \`'use client'\` if this file must run on the client.`,
-                        )
-                    }
-                    else if (isNextNavPkg && NEXT_CLIENT_NAV_HOOKS.has(imported.importedName)) {
-                        emit(
-                            n,
-                            imported.importedName,
-                            `Client-only Next.js navigation hook \`${imported.importedName}()\` from \`${imported.spec}\` is called inside a Server ${info.hasUseServer ? "Action ('use server')" : 'Component'}.`,
-                            `Extract navigation logic into a \`'use client'\` leaf component, or read route params/searchParams from Server Component props.`,
-                        )
-                    }
-                }
-                else if (REACT_CLIENT_HOOKS.has(localName) && !isIdentifierShadowed(callee, localName, true)) {
-                    emit(
-                        n,
-                        localName,
-                        `Client-only React hook \`${localName}()\` is called inside a Server ${info.hasUseServer ? "Action ('use server')" : 'Component'} (${info.rawFile}).`,
-                        `Move interactive state/effects into a dedicated Client Component with a leading \`'use client'\` directive, or add \`'use client'\` if this file must run on the client.`,
-                    )
-                }
-            }
-            else if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
-                const objName = callee.expression.text
-                const propName = callee.name.text
-                const nsSpec = namespaceImports.get(objName) ?? namedImports.get(objName)?.spec
-                const isReactNs = nsSpec === 'react' || nsSpec === 'react-dom' || objName === 'React'
-                const isNextNavNs = nsSpec === 'next/navigation' || nsSpec === 'next/router'
-                if (isReactNs && REACT_CLIENT_HOOKS.has(propName)) {
-                    emit(
-                        n,
-                        propName,
-                        `Client-only React hook \`${objName}.${propName}()\` is called inside a Server ${info.hasUseServer ? "Action ('use server')" : 'Component'}.`,
-                        `Move interactive state/effects into a dedicated Client Component with a leading \`'use client'\` directive.`,
-                    )
-                }
-                else if (isNextNavNs && NEXT_CLIENT_NAV_HOOKS.has(propName)) {
-                    emit(
-                        n,
-                        propName,
-                        `Client-only Next.js navigation hook \`${objName}.${propName}()\` is called inside a Server ${info.hasUseServer ? "Action ('use server')" : 'Component'}.`,
-                        `Extract navigation logic into a \`'use client'\` leaf component, or read params/searchParams from Server Component props.`,
-                    )
-                }
-            }
+            checkServerClientHookCall(n, info, emit)
         }
-
-        // 1B. Unguarded browser globals (window, document, localStorage, sessionStorage)
-        if (ts.isIdentifier(n) && BROWSER_GLOBALS.has(n.text)) {
-            if (isGlobalIdentifierReference(n) && !isIdentifierShadowed(n, n.text, true)) {
-                const guardTargets = new Set<string>(['window', n.text])
-                if (!isGuardedByTypeof(n, guardTargets)) {
-                    emit(
-                        n,
-                        n.text,
-                        `Unguarded browser global \`${n.text}\` accessed in a Server ${info.hasUseServer ? "Action ('use server')" : 'Component'}; throws ReferenceError during SSR/RSC execution.`,
-                        `Move browser DOM/storage access into a \`'use client'\` component inside \`useEffect\`, or guard with \`typeof window !== 'undefined'\`.`,
-                    )
-                }
-            }
+        else if (
+            ts.isIdentifier(n)
+            && BROWSER_GLOBALS.has(n.text)
+            && isGlobalIdentifierReference(n)
+            && !isIdentifierShadowed(n, n.text, true)
+            && !isGuardedByTypeof(n, new Set<string>(['window', n.text]))
+        ) {
+            emit(
+                n,
+                n.text,
+                `Unguarded browser global \`${n.text}\` accessed in a Server ${info.hasUseServer ? "Action ('use server')" : 'Component'}; throws ReferenceError during SSR/RSC execution.`,
+                `Move browser DOM/storage access into a \`'use client'\` component inside \`useEffect\`, or guard with \`typeof window !== 'undefined'\`.`,
+            )
         }
-
-        // 1C. Interactive event handler props on intrinsic HTML JSX elements
-        if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
-            if (ts.isIdentifier(n.tagName) && /^[a-z]/.test(n.tagName.text)) {
-                const tag = n.tagName.text
-                for (const prop of n.attributes.properties) {
-                    if (ts.isJsxAttribute(prop) && ts.isIdentifier(prop.name)) {
-                        const attrName = prop.name.text
-                        if (INTERACTIVE_JSX_EVENTS.has(attrName)) {
-                            emit(
-                                prop,
-                                `${tag}.${attrName}`,
-                                `Interactive event handler \`${attrName}\` on intrinsic \`<${tag}>\` in a Server Component cannot be serialized across the RSC boundary.`,
-                                `Extract the interactive \`<${tag}>\` into a small \`'use client'\` component, or use \`<form action={serverAction}>\` for server mutations.`,
-                            )
-                        }
-                    }
-                }
-            }
+        else if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+            checkServerInteractiveJsx(n, emit)
         }
 
         ts.forEachChild(n, walk)
@@ -1036,88 +1040,89 @@ function analyzeRule1ClientApiInServer(
 
 // ─── Rule 2: rsc-server-secret-in-client ─────────────────────────────────────
 
+interface ClientImportQueueItem {
+    file: ParsedFileInfo
+    chain: string[]
+    rootEdge: RuntimeImportEdge
+}
+
+function reportClientServerImport(
+    clientInfo: ParsedFileInfo,
+    forbiddenPkg: string,
+    rootEdge: RuntimeImportEdge,
+    chain: readonly string[],
+    sourceFile: ParsedFileInfo,
+    isDirect: boolean,
+    reportedPkgs: Set<string>,
+    renderBugs: NextRscRenderBug[],
+): void {
+    if (reportedPkgs.has(forbiddenPkg)) return
+    if (isSuppressedAtNode(clientInfo.sf, rootEdge.node, clientInfo.suppressedLines)) return
+    reportedPkgs.add(forbiddenPkg)
+    const chainStr = `${chain.join(' -> ')} -> ${forbiddenPkg}`
+    renderBugs.push({
+        kind: 'rsc-server-secret-in-client',
+        file: clientInfo.rawFile,
+        component: findPrimaryExportedComponent(clientInfo.sf),
+        symbol: forbiddenPkg,
+        line: rootEdge.line,
+        detail: isDirect
+            ? `\`'use client'\` module directly imports server-only package \`${forbiddenPkg}\` (${chainStr}), leaking server code into the client bundle or breaking the build.`
+            : `\`'use client'\` module transitively imports server-only package \`${forbiddenPkg}\` via runtime import chain: ${chainStr}.`,
+        fix: isDirect
+            ? `Remove the server import from \`${clientInfo.rawFile}\`, use \`import type\` if only types are needed, or invoke a \`'use server'\` Server Action / Route Handler instead.`
+            : `Break the runtime import chain from \`${clientInfo.rawFile}\` (use \`import type\` for types, split client-safe helpers out of \`${sourceFile.rawFile}\`, or expose server logic via a \`'use server'\` action).`,
+    })
+}
+
+function checkClientModuleServerSecrets(
+    clientInfo: ParsedFileInfo,
+    fileMap: ReadonlyMap<string, ParsedFileInfo>,
+    renderBugs: NextRscRenderBug[],
+): void {
+    const visited = new Set<string>([clientInfo.normFile])
+    const reportedPkgs = new Set<string>()
+    const queue: ClientImportQueueItem[] = []
+
+    const tryEnqueue = (edge: RuntimeImportEdge, chain: readonly string[], rootEdge: RuntimeImportEdge) => {
+        if (!edge.resolvedFile || visited.has(edge.resolvedFile)) return
+        const target = fileMap.get(edge.resolvedFile)
+        // Importing a `'use server'` module from `'use client'` IS valid in RSC (compiled to RPC stub)
+        if (!target || target.hasUseServer) return
+        visited.add(edge.resolvedFile)
+        queue.push({ file: target, chain: [...chain, target.rawFile], rootEdge })
+    }
+
+    for (const edge of clientInfo.runtimeImports) {
+        if (edge.forbiddenPkg) {
+            reportClientServerImport(clientInfo, edge.forbiddenPkg, edge, [clientInfo.rawFile], clientInfo, true, reportedPkgs, renderBugs)
+        }
+        else {
+            tryEnqueue(edge, [clientInfo.rawFile], edge)
+        }
+    }
+
+    let head = 0
+    while (head < queue.length) {
+        const cur = queue[head++]
+        for (const edge of cur.file.runtimeImports) {
+            if (edge.forbiddenPkg) {
+                reportClientServerImport(clientInfo, edge.forbiddenPkg, cur.rootEdge, cur.chain, cur.file, false, reportedPkgs, renderBugs)
+            }
+            else {
+                tryEnqueue(edge, cur.chain, cur.rootEdge)
+            }
+        }
+    }
+}
+
 function analyzeRule2ServerSecretInClient(
     fileMap: ReadonlyMap<string, ParsedFileInfo>,
     renderBugs: NextRscRenderBug[],
 ): void {
     for (const clientInfo of fileMap.values()) {
         if (!clientInfo.hasUseClient) continue
-
-        // BFS from clientInfo across runtime imports; stop at `'use server'` modules!
-        interface QueueItem {
-            file: ParsedFileInfo
-            chain: string[]
-            rootEdge: RuntimeImportEdge
-        }
-
-        const visited = new Set<string>([clientInfo.normFile])
-        const reportedPkgs = new Set<string>()
-        const queue: QueueItem[] = []
-
-        for (const edge of clientInfo.runtimeImports) {
-            if (edge.forbiddenPkg) {
-                if (reportedPkgs.has(edge.forbiddenPkg)) continue
-                if (isSuppressedAtNode(clientInfo.sf, edge.node, clientInfo.suppressedLines)) continue
-                reportedPkgs.add(edge.forbiddenPkg)
-                const chainStr = `${clientInfo.rawFile} -> ${edge.forbiddenPkg}`
-                renderBugs.push({
-                    kind: 'rsc-server-secret-in-client',
-                    file: clientInfo.rawFile,
-                    component: findPrimaryExportedComponent(clientInfo.sf),
-                    symbol: edge.forbiddenPkg,
-                    line: edge.line,
-                    detail: `\`'use client'\` module directly imports server-only package \`${edge.forbiddenPkg}\` (${chainStr}), leaking server code into the client bundle or breaking the build.`,
-                    fix: `Remove the server import from \`${clientInfo.rawFile}\`, use \`import type\` if only types are needed, or invoke a \`'use server'\` Server Action / Route Handler instead.`,
-                })
-                continue
-            }
-            if (edge.resolvedFile && !visited.has(edge.resolvedFile)) {
-                const target = fileMap.get(edge.resolvedFile)
-                if (!target) continue
-                // Importing a `'use server'` module from `'use client'` IS valid in RSC (compiled to RPC stub)
-                if (target.hasUseServer) continue
-                visited.add(edge.resolvedFile)
-                queue.push({
-                    file: target,
-                    chain: [clientInfo.rawFile, target.rawFile],
-                    rootEdge: edge,
-                })
-            }
-        }
-
-        let head = 0
-        while (head < queue.length) {
-            const cur = queue[head++]
-            for (const edge of cur.file.runtimeImports) {
-                if (edge.forbiddenPkg) {
-                    if (reportedPkgs.has(edge.forbiddenPkg)) continue
-                    if (isSuppressedAtNode(clientInfo.sf, cur.rootEdge.node, clientInfo.suppressedLines)) continue
-                    reportedPkgs.add(edge.forbiddenPkg)
-                    const chainStr = `${cur.chain.join(' -> ')} -> ${edge.forbiddenPkg}`
-                    renderBugs.push({
-                        kind: 'rsc-server-secret-in-client',
-                        file: clientInfo.rawFile,
-                        component: findPrimaryExportedComponent(clientInfo.sf),
-                        symbol: edge.forbiddenPkg,
-                        line: cur.rootEdge.line,
-                        detail: `\`'use client'\` module transitively imports server-only package \`${edge.forbiddenPkg}\` via runtime import chain: ${chainStr}.`,
-                        fix: `Break the runtime import chain from \`${clientInfo.rawFile}\` (use \`import type\` for types, split client-safe helpers out of \`${cur.file.rawFile}\`, or expose server logic via a \`'use server'\` action).`,
-                    })
-                    continue
-                }
-                if (edge.resolvedFile && !visited.has(edge.resolvedFile)) {
-                    const next = fileMap.get(edge.resolvedFile)
-                    if (!next) continue
-                    if (next.hasUseServer) continue
-                    visited.add(edge.resolvedFile)
-                    queue.push({
-                        file: next,
-                        chain: [...cur.chain, next.rawFile],
-                        rootEdge: cur.rootEdge,
-                    })
-                }
-            }
-        }
+        checkClientModuleServerSecrets(clientInfo, fileMap, renderBugs)
     }
 }
 
@@ -1434,15 +1439,90 @@ interface CollectedServerFns {
     topLevelFns: Map<string, ts.FunctionLikeDeclaration>
 }
 
+interface ServerEntryFlags {
+    hasUseServer: boolean
+    isRouteHandler: boolean
+    isPageOrLayout: boolean
+}
+
+function isServerEntryExportName(
+    name: string,
+    allowDefault: boolean,
+    flags: ServerEntryFlags,
+): boolean {
+    if (flags.hasUseServer) return true
+    if (flags.isRouteHandler && HTTP_ROUTE_METHODS.has(name)) return true
+    if (flags.isPageOrLayout && (allowDefault || /^[A-Z]/.test(name))) return true
+    return false
+}
+
+function collectServerEntryFromStatement(
+    stmt: ts.Statement,
+    flags: ServerEntryFlags,
+    topLevelFns: Map<string, ts.FunctionLikeDeclaration>,
+    reExportedNames: Set<string>,
+    addEntry: (name: string, fn: ts.FunctionLikeDeclaration) => void,
+): void {
+    if (ts.isFunctionDeclaration(stmt) && stmt.body) {
+        const isDefault = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)
+        const name = stmt.name?.text ?? (isDefault ? 'default' : null)
+        if (!name) return
+        topLevelFns.set(name, stmt)
+        if (hasModifier(stmt, ts.SyntaxKind.ExportKeyword) && isServerEntryExportName(name, isDefault, flags)) {
+            addEntry(name, stmt)
+        }
+        return
+    }
+    if (ts.isVariableStatement(stmt)) {
+        const isExported = hasModifier(stmt, ts.SyntaxKind.ExportKeyword)
+        for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
+            const fn = unwrapFnFromInitializer(decl.initializer)
+            if (!fn) continue
+            const name = decl.name.text
+            topLevelFns.set(name, fn)
+            if (isExported && isServerEntryExportName(name, false, flags)) {
+                addEntry(name, fn)
+            }
+        }
+        return
+    }
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+        const u = unwrapExpr(stmt.expression)
+        if (ts.isIdentifier(u)) {
+            reExportedNames.add(u.text)
+            return
+        }
+        const fn = unwrapFnFromInitializer(u)
+        if (fn && (flags.hasUseServer || flags.isPageOrLayout)) {
+            addEntry('default', fn)
+        }
+        return
+    }
+    if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+            const localName = el.propertyName ? el.propertyName.text : el.name.text
+            const exportedName = el.name.text
+            const fn = topLevelFns.get(localName)
+            if (fn && isServerEntryExportName(exportedName, exportedName === 'default', flags)) {
+                addEntry(exportedName, fn)
+            }
+        }
+    }
+}
+
 function collectServerEntrypointFns(
     info: ParsedFileInfo,
     isRouteHandler: boolean,
     isPageOrLayout: boolean,
 ): CollectedServerFns {
-    const { sf, hasUseServer } = info
+    const flags: ServerEntryFlags = {
+        hasUseServer: info.hasUseServer,
+        isRouteHandler,
+        isPageOrLayout,
+    }
     const out: ServerEntrypointFn[] = []
     const seenNodes = new Set<ts.Node>()
-
     const addEntry = (name: string, fn: ts.FunctionLikeDeclaration) => {
         if (seenNodes.has(fn)) return
         seenNodes.add(fn)
@@ -1451,78 +1531,83 @@ function collectServerEntrypointFns(
 
     const topLevelFns = new Map<string, ts.FunctionLikeDeclaration>()
     const reExportedNames = new Set<string>()
-
-    for (const stmt of sf.statements) {
-        if (ts.isFunctionDeclaration(stmt) && stmt.body) {
-            const name = stmt.name?.text ?? (hasModifier(stmt, ts.SyntaxKind.DefaultKeyword) ? 'default' : null)
-            if (name) topLevelFns.set(name, stmt)
-            if (hasModifier(stmt, ts.SyntaxKind.ExportKeyword) && name) {
-                const isDefault = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)
-                if (
-                    (isRouteHandler && HTTP_ROUTE_METHODS.has(name))
-                    || hasUseServer
-                    || (isPageOrLayout && (isDefault || /^[A-Z]/.test(name)))
-                ) {
-                    addEntry(name, stmt)
-                }
-            }
-        }
-        else if (ts.isVariableStatement(stmt)) {
-            const isExported = hasModifier(stmt, ts.SyntaxKind.ExportKeyword)
-            for (const decl of stmt.declarationList.declarations) {
-                if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
-                const fn = unwrapFnFromInitializer(decl.initializer)
-                if (!fn) continue
-                const name = decl.name.text
-                topLevelFns.set(name, fn)
-                if (isExported) {
-                    if (
-                        (isRouteHandler && HTTP_ROUTE_METHODS.has(name))
-                        || hasUseServer
-                        || (isPageOrLayout && /^[A-Z]/.test(name))
-                    ) {
-                        addEntry(name, fn)
-                    }
-                }
-            }
-        }
-        else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-            const u = unwrapExpr(stmt.expression)
-            if (ts.isIdentifier(u)) {
-                reExportedNames.add(u.text)
-            }
-            else {
-                const fn = unwrapFnFromInitializer(u)
-                if (fn && (hasUseServer || isPageOrLayout)) {
-                    addEntry('default', fn)
-                }
-            }
-        }
-        else if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
-            for (const el of stmt.exportClause.elements) {
-                const localName = el.propertyName ? el.propertyName.text : el.name.text
-                const exportedName = el.name.text
-                const fn = topLevelFns.get(localName)
-                if (!fn) continue
-                if (
-                    (isRouteHandler && HTTP_ROUTE_METHODS.has(exportedName))
-                    || hasUseServer
-                    || (isPageOrLayout && (exportedName === 'default' || /^[A-Z]/.test(exportedName)))
-                ) {
-                    addEntry(exportedName, fn)
-                }
-            }
-        }
+    for (const stmt of info.sf.statements) {
+        collectServerEntryFromStatement(stmt, flags, topLevelFns, reExportedNames, addEntry)
     }
-
     for (const name of reExportedNames) {
         const fn = topLevelFns.get(name)
-        if (fn && (hasUseServer || isPageOrLayout)) {
+        if (fn && (flags.hasUseServer || flags.isPageOrLayout)) {
             addEntry(name, fn)
         }
     }
 
     return { entrypoints: out, topLevelFns }
+}
+
+type EmitServerMutationFn = (
+    entryName: string,
+    varDecl: ModuleMutableDecl,
+    node: ts.Node,
+    opDesc: string,
+) => void
+
+function checkServerAssignmentMutation(
+    n: ts.BinaryExpression,
+    sf: ts.SourceFile,
+    entryName: string,
+    unboundedDecls: ReadonlyMap<string, ModuleMutableDecl>,
+    emitMutation: EmitServerMutationFn,
+): void {
+    if (!COMPOUND_ASSIGNMENT_KINDS.has(n.operatorToken.kind)) return
+    const lhs = unwrapExpr(n.left)
+    if (ts.isIdentifier(lhs)) {
+        const decl = unboundedDecls.get(lhs.text)
+        if (decl && !isIdentifierShadowed(lhs, lhs.text, false) && !isLazySingletonInitAssignment(n, lhs.text)) {
+            emitMutation(entryName, decl, n, `\`${lhs.text} ${n.operatorToken.getText(sf)} ...\``)
+        }
+        return
+    }
+    if (ts.isElementAccessExpression(lhs)) {
+        const obj = unwrapExpr(lhs.expression)
+        if (!ts.isIdentifier(obj)) return
+        const decl = unboundedDecls.get(obj.text)
+        if (decl && decl.kind === 'array' && !isIdentifierShadowed(obj, obj.text, false)) {
+            emitMutation(entryName, decl, n, `\`${obj.text}[...] = ...\``)
+        }
+    }
+}
+
+function checkServerCallMutation(
+    n: ts.CallExpression,
+    entryName: string,
+    unboundedDecls: ReadonlyMap<string, ModuleMutableDecl>,
+    topLevelFns: ReadonlyMap<string, ts.FunctionLikeDeclaration>,
+    emitMutation: EmitServerMutationFn,
+    onHelperCall: (helperFn: ts.FunctionLikeDeclaration) => void,
+): void {
+    const callee = unwrapExpr(n.expression)
+    if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
+        const objIdent = callee.expression
+        const method = callee.name.text
+        const decl = unboundedDecls.get(objIdent.text)
+        if (!decl || isIdentifierShadowed(objIdent, objIdent.text, false)) return
+        if (decl.kind === 'map' && method === 'set') {
+            emitMutation(entryName, decl, n, `\`${objIdent.text}.set(...)\``)
+        }
+        else if (decl.kind === 'set' && method === 'add') {
+            emitMutation(entryName, decl, n, `\`${objIdent.text}.add(...)\``)
+        }
+        else if (decl.kind === 'array' && ARRAY_MUTATOR_METHODS.has(method)) {
+            emitMutation(entryName, decl, n, `\`${objIdent.text}.${method}(...)\``)
+        }
+        return
+    }
+    if (ts.isIdentifier(callee)) {
+        const helperFn = topLevelFns.get(callee.text)
+        if (helperFn && !isIdentifierShadowed(callee, callee.text, false)) {
+            onHelperCall(helperFn)
+        }
+    }
 }
 
 function analyzeRule4SsrModuleMutableState(
@@ -1553,12 +1638,7 @@ function analyzeRule4SsrModuleMutableState(
     const { sf, suppressedLines } = info
     const reported = new Set<string>()
 
-    const emitMutation = (
-        entryName: string,
-        varDecl: ModuleMutableDecl,
-        node: ts.Node,
-        opDesc: string,
-    ) => {
+    const emitMutation: EmitServerMutationFn = (entryName, varDecl, node, opDesc) => {
         if (isSuppressedAtNode(sf, node, suppressedLines)) return
         const dedupKey = `${entryName}:${varDecl.name}`
         if (reported.has(dedupKey)) return
@@ -1593,33 +1673,17 @@ function analyzeRule4SsrModuleMutableState(
         const body = fnNode.body
         if (!body) return
 
+        const onHelperCall = (helperFn: ts.FunctionLikeDeclaration) => {
+            inspectFnBody(entryName, helperFn, visitedFns)
+        }
+
         const walk = (n: ts.Node) => {
             if (ts.isTypeNode(n)) return
 
-            // 1. Direct assignment to `let` variable: `foo = ...`, `foo += ...`
-            if (ts.isBinaryExpression(n) && COMPOUND_ASSIGNMENT_KINDS.has(n.operatorToken.kind)) {
-                const lhs = unwrapExpr(n.left)
-                if (ts.isIdentifier(lhs)) {
-                    const decl = unboundedDecls.get(lhs.text)
-                    if (decl && !isIdentifierShadowed(lhs, lhs.text, false)) {
-                        if (!isLazySingletonInitAssignment(n, lhs.text)) {
-                            emitMutation(entryName, decl, n, `\`${lhs.text} ${n.operatorToken.getText(sf)} ...\``)
-                        }
-                    }
-                }
-                else if (ts.isElementAccessExpression(lhs)) {
-                    const obj = unwrapExpr(lhs.expression)
-                    if (ts.isIdentifier(obj)) {
-                        const decl = unboundedDecls.get(obj.text)
-                        if (decl && decl.kind === 'array' && !isIdentifierShadowed(obj, obj.text, false)) {
-                            emitMutation(entryName, decl, n, `\`${obj.text}[...] = ...\``)
-                        }
-                    }
-                }
+            if (ts.isBinaryExpression(n)) {
+                checkServerAssignmentMutation(n, sf, entryName, unboundedDecls, emitMutation)
             }
-
-            // 2. Prefix/postfix increment/decrement: `count++`, `++count`
-            if (
+            else if (
                 (ts.isPostfixUnaryExpression(n) || ts.isPrefixUnaryExpression(n))
                 && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
             ) {
@@ -1631,33 +1695,8 @@ function analyzeRule4SsrModuleMutableState(
                     }
                 }
             }
-
-            // 3. Method mutations on Map / Set / Array: `.set()`, `.add()`, `.push()`, etc.
-            //    And intra-file helper function calls
-            if (ts.isCallExpression(n)) {
-                const callee = unwrapExpr(n.expression)
-                if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
-                    const objIdent = callee.expression
-                    const method = callee.name.text
-                    const decl = unboundedDecls.get(objIdent.text)
-                    if (decl && !isIdentifierShadowed(objIdent, objIdent.text, false)) {
-                        if (decl.kind === 'map' && method === 'set') {
-                            emitMutation(entryName, decl, n, `\`${objIdent.text}.set(...)\``)
-                        }
-                        else if (decl.kind === 'set' && method === 'add') {
-                            emitMutation(entryName, decl, n, `\`${objIdent.text}.add(...)\``)
-                        }
-                        else if (decl.kind === 'array' && ARRAY_MUTATOR_METHODS.has(method)) {
-                            emitMutation(entryName, decl, n, `\`${objIdent.text}.${method}(...)\``)
-                        }
-                    }
-                }
-                else if (ts.isIdentifier(callee)) {
-                    const helperFn = topLevelFns.get(callee.text)
-                    if (helperFn && !isIdentifierShadowed(callee, callee.text, false)) {
-                        inspectFnBody(entryName, helperFn, visitedFns)
-                    }
-                }
+            else if (ts.isCallExpression(n)) {
+                checkServerCallMutation(n, entryName, unboundedDecls, topLevelFns, emitMutation, onHelperCall)
             }
 
             ts.forEachChild(n, walk)
@@ -1675,6 +1714,7 @@ function analyzeRule4SsrModuleMutableState(
 
 export function analyzeNextRscEcosystem(
     sources: ReadonlyMap<string, string>,
+    facts?: SemanticFacts,
 ): EcosystemNextRscFindings {
     if (sources.size === 0) return emptyFindings()
 
@@ -1709,7 +1749,7 @@ export function analyzeNextRscEcosystem(
     let hasAnyAppRouterFile = false
 
     for (const entry of analyzableEntries) {
-        const info = parseFileInfo(entry.rawFile, entry.normFile, entry.content, normSet)
+        const info = parseFileInfo(entry.rawFile, entry.normFile, entry.content, normSet, facts)
         fileMap.set(entry.normFile, info)
         if (info.hasNextImport) hasAnyNextImport = true
         if (info.hasUseClient || info.hasUseServer) hasAnyRscDirective = true

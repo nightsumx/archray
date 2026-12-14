@@ -7,6 +7,7 @@
 //   3. effectHazards: asyncEffectNoCancel, effectMissingCleanup
 //   4. perfBugs:      layoutThrashing, highFreqStateBomb, blobUrlLeak, nestedInteractiveHtml, brokenCodeSplit
 import ts from 'typescript'
+import { lineOfPos, unwrapExpr } from './astUtils'
 import type {
     AtomEffectHazardKind,
     AtomMemoLeakKind,
@@ -266,20 +267,6 @@ export const EMPTY_FRONTEND_REPORT: FrontendGrandmasterReport = {
     effectHazards: [],
     perfBugs: [],
     eagerEntryFiles: [],
-}
-
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isTypeAssertionExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
 }
 
 function isCreateElementCall(expr: ts.Expression): boolean {
@@ -619,6 +606,74 @@ function scanLoopBodyForThrash(
     return { reads: [...reads].sort(), writes: [...writes].sort() }
 }
 
+function createDetachedParamScope(params: readonly ts.ParameterDeclaration[]): Map<string, DetachedBinding> {
+    const scope = new Map<string, DetachedBinding>()
+    for (const p of params) {
+        const names: string[] = []
+        collectBindingNames(p.name, names)
+        for (const nm of names) scope.set(nm, { detached: false })
+    }
+    return scope
+}
+
+function updateDetachedBindingOnAssign(expr: ts.BinaryExpression, scopes: readonly Map<string, DetachedBinding>[]): void {
+    if (expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken || !ts.isIdentifier(expr.left)) return
+    const b = lookupDetachedBinding(scopes, expr.left.text)
+    if (!b) return
+    if (exprIsDetachedNode(expr.right, scopes)) {
+        if (b.uninitialized) {
+            b.detached = true
+            b.uninitialized = false
+        }
+        return
+    }
+    b.detached = false
+    b.uninitialized = false
+}
+
+function markMountedDomArgs(call: ts.CallExpression, scopes: readonly Map<string, DetachedBinding>[], inLoop: boolean): void {
+    const mountedArgs = getMountedNodeArgs(call)
+    if (!mountedArgs) return
+    const callee = unwrapExpr(call.expression) as ts.PropertyAccessExpression
+    const recv = unwrapExpr(callee.expression)
+    const recvIsDetached = ts.isIdentifier(recv) && lookupDetachedBinding(scopes, recv.text)?.detached === true
+    if (recvIsDetached) return
+    for (const arg of mountedArgs) {
+        const a = unwrapExpr(arg)
+        if (!ts.isIdentifier(a)) continue
+        const b = lookupDetachedBinding(scopes, a.text)
+        if (!b) continue
+        if (inLoop) b.mountedInLoop = true
+        else b.detached = false
+    }
+}
+
+function extractThrashLoopTarget(
+    n: ts.Node,
+    scopes: Map<string, DetachedBinding>[],
+): { body: ts.Node, cbParamScope: Map<string, DetachedBinding> | null } | null {
+    if (ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+        if (n.initializer && ts.isVariableDeclarationList(n.initializer)) {
+            for (const decl of n.initializer.declarations) {
+                bindVariableDeclInScope(decl, scopes)
+            }
+        }
+        return { body: n.statement, cbParamScope: null }
+    }
+    if (ts.isWhileStatement(n)) {
+        return { body: n.statement, cbParamScope: null }
+    }
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)
+        && (n.expression.name.text === 'forEach' || n.expression.name.text === 'map')
+        && n.arguments[0]) {
+        const cb = unwrapExpr(n.arguments[0])
+        if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+            return { body: cb.body, cbParamScope: createDetachedParamScope(cb.parameters) }
+        }
+    }
+    return null
+}
+
 function extractLayoutThrashes(sf: ts.SourceFile, lineOf: (pos: number) => number): LayoutThrashSite[] {
     const out: LayoutThrashSite[] = []
     const scopes: Map<string, DetachedBinding>[] = [new Map()]
@@ -628,88 +683,27 @@ function extractLayoutThrashes(sf: ts.SourceFile, lineOf: (pos: number) => numbe
 
         const push = pushesLexicalScope(n)
         if (push) {
-            const scope = new Map<string, DetachedBinding>()
-            if (ts.isFunctionLike(n)) {
-                for (const p of n.parameters) {
-                    const names: string[] = []
-                    collectBindingNames(p.name, names)
-                    for (const nm of names) scope.set(nm, { detached: false })
-                }
-            }
+            const scope = ts.isFunctionLike(n)
+                ? createDetachedParamScope(n.parameters)
+                : new Map<string, DetachedBinding>()
             scopes.push(scope)
         }
 
         if (ts.isVariableDeclaration(n)) {
             bindVariableDeclInScope(n, scopes)
         }
-        else if (
-            ts.isBinaryExpression(n)
-            && n.operatorToken.kind === ts.SyntaxKind.EqualsToken
-            && ts.isIdentifier(n.left)
-        ) {
-            const b = lookupDetachedBinding(scopes, n.left.text)
-            if (b) {
-                if (exprIsDetachedNode(n.right, scopes)) {
-                    if (b.uninitialized) {
-                        b.detached = true
-                        b.uninitialized = false
-                    }
-                }
-                else {
-                    b.detached = false
-                    b.uninitialized = false
-                }
-            }
+        else if (ts.isBinaryExpression(n)) {
+            updateDetachedBindingOnAssign(n, scopes)
         }
         else if (ts.isCallExpression(n)) {
-            const mountedArgs = getMountedNodeArgs(n)
-            if (mountedArgs) {
-                const callee = unwrapExpr(n.expression) as ts.PropertyAccessExpression
-                const recv = unwrapExpr(callee.expression)
-                const recvIsDetached = ts.isIdentifier(recv) && lookupDetachedBinding(scopes, recv.text)?.detached === true
-                if (!recvIsDetached) {
-                    for (const arg of mountedArgs) {
-                        const a = unwrapExpr(arg)
-                        if (ts.isIdentifier(a)) {
-                            const b = lookupDetachedBinding(scopes, a.text)
-                            if (b) b.detached = false
-                        }
-                    }
-                }
-            }
+            markMountedDomArgs(n, scopes, false)
         }
 
-        let body: ts.Node | null = null
-        let cbParamScope: Map<string, DetachedBinding> | null = null
-        if (ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)) {
-            if (n.initializer && ts.isVariableDeclarationList(n.initializer)) {
-                for (const decl of n.initializer.declarations) {
-                    bindVariableDeclInScope(decl, scopes)
-                }
-            }
-            body = n.statement
-        }
-        else if (ts.isWhileStatement(n)) {
-            body = n.statement
-        }
-        else if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)
-            && (n.expression.name.text === 'forEach' || n.expression.name.text === 'map')
-            && n.arguments[0]) {
-            const cb = unwrapExpr(n.arguments[0])
-            if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
-                body = cb.body
-                cbParamScope = new Map<string, DetachedBinding>()
-                for (const p of cb.parameters) {
-                    const names: string[] = []
-                    collectBindingNames(p.name, names)
-                    for (const nm of names) cbParamScope.set(nm, { detached: false })
-                }
-            }
-        }
-        if (body) {
-            if (cbParamScope) scopes.push(cbParamScope)
-            const { reads, writes } = scanLoopBodyForThrash(body, scopes)
-            if (cbParamScope) scopes.pop()
+        const loopTarget = extractThrashLoopTarget(n, scopes)
+        if (loopTarget) {
+            if (loopTarget.cbParamScope) scopes.push(loopTarget.cbParamScope)
+            const { reads, writes } = scanLoopBodyForThrash(loopTarget.body, scopes)
+            if (loopTarget.cbParamScope) scopes.pop()
             if (reads.length > 0 && writes.length > 0) {
                 out.push({ line: lineOf(n.getStart(sf)), reads, writes })
             }
@@ -851,8 +845,8 @@ function collectSuppressedLines(sf: ts.SourceFile): Set<number> {
         if (tok === ts.SyntaxKind.EndOfFileToken) break
         if (tok === ts.SyntaxKind.SingleLineCommentTrivia || tok === ts.SyntaxKind.MultiLineCommentTrivia) {
             if (!SUPPRESSION_COMMENT_RE.test(scanner.getTokenText())) continue
-            const startLine = sf.getLineAndCharacterOfPosition(scanner.getTokenPos()).line + 1
-            const endLine = sf.getLineAndCharacterOfPosition(scanner.getTextPos()).line + 1
+            const startLine = lineOfPos(sf, scanner.getTokenPos())
+            const endLine = lineOfPos(sf, scanner.getTextPos())
             for (let ln = startLine; ln <= endLine; ln++) suppressed.add(ln)
         }
     }
@@ -1611,6 +1605,86 @@ function isFunctionWithBody(n: ts.Node): n is ts.FunctionLikeDeclaration & { bod
     )
 }
 
+function applyImmutableParamBindings(
+    params: readonly ts.ParameterDeclaration[],
+    immutableStates: Set<string>,
+    immutableRefs: Set<string>,
+): void {
+    for (const p of params) {
+        const paramNames: string[] = []
+        collectBindingNames(p.name, paramNames)
+        for (const nm of paramNames) {
+            immutableStates.delete(nm)
+            immutableRefs.delete(nm)
+        }
+        if (ts.isIdentifier(p.name) && p.type && isImmutableValueTypeNode(p.type)) {
+            immutableRefs.add(p.name.text)
+            continue
+        }
+        if (!ts.isObjectBindingPattern(p.name) || !p.type || !ts.isTypeLiteralNode(p.type)) continue
+        const propTypes = new Map<string, ts.TypeNode>()
+        for (const m of p.type.members) {
+            if (ts.isPropertySignature(m) && m.type && ts.isIdentifier(m.name)) {
+                propTypes.set(m.name.text, m.type)
+            }
+        }
+        for (const el of p.name.elements) {
+            if (!ts.isIdentifier(el.name)) continue
+            const propName = el.propertyName && ts.isIdentifier(el.propertyName)
+                ? el.propertyName.text
+                : el.name.text
+            const propType = propTypes.get(propName)
+            if (propType && isImmutableValueTypeNode(propType)) {
+                immutableRefs.add(el.name.text)
+            }
+        }
+    }
+}
+
+function applyImmutableVarDecl(
+    n: ts.VariableDeclaration,
+    immutableStates: Set<string>,
+    immutableRefs: Set<string>,
+): boolean {
+    if (ts.isArrayBindingPattern(n.name) && n.initializer) {
+        const init = unwrapExpr(n.initializer)
+        const el0 = n.name.elements[0]
+        if (
+            ts.isCallExpression(init)
+            && hookCallNameOf(init) === 'useState'
+            && el0
+            && !ts.isOmittedExpression(el0)
+            && ts.isIdentifier(el0.name)
+        ) {
+            const stateName = el0.name.text
+            if (isImmutableUseStateDecl(n, init, immutableRefs)) {
+                immutableStates.add(stateName)
+                immutableRefs.add(stateName)
+            }
+            else {
+                immutableStates.delete(stateName)
+                immutableRefs.delete(stateName)
+            }
+            return true
+        }
+    }
+    const boundNames: string[] = []
+    collectBindingNames(n.name, boundNames)
+    for (const nm of boundNames) {
+        immutableStates.delete(nm)
+        immutableRefs.delete(nm)
+    }
+    const isConst = Boolean(n.parent && ts.isVariableDeclarationList(n.parent) && (n.parent.flags & ts.NodeFlags.Const))
+    if (isConst && ts.isIdentifier(n.name)) {
+        const hasImmutableType = Boolean(n.type && isImmutableValueTypeNode(n.type))
+        const hasImmutableInit = Boolean(n.initializer && isImmutableValueExpr(n.initializer, immutableRefs))
+        if (hasImmutableType || hasImmutableInit) {
+            immutableRefs.add(n.name.text)
+        }
+    }
+    return false
+}
+
 function extractSafeStateMutations(
     sf: ts.SourceFile,
     lineOf: (pos: number) => number,
@@ -1626,79 +1700,13 @@ function extractSafeStateMutations(
         const immutableRefs = new Set(parentImmutableRefs)
 
         if (!ts.isSourceFile(container)) {
-            for (const p of container.parameters) {
-                const paramNames: string[] = []
-                collectBindingNames(p.name, paramNames)
-                for (const nm of paramNames) {
-                    immutableStates.delete(nm)
-                    immutableRefs.delete(nm)
-                }
-                if (ts.isIdentifier(p.name) && p.type && isImmutableValueTypeNode(p.type)) {
-                    immutableRefs.add(p.name.text)
-                }
-                else if (ts.isObjectBindingPattern(p.name) && p.type && ts.isTypeLiteralNode(p.type)) {
-                    const propTypes = new Map<string, ts.TypeNode>()
-                    for (const m of p.type.members) {
-                        if (ts.isPropertySignature(m) && m.type && ts.isIdentifier(m.name)) {
-                            propTypes.set(m.name.text, m.type)
-                        }
-                    }
-                    for (const el of p.name.elements) {
-                        if (!ts.isIdentifier(el.name)) continue
-                        const propName = el.propertyName && ts.isIdentifier(el.propertyName)
-                            ? el.propertyName.text
-                            : el.name.text
-                        const propType = propTypes.get(propName)
-                        if (propType && isImmutableValueTypeNode(propType)) {
-                            immutableRefs.add(el.name.text)
-                        }
-                    }
-                }
-            }
+            applyImmutableParamBindings(container.parameters, immutableStates, immutableRefs)
         }
 
         const root: ts.Node = ts.isSourceFile(container) ? container : container.body
-
         const scanBody = (n: ts.Node) => {
             if (n !== root && (ts.isFunctionLike(n) || ts.isClassLike(n))) return
-            if (ts.isVariableDeclaration(n)) {
-                const isConst = Boolean(n.parent && ts.isVariableDeclarationList(n.parent) && (n.parent.flags & ts.NodeFlags.Const))
-                if (ts.isArrayBindingPattern(n.name) && n.initializer) {
-                    const init = unwrapExpr(n.initializer)
-                    const el0 = n.name.elements[0]
-                    if (
-                        ts.isCallExpression(init)
-                        && hookCallNameOf(init) === 'useState'
-                        && el0
-                        && !ts.isOmittedExpression(el0)
-                        && ts.isIdentifier(el0.name)
-                    ) {
-                        const stateName = el0.name.text
-                        if (isImmutableUseStateDecl(n, init, immutableRefs)) {
-                            immutableStates.add(stateName)
-                            immutableRefs.add(stateName)
-                        }
-                        else {
-                            immutableStates.delete(stateName)
-                            immutableRefs.delete(stateName)
-                        }
-                        return
-                    }
-                }
-                const boundNames: string[] = []
-                collectBindingNames(n.name, boundNames)
-                for (const nm of boundNames) {
-                    immutableStates.delete(nm)
-                    immutableRefs.delete(nm)
-                }
-                if (isConst && ts.isIdentifier(n.name)) {
-                    const hasImmutableType = Boolean(n.type && isImmutableValueTypeNode(n.type))
-                    const hasImmutableInit = Boolean(n.initializer && isImmutableValueExpr(n.initializer, immutableRefs))
-                    if (hasImmutableType || hasImmutableInit) {
-                        immutableRefs.add(n.name.text)
-                    }
-                }
-            }
+            if (ts.isVariableDeclaration(n) && applyImmutableVarDecl(n, immutableStates, immutableRefs)) return
             ts.forEachChild(n, scanBody)
         }
         scanBody(root)
@@ -1745,7 +1753,7 @@ export function extractFrontendFileFacts(rel: string, sf: ts.SourceFile): Fronte
     const isJsx = rel.endsWith('.tsx') || rel.endsWith('.jsx')
     const isTs = rel.endsWith('.ts') || rel.endsWith('.mts') || rel.endsWith('.cts')
     if (!isJsx && !isTs) return EMPTY_FRONTEND_FILE_FACTS
-    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1
+    const lineOf = (pos: number) => lineOfPos(sf, pos)
     const suppressedLines = collectSuppressedLines(sf)
     return {
         isSpaEntry: isSpaEntryFile(rel, sf),
@@ -2117,16 +2125,15 @@ export interface FrontendAnalyzeInput {
     resolveDynamicSpecifier: (fromFile: string, spec: string) => string | null
 }
 
-export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrandmasterReport {
-    const renderBugs: FrontendRenderBug[] = []
-    const memoLeaks: FrontendMemoLeak[] = []
-    const effectHazards: FrontendEffectHazard[] = []
-    const perfBugs: FrontendPerfBug[] = []
-
-    const compMeta = buildComponentMetaIndex(input.reactFiles)
+function buildFileSuppressionAndSafeMaps(
+    frontendFiles: readonly { file: string, facts: FrontendFileFacts }[],
+): {
+    suppressedByFile: Map<string, Set<number>>
+    safeStateMutationsByFile: Map<string, Set<string>>
+} {
     const suppressedByFile = new Map<string, Set<number>>()
     const safeStateMutationsByFile = new Map<string, Set<string>>()
-    for (const { file, facts } of input.frontendFiles) {
+    for (const { file, facts } of frontendFiles) {
         if (facts.suppressedLines && facts.suppressedLines.length > 0) {
             suppressedByFile.set(file, new Set(facts.suppressedLines))
         }
@@ -2138,14 +2145,128 @@ export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrand
             safeStateMutationsByFile.set(file, keys)
         }
     }
+    return { suppressedByFile, safeStateMutationsByFile }
+}
+
+function collectKnownNonStoreHooks(
+    reactFiles: readonly ReactGraphFileInput[],
+    storeShallowMap: Readonly<Record<string, boolean>>,
+): Set<string> {
     const knownNonStoreHooks = new Set<string>()
-    for (const { facts } of input.reactFiles) {
+    for (const { facts } of reactFiles) {
         for (const u of facts.units) {
-            if (u.kind === 'hook' && !Object.prototype.hasOwnProperty.call(input.storeShallowMap, u.name)) {
+            if (u.kind === 'hook' && !Object.prototype.hasOwnProperty.call(storeShallowMap, u.name)) {
                 knownNonStoreHooks.add(u.name)
             }
         }
     }
+    return knownNonStoreHooks
+}
+
+function collectFileUnstableSelectors(
+    file: string,
+    selectors: readonly UnstableStoreSelectorSite[] | undefined,
+    storeShallowMap: Readonly<Record<string, boolean>>,
+    knownNonStoreHooks: ReadonlySet<string>,
+    out: FrontendRenderBug[],
+): void {
+    for (const sel of selectors ?? []) {
+        if (!sel.isDirectUseStore) {
+            if (Object.prototype.hasOwnProperty.call(storeShallowMap, sel.hookName)) {
+                if (storeShallowMap[sel.hookName]) continue
+            }
+            else if (knownNonStoreHooks.has(sel.hookName)) {
+                continue
+            }
+        }
+        out.push({
+            kind: 'unstable-store-selector',
+            file,
+            component: sel.component,
+            symbol: sel.hookName,
+            line: sel.line,
+            detail: `${sel.hookName} selector can return ${sel.reason} on every snapshot without shallow equality`,
+            fix: `Return a stable store slice or module-level constant (e.g. const EMPTY = []), wrap the selector in useShallow(...), or derive the value in useMemo so React 19 / useSyncExternalStore does not infinite-loop.`,
+        })
+    }
+}
+
+function collectFileUncleanedAsyncEffects(
+    file: string,
+    effects: readonly UncleanedAsyncEffectSite[] | undefined,
+    asyncNoCancelSites: ReadonlySet<string>,
+    out: FrontendEffectHazard[],
+): void {
+    for (const eff of effects ?? []) {
+        if (asyncNoCancelSites.has(`${file}:${eff.line}`)) continue
+        out.push({
+            kind: 'uncleaned-async-effect',
+            file,
+            component: eff.component,
+            symbol: `${eff.effectName}@${eff.line}`,
+            line: eff.line,
+            detail: `Async ${eff.effectName} (deps: [${eff.deps.join(', ')}]) invokes [${eff.setters.join(', ')}] without a cleanup or stale-response guard`,
+            fix: `Add \`let cancelled = false\` (or AbortController) in ${eff.effectName}, guard [${eff.setters.join(', ')}], and return \`() => { cancelled = true }\` so stale responses cannot overwrite newer state.`,
+        })
+    }
+}
+
+function collectFilePerfBugs(
+    file: string,
+    facts: FrontendFileFacts,
+    out: FrontendPerfBug[],
+): void {
+    for (const lt of facts.layoutThrashes) {
+        out.push({
+            kind: 'layout-thrashing',
+            file,
+            symbol: `${lt.writes[0]}<->${lt.reads[0]}`,
+            line: lt.line,
+            detail: `Loop interleaves DOM writes [${lt.writes.join(', ')}] with forced synchronous layout reads [${lt.reads.join(', ')}]`,
+            fix: `Split into two phases: batch all layout reads (${lt.reads.join(', ')}) first, then apply all DOM style/class writes (${lt.writes.join(', ')}).`,
+        })
+    }
+    for (const hf of facts.highFreqStateBombs) {
+        out.push({
+            kind: 'high-freq-state-bomb',
+            file,
+            symbol: `${hf.eventName}->${hf.setter}`,
+            line: hf.line,
+            detail: `${hf.eventName} calls ${hf.setter}(${hf.reason}) directly without requestAnimationFrame throttling`,
+            fix: `Store high-frequency pointer/scroll values in a ref + schedule DOM/state updates inside requestAnimationFrame so React does not re-render at 60–120Hz.`,
+        })
+    }
+    for (const bl of facts.blobUrlLeaks) {
+        out.push({
+            kind: 'blob-url-leak',
+            file,
+            symbol: 'URL.createObjectURL',
+            line: bl.line,
+            detail: `URL.createObjectURL() called without a matching URL.revokeObjectURL() in this module`,
+            fix: `Revoke the created Blob URL in a cleanup effect or after load/download completes via URL.revokeObjectURL(url) to prevent browser memory leaks.`,
+        })
+    }
+    for (const ni of facts.nestedInteractive) {
+        out.push({
+            kind: 'nested-interactive-html',
+            file,
+            symbol: `<${ni.outerTag}><${ni.innerTag}>`,
+            line: ni.line,
+            detail: `Invalid HTML5 nesting: <${ni.innerTag}> rendered inside <${ni.outerTag}>`,
+            fix: `Flatten the DOM structure (e.g. sibling buttons in a container div) so browser parsing, hydration, focus order, and click handling do not break.`,
+        })
+    }
+}
+
+export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrandmasterReport {
+    const renderBugs: FrontendRenderBug[] = []
+    const memoLeaks: FrontendMemoLeak[] = []
+    const effectHazards: FrontendEffectHazard[] = []
+    const perfBugs: FrontendPerfBug[] = []
+
+    const compMeta = buildComponentMetaIndex(input.reactFiles)
+    const { suppressedByFile, safeStateMutationsByFile } = buildFileSuppressionAndSafeMaps(input.frontendFiles)
+    const knownNonStoreHooks = collectKnownNonStoreHooks(input.reactFiles, input.storeShallowMap)
 
     for (const { file, facts } of input.reactFiles) {
         const suppressed = suppressedByFile.get(file)
@@ -2165,77 +2286,9 @@ export function analyzeFrontendRules(input: FrontendAnalyzeInput): FrontendGrand
     }
 
     for (const { file, facts } of input.frontendFiles) {
-        for (const sel of facts.unstableStoreSelectors ?? []) {
-            if (!sel.isDirectUseStore) {
-                if (Object.prototype.hasOwnProperty.call(input.storeShallowMap, sel.hookName)) {
-                    if (input.storeShallowMap[sel.hookName]) continue
-                }
-                else if (knownNonStoreHooks.has(sel.hookName)) {
-                    continue
-                }
-            }
-            renderBugs.push({
-                kind: 'unstable-store-selector',
-                file,
-                component: sel.component,
-                symbol: sel.hookName,
-                line: sel.line,
-                detail: `${sel.hookName} selector can return ${sel.reason} on every snapshot without shallow equality`,
-                fix: `Return a stable store slice or module-level constant (e.g. const EMPTY = []), wrap the selector in useShallow(...), or derive the value in useMemo so React 19 / useSyncExternalStore does not infinite-loop.`,
-            })
-        }
-        for (const eff of facts.uncleanedAsyncEffects ?? []) {
-            if (asyncNoCancelSites.has(`${file}:${eff.line}`)) continue
-            effectHazards.push({
-                kind: 'uncleaned-async-effect',
-                file,
-                component: eff.component,
-                symbol: `${eff.effectName}@${eff.line}`,
-                line: eff.line,
-                detail: `Async ${eff.effectName} (deps: [${eff.deps.join(', ')}]) invokes [${eff.setters.join(', ')}] without a cleanup or stale-response guard`,
-                fix: `Add \`let cancelled = false\` (or AbortController) in ${eff.effectName}, guard [${eff.setters.join(', ')}], and return \`() => { cancelled = true }\` so stale responses cannot overwrite newer state.`,
-            })
-        }
-        for (const lt of facts.layoutThrashes) {
-            perfBugs.push({
-                kind: 'layout-thrashing',
-                file,
-                symbol: `${lt.writes[0]}<->${lt.reads[0]}`,
-                line: lt.line,
-                detail: `Loop interleaves DOM writes [${lt.writes.join(', ')}] with forced synchronous layout reads [${lt.reads.join(', ')}]`,
-                fix: `Split into two phases: batch all layout reads (${lt.reads.join(', ')}) first, then apply all DOM style/class writes (${lt.writes.join(', ')}).`,
-            })
-        }
-        for (const hf of facts.highFreqStateBombs) {
-            perfBugs.push({
-                kind: 'high-freq-state-bomb',
-                file,
-                symbol: `${hf.eventName}->${hf.setter}`,
-                line: hf.line,
-                detail: `${hf.eventName} calls ${hf.setter}(${hf.reason}) directly without requestAnimationFrame throttling`,
-                fix: `Store high-frequency pointer/scroll values in a ref + schedule DOM/state updates inside requestAnimationFrame so React does not re-render at 60–120Hz.`,
-            })
-        }
-        for (const bl of facts.blobUrlLeaks) {
-            perfBugs.push({
-                kind: 'blob-url-leak',
-                file,
-                symbol: 'URL.createObjectURL',
-                line: bl.line,
-                detail: `URL.createObjectURL() called without a matching URL.revokeObjectURL() in this module`,
-                fix: `Revoke the created Blob URL in a cleanup effect or after load/download completes via URL.revokeObjectURL(url) to prevent browser memory leaks.`,
-            })
-        }
-        for (const ni of facts.nestedInteractive) {
-            perfBugs.push({
-                kind: 'nested-interactive-html',
-                file,
-                symbol: `<${ni.outerTag}><${ni.innerTag}>`,
-                line: ni.line,
-                detail: `Invalid HTML5 nesting: <${ni.innerTag}> rendered inside <${ni.outerTag}>`,
-                fix: `Flatten the DOM structure (e.g. sibling buttons in a container div) so browser parsing, hydration, focus order, and click handling do not break.`,
-            })
-        }
+        collectFileUnstableSelectors(file, facts.unstableStoreSelectors, input.storeShallowMap, knownNonStoreHooks, renderBugs)
+        collectFileUncleanedAsyncEffects(file, facts.uncleanedAsyncEffects, asyncNoCancelSites, effectHazards)
+        collectFilePerfBugs(file, facts, perfBugs)
     }
 
     const splitResult = detectBrokenCodeSplits(

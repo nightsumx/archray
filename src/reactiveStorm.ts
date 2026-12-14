@@ -16,7 +16,15 @@
 import * as path from 'node:path'
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import {
+    getFileImports,
+    hasExportModifier,
+    isTestFilePath,
+    lineOf,
+    unwrapExpr,
+} from './astUtils'
 import type { DepEdge } from './graph'
+import type { SemanticFacts } from './semanticFacts'
 
 export interface ReactiveStormConfig {
     /** Names of custom reactive store factory functions like 'plainStore' (auto-detected if factory wraps setState + defineProperty, plus built-in defaults ['plainStore', 'makeObservable', 'makeAutoObservable']). */
@@ -89,7 +97,6 @@ const DEFAULT_SLICE_MIN_FIELDS = 20
 
 const HOOK_NAME_RE = /^use[A-Z]/
 const COMPONENT_NAME_RE = /^[A-Z]/
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
 
 const REACT_WRAPPER_HOCS = new Set(['observer', 'memo', 'forwardRef', 'lazy'])
 const BUILTIN_REACT_HOOKS = new Set([
@@ -134,27 +141,6 @@ const SOURCE_ROOT_DIRS = new Set(['src', 'app', 'lib', 'client', 'web', 'rendere
 
 function parseSourceFile(file: string, content: string): ts.SourceFile {
     return getParsedSourceFile(file, content)
-}
-
-function lineOf(sf: ts.SourceFile, node: ts.Node): number {
-    return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-}
-
-function isTestFile(file: string): boolean {
-    return TEST_FILE_RE.test(file.replace(/\\/g, '/'))
-}
-
-function unwrapExpr(node: ts.Expression): ts.Expression {
-    let cur = node
-    while (true) {
-        if (ts.isParenthesizedExpression(cur)) cur = cur.expression
-        else if (ts.isAsExpression(cur)) cur = cur.expression
-        else if (ts.isSatisfiesExpression(cur)) cur = cur.expression
-        else if (ts.isTypeAssertionExpression(cur)) cur = cur.expression
-        else if (ts.isNonNullExpression(cur)) cur = cur.expression
-        else break
-    }
-    return cur
 }
 
 function getPropertyNameText(name: ts.PropertyName): string | null {
@@ -315,10 +301,76 @@ function hasJsxInNode(root: ts.Node): boolean {
     return found
 }
 
-function isExportedStatement(stmt: ts.Statement): boolean {
-    if (!ts.canHaveModifiers(stmt)) return false
-    const mods = ts.getModifiers(stmt)
-    return Boolean(mods?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
+function indexExportDeclaration(
+    file: string,
+    stmt: ts.ExportDeclaration,
+    edgeByFromSpec: ReadonlyMap<string, string>,
+    fileSet: ReadonlySet<string>,
+    reExports: Array<{ exportedName: string, originalName: string, targetFile: string | null }>,
+    starReExports: Array<string>,
+): void {
+    if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) return
+    const spec = stmt.moduleSpecifier.text
+    const targetFile = resolveImportPath(file, spec, edgeByFromSpec, fileSet)
+    if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+            reExports.push({
+                exportedName: el.name.text,
+                originalName: el.propertyName ? el.propertyName.text : el.name.text,
+                targetFile,
+            })
+        }
+    }
+    else if (!stmt.exportClause && targetFile) {
+        starReExports.push(targetFile)
+    }
+}
+
+function makeTopLevelFnInfo(
+    file: string,
+    sf: ts.SourceFile,
+    name: string,
+    node: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression,
+    lineNode: ts.Node,
+    exported: boolean,
+): TopLevelFnInfo {
+    const isHook = HOOK_NAME_RE.test(name) && !BUILTIN_REACT_HOOKS.has(name)
+    const isComponent = COMPONENT_NAME_RE.test(name) && (file.endsWith('.tsx') || file.endsWith('.jsx') || hasJsxInNode(node))
+    return {
+        file,
+        name,
+        node,
+        line: lineOf(sf, lineNode),
+        exported,
+        isHook,
+        isComponent,
+    }
+}
+
+function indexVariableStatement(
+    file: string,
+    sf: ts.SourceFile,
+    stmt: ts.VariableStatement,
+    variables: Map<string, ts.VariableDeclaration>,
+    classes: Map<string, ts.ClassDeclaration | ts.ClassExpression>,
+    functions: Map<string, TopLevelFnInfo>,
+): void {
+    const exported = hasExportModifier(stmt)
+    for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) continue
+        const name = decl.name.text
+        variables.set(name, decl)
+        if (!decl.initializer) continue
+        const unwrapped = unwrapExpr(decl.initializer)
+        if (ts.isClassExpression(unwrapped)) {
+            classes.set(name, unwrapped)
+            continue
+        }
+        const fn = unwrapHocComponentFn(decl.initializer)
+        if (fn) {
+            functions.set(name, makeTopLevelFnInfo(file, sf, name, fn, decl, exported))
+        }
+    }
 }
 
 function indexFile(
@@ -326,6 +378,7 @@ function indexFile(
     sf: ts.SourceFile,
     edgeByFromSpec: ReadonlyMap<string, string>,
     fileSet: ReadonlySet<string>,
+    facts?: SemanticFacts,
 ): FileIndex {
     const imports = new Map<string, ImportBinding>()
     const reExports: Array<{ exportedName: string, originalName: string, targetFile: string | null }> = []
@@ -336,114 +389,42 @@ function indexFile(
     const typeAliases = new Map<string, ts.TypeAliasDeclaration>()
     const classes = new Map<string, ts.ClassDeclaration | ts.ClassExpression>()
 
+    const specTargetCache = new Map<string, string | null>()
+    const cachedImports = getFileImports(file, sf, facts)
+    for (const [localName, imp] of cachedImports) {
+        let targetFile = specTargetCache.get(imp.source)
+        if (targetFile === undefined) {
+            targetFile = resolveImportPath(file, imp.source, edgeByFromSpec, fileSet)
+            specTargetCache.set(imp.source, targetFile)
+        }
+        imports.set(localName, {
+            importedName: imp.imported,
+            spec: imp.source,
+            targetFile,
+            isTypeOnly: imp.isTypeOnly,
+        })
+    }
+
     for (const stmt of sf.statements) {
-        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            const spec = stmt.moduleSpecifier.text
-            const targetFile = resolveImportPath(file, spec, edgeByFromSpec, fileSet)
-            const clause = stmt.importClause
-            if (clause) {
-                const clauseTypeOnly = Boolean(clause.isTypeOnly)
-                if (clause.name) {
-                    imports.set(clause.name.text, { importedName: 'default', spec, targetFile, isTypeOnly: clauseTypeOnly })
-                }
-                const nb = clause.namedBindings
-                if (nb) {
-                    if (ts.isNamedImports(nb)) {
-                        for (const el of nb.elements) {
-                            imports.set(el.name.text, {
-                                importedName: el.propertyName ? el.propertyName.text : el.name.text,
-                                spec,
-                                targetFile,
-                                isTypeOnly: clauseTypeOnly || Boolean(el.isTypeOnly),
-                            })
-                        }
-                    }
-                    else if (ts.isNamespaceImport(nb)) {
-                        imports.set(nb.name.text, { importedName: '*', spec, targetFile, isTypeOnly: clauseTypeOnly })
-                    }
-                }
-            }
-            continue
+        if (ts.isImportDeclaration(stmt)) continue
+        if (ts.isExportDeclaration(stmt)) {
+            indexExportDeclaration(file, stmt, edgeByFromSpec, fileSet, reExports, starReExports)
         }
-
-        if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
-            const spec = stmt.moduleSpecifier.text
-            const targetFile = resolveImportPath(file, spec, edgeByFromSpec, fileSet)
-            if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
-                for (const el of stmt.exportClause.elements) {
-                    reExports.push({
-                        exportedName: el.name.text,
-                        originalName: el.propertyName ? el.propertyName.text : el.name.text,
-                        targetFile,
-                    })
-                }
-            }
-            else if (!stmt.exportClause && targetFile) {
-                starReExports.push(targetFile)
-            }
-            continue
-        }
-
-        if (ts.isInterfaceDeclaration(stmt)) {
+        else if (ts.isInterfaceDeclaration(stmt)) {
             interfaces.set(stmt.name.text, stmt)
-            continue
         }
-
-        if (ts.isTypeAliasDeclaration(stmt)) {
+        else if (ts.isTypeAliasDeclaration(stmt)) {
             typeAliases.set(stmt.name.text, stmt)
-            continue
         }
-
-        if (ts.isClassDeclaration(stmt) && stmt.name) {
+        else if (ts.isClassDeclaration(stmt) && stmt.name) {
             classes.set(stmt.name.text, stmt)
-            continue
         }
-
-        if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+        else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
             const name = stmt.name.text
-            const isHook = HOOK_NAME_RE.test(name) && !BUILTIN_REACT_HOOKS.has(name)
-            const isComponent = COMPONENT_NAME_RE.test(name) && (file.endsWith('.tsx') || file.endsWith('.jsx') || hasJsxInNode(stmt))
-            functions.set(name, {
-                file,
-                name,
-                node: stmt,
-                line: lineOf(sf, stmt),
-                exported: isExportedStatement(stmt),
-                isHook,
-                isComponent,
-            })
-            continue
+            functions.set(name, makeTopLevelFnInfo(file, sf, name, stmt, stmt, hasExportModifier(stmt)))
         }
-
-        if (ts.isVariableStatement(stmt)) {
-            const exported = isExportedStatement(stmt)
-            for (const decl of stmt.declarationList.declarations) {
-                if (!ts.isIdentifier(decl.name)) continue
-                const name = decl.name.text
-                variables.set(name, decl)
-                if (!decl.initializer) continue
-                const unwrapped = unwrapExpr(decl.initializer)
-                if (ts.isClassExpression(unwrapped)) {
-                    classes.set(name, unwrapped)
-                    continue
-                }
-                const fn = unwrapHocComponentFn(decl.initializer)
-                if (fn) {
-                    const isHook = HOOK_NAME_RE.test(name) && !BUILTIN_REACT_HOOKS.has(name)
-                    const isComponent = COMPONENT_NAME_RE.test(name) && (
-                        file.endsWith('.tsx') || file.endsWith('.jsx') || hasJsxInNode(fn)
-                    )
-                    functions.set(name, {
-                        file,
-                        name,
-                        node: fn,
-                        line: lineOf(sf, decl),
-                        exported,
-                        isHook,
-                        isComponent,
-                    })
-                }
-            }
+        else if (ts.isVariableStatement(stmt)) {
+            indexVariableStatement(file, sf, stmt, variables, classes, functions)
         }
     }
 
@@ -461,6 +442,54 @@ function indexFile(
     }
 }
 
+function hasLocalSymbolOfKind(
+    idx: FileIndex,
+    name: string,
+    kind: 'function' | 'class' | 'type' | 'variable',
+): boolean {
+    if (kind === 'function') return idx.functions.has(name)
+    if (kind === 'class') return idx.classes.has(name)
+    if (kind === 'variable') return idx.variables.has(name)
+    return idx.interfaces.has(name) || idx.typeAliases.has(name)
+}
+
+function findDirectDefaultExportSymbol(
+    targetFile: string,
+    targetIdx: FileIndex,
+    kind: 'function' | 'class' | 'type' | 'variable',
+): { file: string, name: string } | null {
+    for (const stmt of targetIdx.sf.statements) {
+        const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined
+        const isDefault = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword))
+        if (!isDefault) continue
+        if (kind === 'function' && ts.isFunctionDeclaration(stmt) && stmt.name) {
+            return { file: targetFile, name: stmt.name.text }
+        }
+        if (kind === 'class' && ts.isClassDeclaration(stmt) && stmt.name) {
+            return { file: targetFile, name: stmt.name.text }
+        }
+    }
+    return null
+}
+
+function resolveDefaultExportFromTarget(
+    targetFile: string,
+    targetIdx: FileIndex,
+    kind: 'function' | 'class' | 'type' | 'variable',
+    resolveNext: (file: string, name: string) => { file: string, name: string } | null,
+): { file: string, name: string } | null {
+    const direct = findDirectDefaultExportSymbol(targetFile, targetIdx, kind)
+    if (direct) return direct
+    for (const stmt of targetIdx.sf.statements) {
+        if (!ts.isExportAssignment(stmt) || stmt.isExportEquals) continue
+        const expr = unwrapExpr(stmt.expression)
+        if (!ts.isIdentifier(expr)) continue
+        const res = resolveNext(targetFile, expr.text)
+        if (res) return res
+    }
+    return null
+}
+
 function resolveSymbolLocation(
     fromFile: string,
     localName: string,
@@ -474,15 +503,9 @@ function resolveSymbolLocation(
 
     const idx = indices.get(fromFile)
     if (!idx) return null
+    if (hasLocalSymbolOfKind(idx, localName, kind)) return { file: fromFile, name: localName }
 
-    const hasLocal = (name: string): boolean => {
-        if (kind === 'function') return idx.functions.has(name)
-        if (kind === 'class') return idx.classes.has(name)
-        if (kind === 'variable') return idx.variables.has(name)
-        return idx.interfaces.has(name) || idx.typeAliases.has(name)
-    }
-
-    if (hasLocal(localName)) return { file: fromFile, name: localName }
+    const resolveNext = (f: string, n: string) => resolveSymbolLocation(f, n, indices, kind, visited)
 
     // Check direct import
     const imp = idx.imports.get(localName)
@@ -490,30 +513,11 @@ function resolveSymbolLocation(
         const targetIdx = indices.get(imp.targetFile)
         if (targetIdx) {
             if (imp.importedName === 'default') {
-                // Find default-exported symbol matching kind
-                for (const stmt of targetIdx.sf.statements) {
-                    const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined
-                    const isDefault = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword))
-                    if (!isDefault) continue
-                    if (kind === 'function' && ts.isFunctionDeclaration(stmt) && stmt.name) {
-                        return { file: imp.targetFile, name: stmt.name.text }
-                    }
-                    if (kind === 'class' && ts.isClassDeclaration(stmt) && stmt.name) {
-                        return { file: imp.targetFile, name: stmt.name.text }
-                    }
-                }
-                for (const stmt of targetIdx.sf.statements) {
-                    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-                        const expr = unwrapExpr(stmt.expression)
-                        if (ts.isIdentifier(expr)) {
-                            const res = resolveSymbolLocation(imp.targetFile, expr.text, indices, kind, visited)
-                            if (res) return res
-                        }
-                    }
-                }
+                const res = resolveDefaultExportFromTarget(imp.targetFile, targetIdx, kind, resolveNext)
+                if (res) return res
             }
             else if (imp.importedName !== '*') {
-                const res = resolveSymbolLocation(imp.targetFile, imp.importedName, indices, kind, visited)
+                const res = resolveNext(imp.targetFile, imp.importedName)
                 if (res) return res
             }
         }
@@ -522,12 +526,12 @@ function resolveSymbolLocation(
     // Follow re-exports in this file (useful when resolving through barrel files)
     for (const re of idx.reExports) {
         if (re.exportedName === localName && re.targetFile) {
-            const res = resolveSymbolLocation(re.targetFile, re.originalName, indices, kind, visited)
+            const res = resolveNext(re.targetFile, re.originalName)
             if (res) return res
         }
     }
     for (const starTarget of idx.starReExports) {
-        const res = resolveSymbolLocation(starTarget, localName, indices, kind, visited)
+        const res = resolveNext(starTarget, localName)
         if (res) return res
     }
 
@@ -824,6 +828,50 @@ function extractMobxOverrideAnnotations(
     return { disabledActions, explicitActions }
 }
 
+function extractFieldsFromTypeName(
+    typeName: string,
+    file: string,
+    indices: ReadonlyMap<string, FileIndex>,
+    out: Set<string>,
+    visitedTypes: Set<string>,
+    onTypeNode: (node: ts.TypeNode, targetFile: string) => void,
+): void {
+    const resolved = resolveSymbolLocation(file, typeName, indices, 'type')
+    if (!resolved) return
+    const visitKey = `${resolved.file}::${resolved.name}`
+    if (visitedTypes.has(visitKey)) return
+    visitedTypes.add(visitKey)
+
+    const idx = indices.get(resolved.file)
+    if (!idx) return
+
+    const iface = idx.interfaces.get(resolved.name)
+    if (iface) {
+        if (iface.heritageClauses) {
+            for (const hc of iface.heritageClauses) {
+                for (const exprType of hc.types) {
+                    if (ts.isIdentifier(exprType.expression)) {
+                        extractFieldsFromTypeName(exprType.expression.text, resolved.file, indices, out, visitedTypes, onTypeNode)
+                    }
+                }
+            }
+        }
+        for (const member of iface.members) {
+            if (ts.isPropertySignature(member) && member.name) {
+                if (member.type && ts.isFunctionTypeNode(member.type)) continue
+                const prop = getPropertyNameText(member.name)
+                if (prop) out.add(prop)
+            }
+        }
+        return
+    }
+
+    const alias = idx.typeAliases.get(resolved.name)
+    if (alias) {
+        onTypeNode(alias.type, resolved.file)
+    }
+}
+
 function extractFieldsFromTypeNode(
     typeNode: ts.TypeNode,
     file: string,
@@ -852,62 +900,23 @@ function extractFieldsFromTypeNode(
         return
     }
     if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
-        extractFieldsFromTypeName(typeNode.typeName.text, file, indices, out, visitedTypes)
-    }
-}
-
-function extractFieldsFromTypeName(
-    typeName: string,
-    file: string,
-    indices: ReadonlyMap<string, FileIndex>,
-    out: Set<string>,
-    visitedTypes: Set<string>,
-): void {
-    const resolved = resolveSymbolLocation(file, typeName, indices, 'type')
-    if (!resolved) return
-    const visitKey = `${resolved.file}::${resolved.name}`
-    if (visitedTypes.has(visitKey)) return
-    visitedTypes.add(visitKey)
-
-    const idx = indices.get(resolved.file)
-    if (!idx) return
-
-    const iface = idx.interfaces.get(resolved.name)
-    if (iface) {
-        if (iface.heritageClauses) {
-            for (const hc of iface.heritageClauses) {
-                for (const exprType of hc.types) {
-                    if (ts.isIdentifier(exprType.expression)) {
-                        extractFieldsFromTypeName(exprType.expression.text, resolved.file, indices, out, visitedTypes)
-                    }
-                }
-            }
-        }
-        for (const member of iface.members) {
-            if (ts.isPropertySignature(member) && member.name) {
-                if (member.type && ts.isFunctionTypeNode(member.type)) continue
-                const prop = getPropertyNameText(member.name)
-                if (prop) out.add(prop)
-            }
-        }
-        return
-    }
-
-    const alias = idx.typeAliases.get(resolved.name)
-    if (alias) {
-        extractFieldsFromTypeNode(alias.type, resolved.file, indices, out, visitedTypes)
+        extractFieldsFromTypeName(
+            typeNode.typeName.text,
+            file,
+            indices,
+            out,
+            visitedTypes,
+            (nextType, targetFile) => extractFieldsFromTypeNode(nextType, targetFile, indices, out, visitedTypes),
+        )
     }
 }
 
 function extractFieldsFromObjectLiteral(
     obj: ts.ObjectLiteralExpression,
-    file: string,
-    indices: ReadonlyMap<string, FileIndex>,
     out: Set<string>,
     isMakeObservable: boolean,
     excludeFnValues: boolean,
-    visitedVars: Set<string>,
-    localVars?: ReadonlyMap<string, ts.VariableDeclaration>,
+    onSpreadIdent: (spreadExpr: ts.Identifier) => void,
 ): void {
     for (const prop of obj.properties) {
         if (ts.isPropertyAssignment(prop)) {
@@ -928,11 +937,71 @@ function extractFieldsFromObjectLiteral(
         else if (ts.isSpreadAssignment(prop)) {
             const spreadExpr = unwrapExpr(prop.expression)
             if (ts.isIdentifier(spreadExpr)) {
-                extractFieldsFromExpr(spreadExpr, file, indices, out, isMakeObservable, excludeFnValues, visitedVars, localVars)
+                onSpreadIdent(spreadExpr)
             }
             else if (ts.isObjectLiteralExpression(spreadExpr)) {
-                extractFieldsFromObjectLiteral(spreadExpr, file, indices, out, isMakeObservable, excludeFnValues, visitedVars, localVars)
+                extractFieldsFromObjectLiteral(spreadExpr, out, isMakeObservable, excludeFnValues, onSpreadIdent)
             }
+        }
+    }
+}
+
+function extractFieldsFromVarIdentifier(
+    identName: string,
+    file: string,
+    indices: ReadonlyMap<string, FileIndex>,
+    out: Set<string>,
+    visitedVars: Set<string>,
+    localVars: ReadonlyMap<string, ts.VariableDeclaration> | undefined,
+    recurseExpr: (expr: ts.Expression, targetFile: string, nextLocalVars?: ReadonlyMap<string, ts.VariableDeclaration>) => void,
+): void {
+    const localDecl = localVars?.get(identName)
+    if (localDecl) {
+        const localKey = `local:${file}::${identName}`
+        if (visitedVars.has(localKey)) return
+        visitedVars.add(localKey)
+        if (localDecl.type) extractFieldsFromTypeNode(localDecl.type, file, indices, out, new Set())
+        if (localDecl.initializer) recurseExpr(localDecl.initializer, file, localVars)
+        return
+    }
+    const resolved = resolveSymbolLocation(file, identName, indices, 'variable')
+    if (!resolved) return
+    const key = `${resolved.file}::${resolved.name}`
+    if (visitedVars.has(key)) return
+    visitedVars.add(key)
+    const decl = indices.get(resolved.file)?.variables.get(resolved.name)
+    if (!decl) return
+    if (decl.type) extractFieldsFromTypeNode(decl.type, resolved.file, indices, out, new Set())
+    if (decl.initializer) recurseExpr(decl.initializer, resolved.file)
+}
+
+function extractFieldsFromCallReturn(
+    call: ts.CallExpression,
+    file: string,
+    indices: ReadonlyMap<string, FileIndex>,
+    out: Set<string>,
+    visitedVars: Set<string>,
+    recurseExpr: (expr: ts.Expression, targetFile: string) => void,
+): void {
+    const callee = unwrapExpr(call.expression)
+    if (!ts.isIdentifier(callee)) return
+    const resolved = resolveSymbolLocation(file, callee.text, indices, 'function')
+    if (!resolved) return
+    const key = `fn:${resolved.file}::${resolved.name}`
+    if (visitedVars.has(key)) return
+    visitedVars.add(key)
+    const fnInfo = indices.get(resolved.file)?.functions.get(resolved.name)
+    if (!fnInfo) return
+    if (fnInfo.node.type) extractFieldsFromTypeNode(fnInfo.node.type, resolved.file, indices, out, new Set())
+    const body = fnInfo.node.body
+    if (!body) return
+    if (!ts.isBlock(body)) {
+        recurseExpr(body, resolved.file)
+        return
+    }
+    for (const stmt of body.statements) {
+        if (ts.isReturnStatement(stmt) && stmt.expression) {
+            recurseExpr(stmt.expression, resolved.file)
         }
     }
 }
@@ -952,67 +1021,22 @@ function extractFieldsFromExpr(
         extractFieldsFromTypeNode(expr.type, file, indices, out, new Set())
     }
     const u = unwrapExpr(expr)
+    const recurseExpr = (
+        nextExpr: ts.Expression,
+        targetFile: string,
+        nextLocalVars?: ReadonlyMap<string, ts.VariableDeclaration>,
+    ) => extractFieldsFromExpr(nextExpr, targetFile, indices, out, isMakeObservable, excludeFnValues, visitedVars, nextLocalVars)
+
     if (ts.isObjectLiteralExpression(u)) {
-        extractFieldsFromObjectLiteral(u, file, indices, out, isMakeObservable, excludeFnValues, visitedVars, localVars)
+        extractFieldsFromObjectLiteral(u, out, isMakeObservable, excludeFnValues, spread => recurseExpr(spread, file, localVars))
         return
     }
     if (ts.isIdentifier(u)) {
-        const localDecl = localVars?.get(u.text)
-        if (localDecl) {
-            const localKey = `local:${file}::${u.text}`
-            if (visitedVars.has(localKey)) return
-            visitedVars.add(localKey)
-            if (localDecl.type) {
-                extractFieldsFromTypeNode(localDecl.type, file, indices, out, new Set())
-            }
-            if (localDecl.initializer) {
-                extractFieldsFromExpr(localDecl.initializer, file, indices, out, isMakeObservable, excludeFnValues, visitedVars, localVars)
-            }
-            return
-        }
-        const resolved = resolveSymbolLocation(file, u.text, indices, 'variable')
-        if (!resolved) return
-        const key = `${resolved.file}::${resolved.name}`
-        if (visitedVars.has(key)) return
-        visitedVars.add(key)
-        const targetIdx = indices.get(resolved.file)
-        const decl = targetIdx?.variables.get(resolved.name)
-        if (!decl) return
-        if (decl.type) {
-            extractFieldsFromTypeNode(decl.type, resolved.file, indices, out, new Set())
-        }
-        if (decl.initializer) {
-            extractFieldsFromExpr(decl.initializer, resolved.file, indices, out, isMakeObservable, excludeFnValues, visitedVars)
-        }
+        extractFieldsFromVarIdentifier(u.text, file, indices, out, visitedVars, localVars, recurseExpr)
         return
     }
     if (ts.isCallExpression(u)) {
-        const callee = unwrapExpr(u.expression)
-        if (ts.isIdentifier(callee)) {
-            const resolved = resolveSymbolLocation(file, callee.text, indices, 'function')
-            if (!resolved) return
-            const key = `fn:${resolved.file}::${resolved.name}`
-            if (visitedVars.has(key)) return
-            visitedVars.add(key)
-            const fnInfo = indices.get(resolved.file)?.functions.get(resolved.name)
-            if (!fnInfo) return
-            if (fnInfo.node.type) {
-                extractFieldsFromTypeNode(fnInfo.node.type, resolved.file, indices, out, new Set())
-            }
-            const body = fnInfo.node.body
-            if (body) {
-                if (!ts.isBlock(body)) {
-                    extractFieldsFromExpr(body, resolved.file, indices, out, isMakeObservable, excludeFnValues, visitedVars)
-                }
-                else {
-                    for (const stmt of body.statements) {
-                        if (ts.isReturnStatement(stmt) && stmt.expression) {
-                            extractFieldsFromExpr(stmt.expression, resolved.file, indices, out, isMakeObservable, excludeFnValues, visitedVars)
-                        }
-                    }
-                }
-            }
-        }
+        extractFieldsFromCallReturn(u, file, indices, out, visitedVars, (nextExpr, targetFile) => recurseExpr(nextExpr, targetFile))
     }
 }
 
@@ -1095,6 +1119,251 @@ function isZustandImport(localName: string, imports: ReadonlyMap<string, ImportB
         && (imp.importedName === 'create' || imp.importedName === 'createStore' || imp.importedName === 'default')
 }
 
+interface ClassReactiveScanState {
+    matchedFactory: string | null
+    fields: Set<string>
+    mobxIsAutoObservable: boolean
+    mobxIsObservable: boolean
+    hasMobxDecorators: boolean
+    mobxDisabledActions: Set<string>
+    mobxExplicitActions: Set<string>
+}
+
+function inspectReactiveFactoryCall(
+    call: ts.CallExpression,
+    cls: ts.ClassDeclaration | ts.ClassExpression,
+    idx: FileIndex,
+    indices: ReadonlyMap<string, FileIndex>,
+    reactiveFactories: ReadonlySet<string>,
+    fileHasMobx: boolean,
+    state: ClassReactiveScanState,
+    localVars?: ReadonlyMap<string, ts.VariableDeclaration>,
+): void {
+    const factoryName = isCalleeNamed(call.expression, reactiveFactories, idx.imports)
+    if (!factoryName || call.arguments.length === 0) return
+    // Require `this` as first argument for class reactive factories (e.g. plainStore(this, ...))
+    if (unwrapExpr(call.arguments[0]).kind !== ts.SyntaxKind.ThisKeyword) return
+
+    state.matchedFactory = factoryName
+    const isMobxAnnotations = factoryName === 'makeObservable' || factoryName === 'makeAutoObservable'
+
+    if (call.typeArguments && call.typeArguments.length > 0) {
+        extractFieldsFromTypeNode(call.typeArguments[0], idx.file, indices, state.fields, new Set())
+    }
+    if (call.arguments.length >= 2) {
+        extractFieldsFromExpr(call.arguments[1], idx.file, indices, state.fields, isMobxAnnotations, false, new Set(), localVars)
+    }
+    if (factoryName === 'makeAutoObservable') {
+        for (const f of extractAutoObservableClassFields(cls, call.arguments[1], idx, localVars)) {
+            state.fields.add(f)
+        }
+    }
+    if (!fileHasMobx) return
+
+    const mobxCallee = resolveMobxImportedName(call.expression, idx.imports)
+    if (mobxCallee === 'makeAutoObservable') {
+        state.mobxIsAutoObservable = true
+        const overrides = extractMobxOverrideAnnotations(call.arguments[1], idx, localVars)
+        for (const d of overrides.disabledActions) state.mobxDisabledActions.add(d)
+        for (const a of overrides.explicitActions) state.mobxExplicitActions.add(a)
+    }
+    else if (mobxCallee === 'makeObservable') {
+        state.mobxIsObservable = true
+        const annotations = extractMobxOverrideAnnotations(call.arguments[1], idx, localVars)
+        for (const a of annotations.explicitActions) state.mobxExplicitActions.add(a)
+    }
+}
+
+function recordMemberMobxDecorator(
+    member: ts.ClassElement,
+    imports: ReadonlyMap<string, ImportBinding>,
+    state: ClassReactiveScanState,
+): void {
+    if ((!ts.isPropertyDeclaration(member) && !ts.isMethodDeclaration(member)) || !member.name) return
+    const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
+    if (mods?.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) return
+    const decKind = getMobxDecoratorKind(member, imports)
+    const memberName = getPropertyNameText(member.name)
+    if (!decKind || !memberName) return
+    state.hasMobxDecorators = true
+    if (decKind === 'observable' && ts.isPropertyDeclaration(member)) state.fields.add(memberName)
+    else if (decKind === 'action') state.mobxExplicitActions.add(memberName)
+}
+
+function collectLocalVarsInConstructor(body: ts.Block): Map<string, ts.VariableDeclaration> {
+    const ctorVars = new Map<string, ts.VariableDeclaration>()
+    const collectVars = (n: ts.Node) => {
+        if (n !== body && (isFunctionLikeNode(n) || ts.isClassExpression(n))) return
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+            ctorVars.set(n.name.text, n)
+        }
+        ts.forEachChild(n, collectVars)
+    }
+    collectVars(body)
+    return ctorVars
+}
+
+function collectDeclarePropertyFields(cls: ts.ClassDeclaration | ts.ClassExpression, fields: Set<string>): void {
+    for (const member of cls.members) {
+        if (!ts.isPropertyDeclaration(member) || !member.name) continue
+        const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
+        if (!mods?.some(m => m.kind === ts.SyntaxKind.DeclareKeyword)) continue
+        const name = getPropertyNameText(member.name)
+        if (name) fields.add(name)
+    }
+}
+
+function findClassSingletonInstances(idx: FileIndex, className: string): Set<string> {
+    const instanceNames = new Set<string>()
+    for (const [varName, decl] of idx.variables) {
+        if (!decl.initializer) continue
+        const init = unwrapExpr(decl.initializer)
+        if (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === className) {
+            instanceNames.add(varName)
+        }
+    }
+    return instanceNames
+}
+
+function detectClassReactiveStore(
+    className: string,
+    cls: ts.ClassDeclaration | ts.ClassExpression,
+    idx: FileIndex,
+    indices: ReadonlyMap<string, FileIndex>,
+    reactiveFactories: ReadonlySet<string>,
+    batchWrappers: ReadonlySet<string>,
+    fileHasMobx: boolean,
+): DetectedStoreInternal | null {
+    const state: ClassReactiveScanState = {
+        matchedFactory: null,
+        fields: new Set<string>(),
+        mobxIsAutoObservable: false,
+        mobxIsObservable: false,
+        hasMobxDecorators: false,
+        mobxDisabledActions: new Set<string>(),
+        mobxExplicitActions: new Set<string>(),
+    }
+
+    for (const member of cls.members) {
+        if (fileHasMobx) recordMemberMobxDecorator(member, idx.imports, state)
+        if (ts.isConstructorDeclaration(member) && member.body) {
+            const ctorVars = collectLocalVarsInConstructor(member.body)
+            const walk = (n: ts.Node) => {
+                if (ts.isCallExpression(n)) {
+                    inspectReactiveFactoryCall(n, cls, idx, indices, reactiveFactories, fileHasMobx, state, ctorVars)
+                }
+                ts.forEachChild(n, walk)
+            }
+            walk(member.body)
+        }
+        else if (ts.isPropertyDeclaration(member) && member.initializer) {
+            const walk = (n: ts.Node) => {
+                if (ts.isCallExpression(n)) {
+                    inspectReactiveFactoryCall(n, cls, idx, indices, reactiveFactories, fileHasMobx, state)
+                }
+                ts.forEachChild(n, walk)
+            }
+            walk(member.initializer)
+        }
+    }
+
+    if (!state.matchedFactory && state.hasMobxDecorators && state.fields.size > 0) {
+        state.matchedFactory = '@observable'
+    }
+    if (!state.matchedFactory) return null
+
+    // Fallback: if factory matched (e.g. plainStore(this, importedInit)) and no fields extracted yet,
+    // inspect `declare prop` fields on the class itself
+    if (state.fields.size === 0) collectDeclarePropertyFields(cls, state.fields)
+
+    const mobx: MobxStoreMeta | undefined = (state.mobxIsAutoObservable || state.mobxIsObservable || state.hasMobxDecorators)
+        ? {
+            isAutoObservable: state.mobxIsAutoObservable,
+            disabledAutoActions: state.mobxDisabledActions,
+            explicitActions: state.mobxExplicitActions,
+        }
+        : undefined
+
+    const sortedFields = [...state.fields]
+    return {
+        id: `${idx.file}::${className}`,
+        file: idx.file,
+        name: className,
+        kind: 'class',
+        classNode: cls,
+        factoryName: state.matchedFactory,
+        fields: sortedFields,
+        fieldSet: new Set(sortedFields),
+        instanceNames: findClassSingletonInstances(idx, className),
+        batchMethodNames: extractClassBatchMethods(cls, batchWrappers, idx.imports),
+        subscriberCount: 0,
+        mobx,
+    }
+}
+
+function detectZustandStore(
+    varName: string,
+    decl: ts.VariableDeclaration,
+    idx: FileIndex,
+    indices: ReadonlyMap<string, FileIndex>,
+    reactiveFactories: ReadonlySet<string>,
+    batchWrappers: ReadonlySet<string>,
+): DetectedStoreInternal | null {
+    if (!decl.initializer) return null
+    const init = unwrapExpr(decl.initializer)
+    if (!ts.isCallExpression(init)) return null
+
+    let outerCall: ts.CallExpression = init
+    let typeArgNode: ts.TypeNode | undefined = init.typeArguments?.[0]
+    let callee = unwrapExpr(init.expression)
+
+    // Handle curried `create<State>()((set) => ({ ... }))`
+    if (ts.isCallExpression(callee)) {
+        typeArgNode = callee.typeArguments?.[0] ?? typeArgNode
+        outerCall = init
+        callee = unwrapExpr(callee.expression)
+    }
+    if (!ts.isIdentifier(callee)) return null
+
+    const isZustand = isZustandImport(callee.text, idx.imports)
+        || (reactiveFactories.has(callee.text) && (callee.text === 'create' || callee.text === 'createStore'))
+    if (!isZustand) return null
+
+    const fields = new Set<string>()
+    if (typeArgNode) extractFieldsFromTypeNode(typeArgNode, idx.file, indices, fields, new Set())
+    if (outerCall.arguments.length >= 1) {
+        const arg0 = unwrapExpr(outerCall.arguments[0])
+        if (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0)) {
+            const body = arg0.body
+            if (!ts.isBlock(body)) {
+                extractFieldsFromExpr(body, idx.file, indices, fields, false, true)
+            }
+            else {
+                for (const stmt of body.statements) {
+                    if (ts.isReturnStatement(stmt) && stmt.expression) {
+                        extractFieldsFromExpr(stmt.expression, idx.file, indices, fields, false, true)
+                    }
+                }
+            }
+        }
+    }
+    if (fields.size === 0) return null
+
+    const sortedFields = [...fields]
+    return {
+        id: `${idx.file}::${varName}`,
+        file: idx.file,
+        name: varName,
+        kind: 'zustand',
+        factoryName: callee.text,
+        fields: sortedFields,
+        fieldSet: new Set(sortedFields),
+        instanceNames: new Set([varName]),
+        batchMethodNames: new Set(batchWrappers),
+        subscriberCount: 0,
+    }
+}
+
 function detectReactiveStores(
     indices: ReadonlyMap<string, FileIndex>,
     reactiveFactories: ReadonlySet<string>,
@@ -1103,214 +1372,19 @@ function detectReactiveStores(
     const stores: DetectedStoreInternal[] = []
 
     for (const idx of indices.values()) {
-        if (isTestFile(idx.file)) continue
+        if (isTestFilePath(idx.file)) continue
         const fileHasMobx = hasValueMobxImport(idx.imports)
 
         // 1. Inspect classes calling a reactive factory (or using MobX decorators)
         for (const [className, cls] of idx.classes) {
-            let matchedFactory: string | null = null
-            const fields = new Set<string>()
-            let mobxIsAutoObservable = false
-            let mobxIsObservable = false
-            let hasMobxDecorators = false
-            const mobxDisabledActions = new Set<string>()
-            const mobxExplicitActions = new Set<string>()
-
-            const inspectCall = (call: ts.CallExpression, localVars?: ReadonlyMap<string, ts.VariableDeclaration>) => {
-                const factoryName = isCalleeNamed(call.expression, reactiveFactories, idx.imports)
-                if (!factoryName) return
-                // Require `this` as first argument for class reactive factories (e.g. plainStore(this, ...))
-                if (call.arguments.length === 0) return
-                const firstArg = unwrapExpr(call.arguments[0])
-                if (firstArg.kind !== ts.SyntaxKind.ThisKeyword) return
-
-                matchedFactory = factoryName
-                const isMobxAnnotations = factoryName === 'makeObservable' || factoryName === 'makeAutoObservable'
-
-                if (call.typeArguments && call.typeArguments.length > 0) {
-                    extractFieldsFromTypeNode(call.typeArguments[0], idx.file, indices, fields, new Set())
-                }
-                if (call.arguments.length >= 2) {
-                    extractFieldsFromExpr(call.arguments[1], idx.file, indices, fields, isMobxAnnotations, false, new Set(), localVars)
-                }
-                if (factoryName === 'makeAutoObservable') {
-                    for (const f of extractAutoObservableClassFields(cls, call.arguments[1], idx, localVars)) {
-                        fields.add(f)
-                    }
-                }
-
-                if (fileHasMobx) {
-                    const mobxCallee = resolveMobxImportedName(call.expression, idx.imports)
-                    if (mobxCallee === 'makeAutoObservable') {
-                        mobxIsAutoObservable = true
-                        const overrides = extractMobxOverrideAnnotations(call.arguments[1], idx, localVars)
-                        for (const d of overrides.disabledActions) mobxDisabledActions.add(d)
-                        for (const a of overrides.explicitActions) mobxExplicitActions.add(a)
-                    }
-                    else if (mobxCallee === 'makeObservable') {
-                        mobxIsObservable = true
-                        const annotations = extractMobxOverrideAnnotations(call.arguments[1], idx, localVars)
-                        for (const a of annotations.explicitActions) mobxExplicitActions.add(a)
-                    }
-                }
-            }
-
-            // Scan class property initializers, decorators, and constructor for reactive factory calls
-            for (const member of cls.members) {
-                if (fileHasMobx && (ts.isPropertyDeclaration(member) || ts.isMethodDeclaration(member)) && member.name) {
-                    const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
-                    if (!mods?.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) {
-                        const decKind = getMobxDecoratorKind(member, idx.imports)
-                        const memberName = getPropertyNameText(member.name)
-                        if (decKind && memberName) {
-                            hasMobxDecorators = true
-                            if (decKind === 'observable' && ts.isPropertyDeclaration(member)) {
-                                fields.add(memberName)
-                            }
-                            else if (decKind === 'action') {
-                                mobxExplicitActions.add(memberName)
-                            }
-                        }
-                    }
-                }
-
-                if (ts.isConstructorDeclaration(member) && member.body) {
-                    const ctorVars = new Map<string, ts.VariableDeclaration>()
-                    const collectVars = (n: ts.Node) => {
-                        if (n !== member.body && (isFunctionLikeNode(n) || ts.isClassExpression(n))) return
-                        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
-                            ctorVars.set(n.name.text, n)
-                        }
-                        ts.forEachChild(n, collectVars)
-                    }
-                    collectVars(member.body)
-
-                    const walk = (n: ts.Node) => {
-                        if (ts.isCallExpression(n)) inspectCall(n, ctorVars)
-                        ts.forEachChild(n, walk)
-                    }
-                    walk(member.body)
-                }
-                else if (ts.isPropertyDeclaration(member) && member.initializer) {
-                    const walk = (n: ts.Node) => {
-                        if (ts.isCallExpression(n)) inspectCall(n)
-                        ts.forEachChild(n, walk)
-                    }
-                    walk(member.initializer)
-                }
-            }
-
-            if (!matchedFactory && hasMobxDecorators && fields.size > 0) {
-                matchedFactory = '@observable'
-            }
-            if (!matchedFactory) continue
-
-            // Fallback: if factory matched (e.g. plainStore(this, importedInit)) and no fields extracted yet,
-            // inspect `declare prop` fields on the class itself
-            if (fields.size === 0) {
-                for (const member of cls.members) {
-                    if (ts.isPropertyDeclaration(member) && member.name) {
-                        const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
-                        if (mods?.some(m => m.kind === ts.SyntaxKind.DeclareKeyword)) {
-                            const name = getPropertyNameText(member.name)
-                            if (name) fields.add(name)
-                        }
-                    }
-                }
-            }
-
-            // Find top-level singleton instances of this class in the same file (`const appStore = new AppStore()`)
-            const instanceNames = new Set<string>()
-            for (const [varName, decl] of idx.variables) {
-                if (!decl.initializer) continue
-                const init = unwrapExpr(decl.initializer)
-                if (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === className) {
-                    instanceNames.add(varName)
-                }
-            }
-
-            const mobx: MobxStoreMeta | undefined = (mobxIsAutoObservable || mobxIsObservable || hasMobxDecorators)
-                ? {
-                    isAutoObservable: mobxIsAutoObservable,
-                    disabledAutoActions: mobxDisabledActions,
-                    explicitActions: mobxExplicitActions,
-                }
-                : undefined
-
-            const sortedFields = [...fields]
-            stores.push({
-                id: `${idx.file}::${className}`,
-                file: idx.file,
-                name: className,
-                kind: 'class',
-                classNode: cls,
-                factoryName: matchedFactory,
-                fields: sortedFields,
-                fieldSet: new Set(sortedFields),
-                instanceNames,
-                batchMethodNames: extractClassBatchMethods(cls, batchWrappers, idx.imports),
-                subscriberCount: 0,
-                mobx,
-            })
+            const store = detectClassReactiveStore(className, cls, idx, indices, reactiveFactories, batchWrappers, fileHasMobx)
+            if (store) stores.push(store)
         }
 
         // 2. Inspect Zustand `create(...)` / `createStore(...)` top-level stores
         for (const [varName, decl] of idx.variables) {
-            if (!decl.initializer) continue
-            const init = unwrapExpr(decl.initializer)
-            if (!ts.isCallExpression(init)) continue
-
-            let outerCall: ts.CallExpression = init
-            let typeArgNode: ts.TypeNode | undefined = init.typeArguments?.[0]
-            let callee = unwrapExpr(init.expression)
-
-            // Handle curried `create<State>()((set) => ({ ... }))`
-            if (ts.isCallExpression(callee)) {
-                typeArgNode = callee.typeArguments?.[0] ?? typeArgNode
-                outerCall = init
-                callee = unwrapExpr(callee.expression)
-            }
-
-            if (!ts.isIdentifier(callee)) continue
-            const isZustand = isZustandImport(callee.text, idx.imports)
-                || (reactiveFactories.has(callee.text) && (callee.text === 'create' || callee.text === 'createStore'))
-            if (!isZustand) continue
-
-            const fields = new Set<string>()
-            if (typeArgNode) {
-                extractFieldsFromTypeNode(typeArgNode, idx.file, indices, fields, new Set())
-            }
-            if (outerCall.arguments.length >= 1) {
-                const arg0 = unwrapExpr(outerCall.arguments[0])
-                if (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0)) {
-                    const body = arg0.body
-                    if (!ts.isBlock(body)) {
-                        extractFieldsFromExpr(body, idx.file, indices, fields, false, true)
-                    }
-                    else {
-                        for (const stmt of body.statements) {
-                            if (ts.isReturnStatement(stmt) && stmt.expression) {
-                                extractFieldsFromExpr(stmt.expression, idx.file, indices, fields, false, true)
-                            }
-                        }
-                    }
-                }
-            }
-            if (fields.size === 0) continue
-
-            const sortedFields = [...fields]
-            stores.push({
-                id: `${idx.file}::${varName}`,
-                file: idx.file,
-                name: varName,
-                kind: 'zustand',
-                factoryName: callee.text,
-                fields: sortedFields,
-                fieldSet: new Set(sortedFields),
-                instanceNames: new Set([varName]),
-                batchMethodNames: new Set(batchWrappers),
-                subscriberCount: 0,
-            })
+            const store = detectZustandStore(varName, decl, idx, indices, reactiveFactories, batchWrappers)
+            if (store) stores.push(store)
         }
     }
 
@@ -1329,6 +1403,304 @@ interface HookMeta {
     tiedStoreIds: Set<string>
 }
 
+interface StoreLookupMaps {
+    storeByClassKey: Map<string, DetectedStoreInternal>
+    storeByInstanceKey: Map<string, DetectedStoreInternal>
+    storesByFile: Map<string, DetectedStoreInternal[]>
+    storeById: Map<string, DetectedStoreInternal>
+}
+
+function buildStoreLookupMaps(stores: readonly DetectedStoreInternal[]): StoreLookupMaps {
+    const storeByClassKey = new Map<string, DetectedStoreInternal>()
+    const storeByInstanceKey = new Map<string, DetectedStoreInternal>()
+    const storesByFile = new Map<string, DetectedStoreInternal[]>()
+    const storeById = new Map<string, DetectedStoreInternal>()
+
+    for (const s of stores) {
+        storeById.set(s.id, s)
+        storeByClassKey.set(`${s.file}::${s.name}`, s)
+        for (const inst of s.instanceNames) {
+            storeByInstanceKey.set(`${s.file}::${inst}`, s)
+        }
+        const list = storesByFile.get(s.file) ?? []
+        list.push(s)
+        storesByFile.set(s.file, list)
+    }
+
+    return { storeByClassKey, storeByInstanceKey, storesByFile, storeById }
+}
+
+interface HookBodyScanState {
+    isStoreHook: boolean
+    usesShallow: boolean
+    isBroadcast: boolean
+    tiedStoreIds: Set<string>
+    calledNames: Set<string>
+}
+
+function collectHookParamStoreTypes(
+    fn: TopLevelFnInfo,
+    file: string,
+    indices: ReadonlyMap<string, FileIndex>,
+    storeByClassKey: ReadonlyMap<string, DetectedStoreInternal>,
+    tiedStoreIds: Set<string>,
+): void {
+    for (const param of fn.node.parameters) {
+        if (!param.type) continue
+        const walkType = (tn: ts.Node) => {
+            if (ts.isTypeReferenceNode(tn) && ts.isIdentifier(tn.typeName)) {
+                const resolved = resolveSymbolLocation(file, tn.typeName.text, indices, 'class')
+                if (resolved) {
+                    const st = storeByClassKey.get(`${resolved.file}::${resolved.name}`)
+                    if (st) tiedStoreIds.add(st.id)
+                }
+            }
+            ts.forEachChild(tn, walkType)
+        }
+        walkType(param.type)
+    }
+}
+
+function inspectHookBodyIdent(
+    txt: string,
+    file: string,
+    indices: ReadonlyMap<string, FileIndex>,
+    lookups: StoreLookupMaps,
+    broadcastSubscribeFns: ReadonlySet<string>,
+    state: HookBodyScanState,
+): void {
+    if (SHALLOW_HELPER_RE.test(txt)) state.usesShallow = true
+
+    const resolvedFn = resolveSymbolLocation(file, txt, indices, 'function')
+    if (resolvedFn) {
+        if (broadcastSubscribeFns.has(`${resolvedFn.file}::${resolvedFn.name}`)) {
+            state.isBroadcast = true
+            state.isStoreHook = true
+        }
+        const fnFileStores = lookups.storesByFile.get(resolvedFn.file)
+        if (fnFileStores && fnFileStores.length === 1 && !HOOK_NAME_RE.test(resolvedFn.name)) {
+            const fnInfo = indices.get(resolvedFn.file)?.functions.get(resolvedFn.name)
+            if (fnInfo && nodeContainsSubscribeCall(fnInfo.node)) {
+                state.tiedStoreIds.add(fnFileStores[0].id)
+                state.isStoreHook = true
+            }
+        }
+    }
+
+    const resolvedVar = resolveSymbolLocation(file, txt, indices, 'variable')
+    if (resolvedVar) {
+        const st = lookups.storeByInstanceKey.get(`${resolvedVar.file}::${resolvedVar.name}`)
+        if (st) state.tiedStoreIds.add(st.id)
+    }
+
+    const resolvedCls = resolveSymbolLocation(file, txt, indices, 'class')
+    if (resolvedCls) {
+        const st = lookups.storeByClassKey.get(`${resolvedCls.file}::${resolvedCls.name}`)
+        if (st) state.tiedStoreIds.add(st.id)
+    }
+}
+
+function inspectHookBodyCall(
+    call: ts.CallExpression,
+    file: string,
+    indices: ReadonlyMap<string, FileIndex>,
+    broadcastSubscribeFns: ReadonlySet<string>,
+    state: HookBodyScanState,
+): void {
+    const callee = unwrapExpr(call.expression)
+    if (ts.isIdentifier(callee)) {
+        const name = callee.text
+        state.calledNames.add(name)
+        if (name === 'useSyncExternalStore' || name === 'useStore' || name === 'useSelector') {
+            state.isStoreHook = true
+        }
+        if (SHALLOW_HELPER_RE.test(name)) state.usesShallow = true
+        if (call.arguments.length >= 1) {
+            const arg0 = unwrapExpr(call.arguments[0])
+            if (ts.isIdentifier(arg0)) {
+                const resFn = resolveSymbolLocation(file, arg0.text, indices, 'function')
+                if (resFn && broadcastSubscribeFns.has(`${resFn.file}::${resFn.name}`)) {
+                    state.isBroadcast = true
+                    state.isStoreHook = true
+                }
+            }
+        }
+        return
+    }
+    if (ts.isPropertyAccessExpression(callee)) {
+        if (callee.name.text === 'useSyncExternalStore' || callee.name.text === 'subscribe') {
+            state.isStoreHook = true
+        }
+    }
+}
+
+function analyzeSingleHookFunction(
+    idx: FileIndex,
+    fn: TopLevelFnInfo,
+    indices: ReadonlyMap<string, FileIndex>,
+    lookups: StoreLookupMaps,
+    broadcastSubscribeFns: ReadonlySet<string>,
+    explicitBroadcastHooks: ReadonlySet<string>,
+): { meta: HookMeta, calledNames: Set<string> } {
+    const id = `${idx.file}::${fn.name}`
+    const state: HookBodyScanState = {
+        isStoreHook: false,
+        usesShallow: false,
+        isBroadcast: explicitBroadcastHooks.has(fn.name) || broadcastSubscribeFns.has(id),
+        tiedStoreIds: new Set<string>(),
+        calledNames: new Set<string>(),
+    }
+
+    collectHookParamStoreTypes(fn, idx.file, indices, lookups.storeByClassKey, state.tiedStoreIds)
+
+    const walk = (n: ts.Node) => {
+        if (ts.isTypeNode(n)) return
+        if (ts.isIdentifier(n)) {
+            inspectHookBodyIdent(n.text, idx.file, indices, lookups, broadcastSubscribeFns, state)
+        }
+        if (ts.isCallExpression(n)) {
+            inspectHookBodyCall(n, idx.file, indices, broadcastSubscribeFns, state)
+        }
+        ts.forEachChild(n, walk)
+    }
+    walk(fn.node)
+
+    // If hook is in the same file as a single reactive store and calls a store subscription primitive
+    const localStores = lookups.storesByFile.get(idx.file)
+    if (state.isStoreHook && state.tiedStoreIds.size === 0 && localStores && localStores.length === 1) {
+        state.tiedStoreIds.add(localStores[0].id)
+    }
+
+    return {
+        meta: {
+            id,
+            file: idx.file,
+            name: fn.name,
+            isStoreHook: state.isStoreHook,
+            usesShallow: state.usesShallow,
+            isBroadcast: state.isBroadcast,
+            tiedStoreIds: state.tiedStoreIds,
+        },
+        calledNames: state.calledNames,
+    }
+}
+
+function mergeTargetHookMeta(meta: HookMeta, targetMeta: HookMeta): boolean {
+    let changed = false
+    if (targetMeta.isStoreHook && !meta.isStoreHook) {
+        meta.isStoreHook = true
+        changed = true
+    }
+    if (targetMeta.usesShallow && !meta.usesShallow) {
+        meta.usesShallow = true
+        changed = true
+    }
+    if (targetMeta.isBroadcast && !meta.isBroadcast) {
+        meta.isBroadcast = true
+        changed = true
+    }
+    for (const sid of targetMeta.tiedStoreIds) {
+        if (!meta.tiedStoreIds.has(sid)) {
+            meta.tiedStoreIds.add(sid)
+            changed = true
+        }
+    }
+    return changed
+}
+
+function propagateHookMetaFixedPoint(
+    indices: ReadonlyMap<string, FileIndex>,
+    hookMetaById: ReadonlyMap<string, HookMeta>,
+    hookMetaByName: ReadonlyMap<string, HookMeta[]>,
+    hookCalls: ReadonlyMap<string, Set<string>>,
+    hookFileMap: ReadonlyMap<string, FileIndex>,
+): void {
+    let changed = true
+    for (let iter = 0; iter < 12 && changed; iter++) {
+        changed = false
+        for (const [id, meta] of hookMetaById) {
+            const called = hookCalls.get(id)
+            const idx = hookFileMap.get(id)
+            if (!called || !idx) continue
+            for (const calleeName of called) {
+                const targetMeta = resolveHookMetaForCall(idx.file, calleeName, indices, hookMetaById, hookMetaByName)
+                if (targetMeta && mergeTargetHookMeta(meta, targetMeta)) {
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+function getNextEnclosingHookId(
+    n: ts.Node,
+    file: string,
+    enclosingHookId: string | null,
+    hookMetaById: ReadonlyMap<string, HookMeta>,
+): string | null {
+    if (ts.isFunctionDeclaration(n) && n.name) {
+        const candidate = `${file}::${n.name.text}`
+        if (hookMetaById.has(candidate)) return candidate
+    }
+    else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+        const candidate = `${file}::${n.name.text}`
+        if (hookMetaById.has(candidate)) return candidate
+    }
+    return enclosingHookId
+}
+
+function recordSubscriberCallExpr(
+    n: ts.CallExpression,
+    idx: FileIndex,
+    nextHookId: string | null,
+    indices: ReadonlyMap<string, FileIndex>,
+    lookups: StoreLookupMaps,
+    hookMetaById: ReadonlyMap<string, HookMeta>,
+    hookMetaByName: ReadonlyMap<string, HookMeta[]>,
+): void {
+    const enclosingIsStoreHook = nextHookId ? Boolean(hookMetaById.get(nextHookId)?.isStoreHook) : false
+    if (enclosingIsStoreHook) return
+
+    const callee = unwrapExpr(n.expression)
+    if (ts.isIdentifier(callee)) {
+        const targetMeta = resolveHookMetaForCall(idx.file, callee.text, indices, hookMetaById, hookMetaByName)
+        if (!targetMeta || !targetMeta.isStoreHook || targetMeta.id === nextHookId) return
+        for (const sid of targetMeta.tiedStoreIds) {
+            const st = lookups.storeById.get(sid)
+            if (st) st.subscriberCount++
+        }
+        return
+    }
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'subscribe') {
+        const rootIdent = rootIdentifierOf(callee.expression)
+        if (!rootIdent) return
+        const resVar = resolveSymbolLocation(idx.file, rootIdent, indices, 'variable')
+        if (!resVar) return
+        const st = lookups.storeByInstanceKey.get(`${resVar.file}::${resVar.name}`)
+        if (st) st.subscriberCount++
+    }
+}
+
+function countStoreSubscribers(
+    indices: ReadonlyMap<string, FileIndex>,
+    lookups: StoreLookupMaps,
+    hookMetaById: ReadonlyMap<string, HookMeta>,
+    hookMetaByName: ReadonlyMap<string, HookMeta[]>,
+): void {
+    for (const idx of indices.values()) {
+        if (isTestFilePath(idx.file)) continue
+        const walk = (n: ts.Node, enclosingHookId: string | null) => {
+            if (ts.isTypeNode(n)) return
+            const nextHookId = getNextEnclosingHookId(n, idx.file, enclosingHookId, hookMetaById)
+            if (ts.isCallExpression(n)) {
+                recordSubscriberCallExpr(n, idx, nextHookId, indices, lookups, hookMetaById, hookMetaByName)
+            }
+            ts.forEachChild(n, child => walk(child, nextHookId))
+        }
+        walk(idx.sf, null)
+    }
+}
+
 function analyzeHooksAndSubscriptions(
     indices: ReadonlyMap<string, FileIndex>,
     stores: DetectedStoreInternal[],
@@ -1340,25 +1712,19 @@ function analyzeHooksAndSubscriptions(
 } {
     const hookMetaById = new Map<string, HookMeta>()
     const hookMetaByName = new Map<string, HookMeta[]>()
+    const lookups = buildStoreLookupMaps(stores)
 
-    const storeByClassKey = new Map<string, DetectedStoreInternal>()
-    const storeByInstanceKey = new Map<string, DetectedStoreInternal>()
-    const storesByFile = new Map<string, DetectedStoreInternal[]>()
-
-    for (const s of stores) {
-        storeByClassKey.set(`${s.file}::${s.name}`, s)
-        for (const inst of s.instanceNames) {
-            storeByInstanceKey.set(`${s.file}::${inst}`, s)
-        }
-        const list = storesByFile.get(s.file) ?? []
-        list.push(s)
-        storesByFile.set(s.file, list)
+    const registerHookMeta = (meta: HookMeta) => {
+        hookMetaById.set(meta.id, meta)
+        const list = hookMetaByName.get(meta.name) ?? []
+        list.push(meta)
+        hookMetaByName.set(meta.name, list)
     }
 
     // Register Zustand `use*` store variables directly as store hooks
     for (const s of stores) {
         if (s.kind === 'zustand' && HOOK_NAME_RE.test(s.name)) {
-            const meta: HookMeta = {
+            registerHookMeta({
                 id: s.id,
                 file: s.file,
                 name: s.name,
@@ -1366,11 +1732,7 @@ function analyzeHooksAndSubscriptions(
                 usesShallow: false,
                 isBroadcast: explicitBroadcastHooks.has(s.name),
                 tiedStoreIds: new Set([s.id]),
-            }
-            hookMetaById.set(meta.id, meta)
-            const list = hookMetaByName.get(s.name) ?? []
-            list.push(meta)
-            hookMetaByName.set(s.name, list)
+            })
         }
     }
 
@@ -1381,237 +1743,22 @@ function analyzeHooksAndSubscriptions(
     for (const idx of indices.values()) {
         for (const fn of idx.functions.values()) {
             if (!fn.isHook) continue
-            const id = `${idx.file}::${fn.name}`
-            let isStoreHook = false
-            let usesShallow = false
-            let isBroadcast = explicitBroadcastHooks.has(fn.name) || broadcastSubscribeFns.has(id)
-            const tiedStoreIds = new Set<string>()
-            const calledNames = new Set<string>()
-
-            // Check parameter type annotations for reactive store class types (e.g. `useThread(t: ThreadStore, sel)`)
-            for (const param of fn.node.parameters) {
-                if (!param.type) continue
-                const walkType = (tn: ts.Node) => {
-                    if (ts.isTypeReferenceNode(tn) && ts.isIdentifier(tn.typeName)) {
-                        const resolved = resolveSymbolLocation(idx.file, tn.typeName.text, indices, 'class')
-                        if (resolved) {
-                            const st = storeByClassKey.get(`${resolved.file}::${resolved.name}`)
-                            if (st) tiedStoreIds.add(st.id)
-                        }
-                    }
-                    ts.forEachChild(tn, walkType)
-                }
-                walkType(param.type)
-            }
-
-            // Walk hook body
-            const walk = (n: ts.Node) => {
-                if (ts.isTypeNode(n)) return
-
-                if (ts.isIdentifier(n)) {
-                    const txt = n.text
-                    if (SHALLOW_HELPER_RE.test(txt)) {
-                        usesShallow = true
-                    }
-                    // Check if identifier references a known broadcast subscribe helper or single-store helper
-                    const resolvedFn = resolveSymbolLocation(idx.file, txt, indices, 'function')
-                    if (resolvedFn) {
-                        if (broadcastSubscribeFns.has(`${resolvedFn.file}::${resolvedFn.name}`)) {
-                            isBroadcast = true
-                            isStoreHook = true
-                        }
-                        const fnFileStores = storesByFile.get(resolvedFn.file)
-                        if (fnFileStores && fnFileStores.length === 1 && !HOOK_NAME_RE.test(resolvedFn.name)) {
-                            const fnInfo = indices.get(resolvedFn.file)?.functions.get(resolvedFn.name)
-                            if (fnInfo && nodeContainsSubscribeCall(fnInfo.node)) {
-                                tiedStoreIds.add(fnFileStores[0].id)
-                                isStoreHook = true
-                            }
-                        }
-                    }
-                    // Check if identifier references a known store instance or class
-                    const resolvedVar = resolveSymbolLocation(idx.file, txt, indices, 'variable')
-                    if (resolvedVar) {
-                        const st = storeByInstanceKey.get(`${resolvedVar.file}::${resolvedVar.name}`)
-                        if (st) tiedStoreIds.add(st.id)
-                    }
-                    const resolvedCls = resolveSymbolLocation(idx.file, txt, indices, 'class')
-                    if (resolvedCls) {
-                        const st = storeByClassKey.get(`${resolvedCls.file}::${resolvedCls.name}`)
-                        if (st) tiedStoreIds.add(st.id)
-                    }
-                }
-
-                if (ts.isCallExpression(n)) {
-                    const callee = unwrapExpr(n.expression)
-                    if (ts.isIdentifier(callee)) {
-                        const name = callee.text
-                        calledNames.add(name)
-                        if (name === 'useSyncExternalStore' || name === 'useStore' || name === 'useSelector') {
-                            isStoreHook = true
-                        }
-                        if (SHALLOW_HELPER_RE.test(name)) {
-                            usesShallow = true
-                        }
-                        // Check if 1st arg is a broadcast subscribe function
-                        if (n.arguments.length >= 1) {
-                            const arg0 = unwrapExpr(n.arguments[0])
-                            if (ts.isIdentifier(arg0)) {
-                                const resFn = resolveSymbolLocation(idx.file, arg0.text, indices, 'function')
-                                if (resFn && broadcastSubscribeFns.has(`${resFn.file}::${resFn.name}`)) {
-                                    isBroadcast = true
-                                    isStoreHook = true
-                                }
-                            }
-                        }
-                    }
-                    else if (ts.isPropertyAccessExpression(callee)) {
-                        if (callee.name.text === 'useSyncExternalStore') {
-                            isStoreHook = true
-                        }
-                        if (callee.name.text === 'subscribe') {
-                            isStoreHook = true
-                        }
-                    }
-                }
-
-                ts.forEachChild(n, walk)
-            }
-            walk(fn.node)
-
-            // If hook is in the same file as a single reactive store and calls a store subscription primitive
-            const localStores = storesByFile.get(idx.file)
-            if (isStoreHook && tiedStoreIds.size === 0 && localStores && localStores.length === 1) {
-                tiedStoreIds.add(localStores[0].id)
-            }
-
-            const meta: HookMeta = {
-                id,
-                file: idx.file,
-                name: fn.name,
-                isStoreHook,
-                usesShallow,
-                isBroadcast,
-                tiedStoreIds,
-            }
-            hookMetaById.set(id, meta)
-            const list = hookMetaByName.get(fn.name) ?? []
-            list.push(meta)
-            hookMetaByName.set(fn.name, list)
-            hookCalls.set(id, calledNames)
-            hookFileMap.set(id, idx)
+            const { meta, calledNames } = analyzeSingleHookFunction(
+                idx,
+                fn,
+                indices,
+                lookups,
+                broadcastSubscribeFns,
+                explicitBroadcastHooks,
+            )
+            registerHookMeta(meta)
+            hookCalls.set(meta.id, calledNames)
+            hookFileMap.set(meta.id, idx)
         }
     }
 
-    // Fixed-point propagation across hook call chains
-    let changed = true
-    for (let iter = 0; iter < 12 && changed; iter++) {
-        changed = false
-        for (const [id, meta] of hookMetaById) {
-            const called = hookCalls.get(id)
-            const idx = hookFileMap.get(id)
-            if (!called || !idx) continue
-
-            for (const calleeName of called) {
-                let targetMeta: HookMeta | undefined
-                const resFn = resolveSymbolLocation(idx.file, calleeName, indices, 'function')
-                if (resFn) {
-                    targetMeta = hookMetaById.get(`${resFn.file}::${resFn.name}`)
-                }
-                if (!targetMeta) {
-                    const resVar = resolveSymbolLocation(idx.file, calleeName, indices, 'variable')
-                    if (resVar) targetMeta = hookMetaById.get(`${resVar.file}::${resVar.name}`)
-                }
-                if (!targetMeta) {
-                    const byName = hookMetaByName.get(calleeName)
-                    if (byName && byName.length === 1) targetMeta = byName[0]
-                }
-                if (!targetMeta) continue
-
-                if (targetMeta.isStoreHook && !meta.isStoreHook) {
-                    meta.isStoreHook = true
-                    changed = true
-                }
-                if (targetMeta.usesShallow && !meta.usesShallow) {
-                    meta.usesShallow = true
-                    changed = true
-                }
-                if (targetMeta.isBroadcast && !meta.isBroadcast) {
-                    meta.isBroadcast = true
-                    changed = true
-                }
-                for (const sid of targetMeta.tiedStoreIds) {
-                    if (!meta.tiedStoreIds.has(sid)) {
-                        meta.tiedStoreIds.add(sid)
-                        changed = true
-                    }
-                }
-            }
-        }
-    }
-
-    // Count whole-repo subscribers per reactive store
-    const storeById = new Map(stores.map(s => [s.id, s]))
-    const storeInstanceNames = new Map<string, string[]>() // instanceName -> storeIds
-    for (const s of stores) {
-        for (const inst of s.instanceNames) {
-            const list = storeInstanceNames.get(inst) ?? []
-            list.push(s.id)
-            storeInstanceNames.set(inst, list)
-        }
-    }
-
-    for (const idx of indices.values()) {
-        if (isTestFile(idx.file)) continue
-        const walk = (n: ts.Node, enclosingHookId: string | null) => {
-            if (ts.isTypeNode(n)) return
-
-            let nextHookId = enclosingHookId
-            if (ts.isFunctionDeclaration(n) && n.name) {
-                const candidate = `${idx.file}::${n.name.text}`
-                if (hookMetaById.has(candidate)) nextHookId = candidate
-            }
-            else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
-                const candidate = `${idx.file}::${n.name.text}`
-                if (hookMetaById.has(candidate)) nextHookId = candidate
-            }
-
-            if (ts.isCallExpression(n)) {
-                const callee = unwrapExpr(n.expression)
-                if (ts.isIdentifier(callee)) {
-                    // Resolve hook call
-                    const targetMeta = resolveHookMetaForCall(idx.file, callee.text, indices, hookMetaById, hookMetaByName)
-                    if (targetMeta && targetMeta.isStoreHook && targetMeta.id !== nextHookId) {
-                        // Avoid counting a delegating store-hook wrapper's internal call if we also count callers
-                        const enclosingIsStoreHook = nextHookId ? Boolean(hookMetaById.get(nextHookId)?.isStoreHook) : false
-                        if (!enclosingIsStoreHook) {
-                            for (const sid of targetMeta.tiedStoreIds) {
-                                const st = storeById.get(sid)
-                                if (st) st.subscriberCount++
-                            }
-                        }
-                    }
-                }
-                else if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'subscribe') {
-                    // Direct `appStore.subscribe(...)` or `appStore.store.subscribe(...)` outside store-hook definitions
-                    const enclosingIsStoreHook = nextHookId ? Boolean(hookMetaById.get(nextHookId)?.isStoreHook) : false
-                    if (!enclosingIsStoreHook) {
-                        const rootIdent = rootIdentifierOf(callee.expression)
-                        if (rootIdent) {
-                            const resVar = resolveSymbolLocation(idx.file, rootIdent, indices, 'variable')
-                            if (resVar) {
-                                const st = storeByInstanceKey.get(`${resVar.file}::${resVar.name}`)
-                                if (st) st.subscriberCount++
-                            }
-                        }
-                    }
-                }
-            }
-
-            ts.forEachChild(n, child => walk(child, nextHookId))
-        }
-        walk(idx.sf, null)
-    }
+    propagateHookMetaFixedPoint(indices, hookMetaById, hookMetaByName, hookCalls, hookFileMap)
+    countStoreSubscribers(indices, lookups, hookMetaById, hookMetaByName)
 
     return { hookMetaById, hookMetaByName }
 }
@@ -1734,6 +1881,263 @@ function isBatchCall(
     return false
 }
 
+function recordThisFieldWrites(
+    targets: readonly string[],
+    node: ts.Node,
+    sf: ts.SourceFile,
+    seg: SyncSegment,
+): void {
+    if (seg.batched) return
+    const line = lineOf(sf, node)
+    for (const field of targets) {
+        seg.writes.push({ field, line })
+        seg.uniqueFields.add(field)
+    }
+}
+
+interface ThisWriteWalkCallbacks {
+    walkExpr: (expr: ts.Expression, seg: SyncSegment) => void
+    walkStmt: (stmt: ts.Statement, seg: SyncSegment) => void
+    walkBlock: (block: ts.Block, seg: SyncSegment) => void
+    analyzeNestedCallback: (fn: ts.ArrowFunction | ts.FunctionExpression, batched?: boolean) => void
+}
+
+function handleThisWriteCallExpr(
+    expr: ts.CallExpression,
+    seg: SyncSegment,
+    batchNames: ReadonlySet<string>,
+    fileAliases: ReadonlyMap<string, ImportBinding>,
+    cb: ThisWriteWalkCallbacks,
+): void {
+    if (isMobxActionCall(expr, fileAliases)) {
+        // Synchronous MobX action(...) callbacks are batched; async action callbacks
+        // are batched only before their first await.
+        for (const arg of expr.arguments) {
+            const u = unwrapExpr(arg)
+            if ((ts.isArrowFunction(u) || ts.isFunctionExpression(u)) && isAsyncFunctionLike(u)) {
+                cb.analyzeNestedCallback(u, true)
+            }
+        }
+        return
+    }
+    if (isBatchCall(expr, batchNames, fileAliases)) {
+        // Skip arguments of batch(...) wrapper — writes inside are batched!
+        return
+    }
+    if (seg.batched && isIterationCall(expr)) {
+        cb.walkExpr(expr.expression, seg)
+        for (const arg of expr.arguments) {
+            const u = unwrapExpr(arg)
+            if ((ts.isArrowFunction(u) || ts.isFunctionExpression(u)) && !isAsyncFunctionLike(u)) {
+                cb.analyzeNestedCallback(u, true)
+            }
+            else {
+                cb.walkExpr(arg, seg)
+            }
+        }
+        return
+    }
+    cb.walkExpr(expr.expression, seg)
+    for (const arg of expr.arguments) cb.walkExpr(arg, seg)
+}
+
+function handleThisWriteBinaryExpr(
+    expr: ts.BinaryExpression,
+    seg: SyncSegment,
+    sf: ts.SourceFile,
+    reactiveFields: ReadonlySet<string>,
+    bursts: BurstRecord[],
+    walkExpr: (expr: ts.Expression, seg: SyncSegment) => void,
+): void {
+    if (ASSIGN_OPS.has(expr.operatorToken.kind)) {
+        // Evaluate RHS first so `this.b = await foo()` flushes BEFORE recording write to `this.b`
+        walkExpr(expr.right, seg)
+        const targets = extractThisFieldTarget(expr.left, reactiveFields)
+        if (targets.length > 0) recordThisFieldWrites(targets, expr, sf, seg)
+        else walkExpr(expr.left, seg)
+        return
+    }
+    if (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        || expr.operatorToken.kind === ts.SyntaxKind.BarBarToken
+        || expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+        walkExpr(expr.left, seg)
+        // Right operand is conditional: evaluate on forked segment so it doesn't leak if not taken
+        const branch = cloneSegment(seg)
+        walkExpr(expr.right, branch)
+        recordBurstIfOffending(branch, bursts, 2, 2)
+        if (!branch.batched) seg.batched = false
+        return
+    }
+    walkExpr(expr.left, seg)
+    walkExpr(expr.right, seg)
+}
+
+function mergeIfElseSyncSegments(seg: SyncSegment, thenSeg: SyncSegment, elseSeg: SyncSegment): void {
+    if (thenSeg.terminated && elseSeg.terminated) {
+        seg.writes = []
+        seg.uniqueFields = new Set()
+        seg.terminated = true
+        return
+    }
+    if (thenSeg.terminated) {
+        seg.writes = elseSeg.writes
+        seg.uniqueFields = elseSeg.uniqueFields
+        seg.batched = elseSeg.batched
+        return
+    }
+    if (elseSeg.terminated) {
+        seg.writes = thenSeg.writes
+        seg.uniqueFields = thenSeg.uniqueFields
+        seg.batched = thenSeg.batched
+        return
+    }
+    if (thenSeg.writes.length > 0 && elseSeg.writes.length > 0) {
+        // Both mutually exclusive branches wrote at least once and survived; carry one feasible path
+        const chosen = thenSeg.uniqueFields.size <= elseSeg.uniqueFields.size ? thenSeg : elseSeg
+        seg.writes = chosen.writes
+        seg.uniqueFields = chosen.uniqueFields
+        seg.batched = thenSeg.batched && elseSeg.batched
+        return
+    }
+    // At least one branch cleared (e.g. via await) — keep only writes that survived both
+    if (thenSeg.writes.length === 0 || elseSeg.writes.length === 0) {
+        seg.writes = []
+        seg.uniqueFields = new Set()
+    }
+    seg.batched = thenSeg.batched && elseSeg.batched
+}
+
+function handleThisWriteIfStmt(
+    stmt: ts.IfStatement,
+    seg: SyncSegment,
+    bursts: BurstRecord[],
+    cb: ThisWriteWalkCallbacks,
+): void {
+    cb.walkExpr(stmt.expression, seg)
+    const thenSeg = cloneSegment(seg)
+    cb.walkStmt(stmt.thenStatement, thenSeg)
+    recordBurstIfOffending(thenSeg, bursts, 2, 2)
+
+    if (stmt.elseStatement) {
+        const elseSeg = cloneSegment(seg)
+        cb.walkStmt(stmt.elseStatement, elseSeg)
+        recordBurstIfOffending(elseSeg, bursts, 2, 2)
+        mergeIfElseSyncSegments(seg, thenSeg, elseSeg)
+    }
+    else if (!thenSeg.terminated && !thenSeg.batched) {
+        // No else branch: keep pre-if `seg` so unrelated sequential `if (a)` / `if (!a)` blocks never merge falsely.
+        seg.batched = false
+    }
+}
+
+function handleThisWriteSwitchStmt(
+    stmt: ts.SwitchStatement,
+    seg: SyncSegment,
+    bursts: BurstRecord[],
+    cb: ThisWriteWalkCallbacks,
+): void {
+    cb.walkExpr(stmt.expression, seg)
+    let hasDefault = false
+    let allTerminated = true
+    let anyClauseUnbatched = false
+    let fallthrough: SyncSegment | null = null
+    for (const clause of stmt.caseBlock.clauses) {
+        if (ts.isDefaultClause(clause)) hasDefault = true
+        const clauseSeg: SyncSegment = fallthrough ? fallthrough : cloneSegment(seg)
+        for (const s of clause.statements) cb.walkStmt(s, clauseSeg)
+        recordBurstIfOffending(clauseSeg, bursts, 2, 2)
+        if (!clauseSeg.batched) anyClauseUnbatched = true
+        if (clauseSeg.terminated) {
+            fallthrough = null
+        }
+        else {
+            fallthrough = clauseSeg
+            allTerminated = false
+        }
+    }
+    if (hasDefault && allTerminated) {
+        seg.writes = []
+        seg.uniqueFields = new Set()
+        seg.terminated = true
+    }
+    else if (anyClauseUnbatched) {
+        seg.batched = false
+    }
+}
+
+function handleThisWriteTryStmt(
+    stmt: ts.TryStatement,
+    seg: SyncSegment,
+    bursts: BurstRecord[],
+    cb: ThisWriteWalkCallbacks,
+): void {
+    const trySeg = cloneSegment(seg)
+    cb.walkBlock(stmt.tryBlock, trySeg)
+    recordBurstIfOffending(trySeg, bursts, 2, 2)
+
+    if (stmt.catchClause) {
+        const catchSeg = createSegment(seg.batched && trySeg.batched)
+        cb.walkBlock(stmt.catchClause.block, catchSeg)
+        recordBurstIfOffending(catchSeg, bursts, 2, 2)
+    }
+
+    if (stmt.finallyBlock) {
+        const finSeg = trySeg.terminated
+            ? createSegment(seg.batched && trySeg.batched)
+            : cloneSegment(trySeg)
+        cb.walkBlock(stmt.finallyBlock, finSeg)
+        recordBurstIfOffending(finSeg, bursts, 2, 2)
+        if (!trySeg.terminated) {
+            seg.writes = finSeg.writes
+            seg.uniqueFields = finSeg.uniqueFields
+            seg.terminated = finSeg.terminated
+            seg.batched = finSeg.batched
+        }
+        else {
+            seg.terminated = true
+        }
+    }
+    else if (!trySeg.terminated) {
+        seg.writes = trySeg.writes
+        seg.uniqueFields = trySeg.uniqueFields
+        seg.batched = trySeg.batched
+    }
+}
+
+function handleThisWriteLoopStmt(
+    stmt: ts.IterationStatement,
+    seg: SyncSegment,
+    bursts: BurstRecord[],
+    cb: ThisWriteWalkCallbacks,
+): void {
+    if (ts.isForStatement(stmt)) {
+        if (stmt.initializer) {
+            if (ts.isVariableDeclarationList(stmt.initializer)) {
+                for (const d of stmt.initializer.declarations) {
+                    if (d.initializer) cb.walkExpr(d.initializer, seg)
+                }
+            }
+            else {
+                cb.walkExpr(stmt.initializer, seg)
+            }
+        }
+        if (stmt.condition) cb.walkExpr(stmt.condition, seg)
+    }
+    else if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt) || ts.isWhileStatement(stmt)) {
+        cb.walkExpr(stmt.expression, seg)
+    }
+    const bodySeg = cloneSegment(seg)
+    cb.walkStmt(stmt.statement, bodySeg)
+    recordBurstIfOffending(bodySeg, bursts, 2, 2)
+    if (ts.isDoStatement(stmt)) {
+        cb.walkExpr(stmt.expression, bodySeg)
+        recordBurstIfOffending(bodySeg, bursts, 2, 2)
+    }
+    if (!bodySeg.terminated && !bodySeg.batched) {
+        seg.batched = false
+    }
+}
+
 function analyzeThisWritesInBody(
     body: ts.Block | ts.Expression,
     sf: ts.SourceFile,
@@ -1746,12 +2150,8 @@ function analyzeThisWritesInBody(
 
     const analyzeNestedCallback = (fn: ts.ArrowFunction | ts.FunctionExpression, batched = false) => {
         const nestedSeg = createSegment(batched)
-        if (ts.isBlock(fn.body)) {
-            walkBlock(fn.body, nestedSeg)
-        }
-        else {
-            walkExpr(fn.body, nestedSeg)
-        }
+        if (ts.isBlock(fn.body)) walkBlock(fn.body, nestedSeg)
+        else walkExpr(fn.body, nestedSeg)
         flushSegment(nestedSeg, bursts, 2, 2)
     }
 
@@ -1771,76 +2171,14 @@ function analyzeThisWritesInBody(
             seg.batched = false
             return
         }
-
         if (ts.isCallExpression(expr)) {
-            if (isMobxActionCall(expr, fileAliases)) {
-                // Synchronous MobX action(...) callbacks are batched; async action callbacks
-                // are batched only before their first await.
-                for (const arg of expr.arguments) {
-                    const u = unwrapExpr(arg)
-                    if ((ts.isArrowFunction(u) || ts.isFunctionExpression(u)) && isAsyncFunctionLike(u)) {
-                        analyzeNestedCallback(u, true)
-                    }
-                }
-                return
-            }
-            if (isBatchCall(expr, batchNames, fileAliases)) {
-                // Skip arguments of batch(...) wrapper — writes inside are batched!
-                return
-            }
-            if (seg.batched && isIterationCall(expr)) {
-                walkExpr(expr.expression, seg)
-                for (const arg of expr.arguments) {
-                    const u = unwrapExpr(arg)
-                    if ((ts.isArrowFunction(u) || ts.isFunctionExpression(u)) && !isAsyncFunctionLike(u)) {
-                        analyzeNestedCallback(u, true)
-                    }
-                    else {
-                        walkExpr(arg, seg)
-                    }
-                }
-                return
-            }
-            walkExpr(expr.expression, seg)
-            for (const arg of expr.arguments) walkExpr(arg, seg)
+            handleThisWriteCallExpr(expr, seg, batchNames, fileAliases, callbacks)
             return
         }
-
         if (ts.isBinaryExpression(expr)) {
-            if (ASSIGN_OPS.has(expr.operatorToken.kind)) {
-                // Evaluate RHS first so `this.b = await foo()` flushes BEFORE recording write to `this.b`
-                walkExpr(expr.right, seg)
-                const targets = extractThisFieldTarget(expr.left, reactiveFields)
-                if (targets.length > 0) {
-                    if (!seg.batched) {
-                        const line = lineOf(sf, expr)
-                        for (const field of targets) {
-                            seg.writes.push({ field, line })
-                            seg.uniqueFields.add(field)
-                        }
-                    }
-                }
-                else {
-                    walkExpr(expr.left, seg)
-                }
-                return
-            }
-            if (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
-                || expr.operatorToken.kind === ts.SyntaxKind.BarBarToken
-                || expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
-                walkExpr(expr.left, seg)
-                // Right operand is conditional: evaluate on forked segment so it doesn't leak if not taken
-                const branch = cloneSegment(seg)
-                walkExpr(expr.right, branch)
-                recordBurstIfOffending(branch, bursts, 2, 2)
-                if (!branch.batched) seg.batched = false
-                return
-            }
-            walkExpr(expr.left, seg)
-            walkExpr(expr.right, seg)
+            handleThisWriteBinaryExpr(expr, seg, sf, reactiveFields, bursts, walkExpr)
             return
         }
-
         if (ts.isConditionalExpression(expr)) {
             walkExpr(expr.condition, seg)
             const whenTrue = cloneSegment(seg)
@@ -1852,18 +2190,11 @@ function analyzeThisWritesInBody(
             if (!whenTrue.batched || !whenFalse.batched) seg.batched = false
             return
         }
-
         if ((ts.isPrefixUnaryExpression(expr) || ts.isPostfixUnaryExpression(expr))
             && (expr.operator === ts.SyntaxKind.PlusPlusToken || expr.operator === ts.SyntaxKind.MinusMinusToken)) {
             const targets = extractThisFieldTarget(expr.operand, reactiveFields)
             if (targets.length > 0) {
-                if (!seg.batched) {
-                    const line = lineOf(sf, expr)
-                    for (const field of targets) {
-                        seg.writes.push({ field, line })
-                        seg.uniqueFields.add(field)
-                    }
-                }
+                recordThisFieldWrites(targets, expr, sf, seg)
                 return
             }
         }
@@ -1875,199 +2206,48 @@ function analyzeThisWritesInBody(
 
     const walkStmt = (stmt: ts.Statement, seg: SyncSegment): void => {
         if (seg.terminated) return
-
         if (ts.isBlock(stmt)) {
             walkBlock(stmt, seg)
             return
         }
-
         if (ts.isExpressionStatement(stmt)) {
             walkExpr(stmt.expression, seg)
             return
         }
-
         if (ts.isVariableStatement(stmt)) {
             for (const decl of stmt.declarationList.declarations) {
                 if (decl.initializer) walkExpr(decl.initializer, seg)
             }
             return
         }
-
-        if (ts.isReturnStatement(stmt)) {
+        if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) {
             if (stmt.expression) walkExpr(stmt.expression, seg)
             flushSegment(seg, bursts, 2, 2)
             seg.terminated = true
             return
         }
-
-        if (ts.isThrowStatement(stmt)) {
-            if (stmt.expression) walkExpr(stmt.expression, seg)
-            flushSegment(seg, bursts, 2, 2)
-            seg.terminated = true
-            return
-        }
-
         if (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt)) {
             flushSegment(seg, bursts, 2, 2)
             seg.terminated = true
             return
         }
-
         if (ts.isIfStatement(stmt)) {
-            walkExpr(stmt.expression, seg)
-            const thenSeg = cloneSegment(seg)
-            walkStmt(stmt.thenStatement, thenSeg)
-            recordBurstIfOffending(thenSeg, bursts, 2, 2)
-
-            if (stmt.elseStatement) {
-                const elseSeg = cloneSegment(seg)
-                walkStmt(stmt.elseStatement, elseSeg)
-                recordBurstIfOffending(elseSeg, bursts, 2, 2)
-
-                if (thenSeg.terminated && elseSeg.terminated) {
-                    seg.writes = []
-                    seg.uniqueFields = new Set()
-                    seg.terminated = true
-                }
-                else if (thenSeg.terminated) {
-                    seg.writes = elseSeg.writes
-                    seg.uniqueFields = elseSeg.uniqueFields
-                    seg.batched = elseSeg.batched
-                }
-                else if (elseSeg.terminated) {
-                    seg.writes = thenSeg.writes
-                    seg.uniqueFields = thenSeg.uniqueFields
-                    seg.batched = thenSeg.batched
-                }
-                else if (thenSeg.writes.length > 0 && elseSeg.writes.length > 0) {
-                    // Both mutually exclusive branches wrote at least once and survived; carry one feasible path
-                    const chosen = thenSeg.uniqueFields.size <= elseSeg.uniqueFields.size ? thenSeg : elseSeg
-                    seg.writes = chosen.writes
-                    seg.uniqueFields = chosen.uniqueFields
-                    seg.batched = thenSeg.batched && elseSeg.batched
-                }
-                else {
-                    // At least one branch cleared (e.g. via await) — keep only writes that survived both
-                    if (thenSeg.writes.length === 0 || elseSeg.writes.length === 0) {
-                        seg.writes = []
-                        seg.uniqueFields = new Set()
-                    }
-                    seg.batched = thenSeg.batched && elseSeg.batched
-                }
-            }
-            else {
-                // No else branch: if `then` terminated, fallthrough keeps pre-if `seg`.
-                // If `then` did not terminate, keep pre-if `seg` (already checked inside `thenSeg`)
-                // so unrelated sequential `if (a)` / `if (!a)` blocks never merge falsely.
-                if (!thenSeg.terminated && !thenSeg.batched) {
-                    seg.batched = false
-                }
-            }
+            handleThisWriteIfStmt(stmt, seg, bursts, callbacks)
             return
         }
-
         if (ts.isSwitchStatement(stmt)) {
-            walkExpr(stmt.expression, seg)
-            let hasDefault = false
-            let allTerminated = true
-            let anyClauseUnbatched = false
-            let fallthrough: SyncSegment | null = null
-            for (const clause of stmt.caseBlock.clauses) {
-                if (ts.isDefaultClause(clause)) hasDefault = true
-                const clauseSeg: SyncSegment = fallthrough ? fallthrough : cloneSegment(seg)
-                for (const s of clause.statements) {
-                    walkStmt(s, clauseSeg)
-                }
-                recordBurstIfOffending(clauseSeg, bursts, 2, 2)
-                if (!clauseSeg.batched) anyClauseUnbatched = true
-                if (clauseSeg.terminated) {
-                    fallthrough = null
-                }
-                else {
-                    fallthrough = clauseSeg
-                    allTerminated = false
-                }
-            }
-            if (hasDefault && allTerminated) {
-                seg.writes = []
-                seg.uniqueFields = new Set()
-                seg.terminated = true
-            }
-            else if (anyClauseUnbatched) {
-                seg.batched = false
-            }
+            handleThisWriteSwitchStmt(stmt, seg, bursts, callbacks)
             return
         }
-
         if (ts.isTryStatement(stmt)) {
-            const trySeg = cloneSegment(seg)
-            walkBlock(stmt.tryBlock, trySeg)
-            recordBurstIfOffending(trySeg, bursts, 2, 2)
-
-            if (stmt.catchClause) {
-                const catchSeg = createSegment(seg.batched && trySeg.batched)
-                walkBlock(stmt.catchClause.block, catchSeg)
-                recordBurstIfOffending(catchSeg, bursts, 2, 2)
-            }
-
-            if (stmt.finallyBlock) {
-                const finSeg = trySeg.terminated
-                    ? createSegment(seg.batched && trySeg.batched)
-                    : cloneSegment(trySeg)
-                walkBlock(stmt.finallyBlock, finSeg)
-                recordBurstIfOffending(finSeg, bursts, 2, 2)
-                if (!trySeg.terminated) {
-                    seg.writes = finSeg.writes
-                    seg.uniqueFields = finSeg.uniqueFields
-                    seg.terminated = finSeg.terminated
-                    seg.batched = finSeg.batched
-                }
-                else {
-                    seg.terminated = true
-                }
-            }
-            else if (!trySeg.terminated) {
-                seg.writes = trySeg.writes
-                seg.uniqueFields = trySeg.uniqueFields
-                seg.batched = trySeg.batched
-            }
+            handleThisWriteTryStmt(stmt, seg, bursts, callbacks)
             return
         }
-
         if (ts.isForStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)
             || ts.isWhileStatement(stmt) || ts.isDoStatement(stmt)) {
-            if (ts.isForStatement(stmt)) {
-                if (stmt.initializer) {
-                    if (ts.isVariableDeclarationList(stmt.initializer)) {
-                        for (const d of stmt.initializer.declarations) {
-                            if (d.initializer) walkExpr(d.initializer, seg)
-                        }
-                    }
-                    else {
-                        walkExpr(stmt.initializer, seg)
-                    }
-                }
-                if (stmt.condition) walkExpr(stmt.condition, seg)
-            }
-            else if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
-                walkExpr(stmt.expression, seg)
-            }
-            else if (ts.isWhileStatement(stmt)) {
-                walkExpr(stmt.expression, seg)
-            }
-            const bodySeg = cloneSegment(seg)
-            walkStmt(stmt.statement, bodySeg)
-            recordBurstIfOffending(bodySeg, bursts, 2, 2)
-            if (ts.isDoStatement(stmt)) {
-                walkExpr(stmt.expression, bodySeg)
-                recordBurstIfOffending(bodySeg, bursts, 2, 2)
-            }
-            if (!bodySeg.terminated && !bodySeg.batched) {
-                seg.batched = false
-            }
+            handleThisWriteLoopStmt(stmt, seg, bursts, callbacks)
             return
         }
-
         if (ts.isFunctionDeclaration(stmt) && stmt.body) {
             const nestedSeg = createSegment()
             walkBlock(stmt.body, nestedSeg)
@@ -2081,6 +2261,8 @@ function analyzeThisWritesInBody(
             if (seg.terminated) break
         }
     }
+
+    const callbacks: ThisWriteWalkCallbacks = { walkExpr, walkStmt, walkBlock, analyzeNestedCallback }
 
     const rootSeg = createSegment(initialSegmentBatched)
     if (ts.isBlock(body)) walkBlock(body, rootSeg)
@@ -2169,6 +2351,73 @@ function extractSetStateArgFields(call: ts.CallExpression): string[] {
     return []
 }
 
+interface SetStateWalkCallbacks {
+    walkExpr: (expr: ts.Expression, seg: SetStateSegment) => void
+    walkStmt: (stmt: ts.Statement, seg: SetStateSegment) => void
+    walkBlock: (block: ts.Block, seg: SetStateSegment) => void
+}
+
+function handleSetStateIfStmt(
+    stmt: ts.IfStatement,
+    seg: SetStateSegment,
+    bursts: SetStateBurst[],
+    cb: SetStateWalkCallbacks,
+): void {
+    cb.walkExpr(stmt.expression, seg)
+    const t = cloneSetStateSeg(seg)
+    cb.walkStmt(stmt.thenStatement, t)
+    recordSetStateOffending(t, bursts)
+    if (!stmt.elseStatement) return
+
+    const e = cloneSetStateSeg(seg)
+    cb.walkStmt(stmt.elseStatement, e)
+    recordSetStateOffending(e, bursts)
+    if (t.terminated && e.terminated) {
+        seg.byTarget.clear()
+        seg.terminated = true
+    }
+    else if (t.terminated) {
+        seg.byTarget = e.byTarget
+    }
+    else if (e.terminated) {
+        seg.byTarget = t.byTarget
+    }
+    else if (t.byTarget.size === 0 || e.byTarget.size === 0) {
+        seg.byTarget.clear()
+    }
+}
+
+function handleSetStateTryStmt(
+    stmt: ts.TryStatement,
+    seg: SetStateSegment,
+    bursts: SetStateBurst[],
+    cb: SetStateWalkCallbacks,
+): void {
+    const t = cloneSetStateSeg(seg)
+    cb.walkBlock(stmt.tryBlock, t)
+    recordSetStateOffending(t, bursts)
+    if (stmt.catchClause) {
+        const c = createSetStateSeg()
+        cb.walkBlock(stmt.catchClause.block, c)
+        recordSetStateOffending(c, bursts)
+    }
+    if (stmt.finallyBlock) {
+        const fin = t.terminated ? createSetStateSeg() : cloneSetStateSeg(t)
+        cb.walkBlock(stmt.finallyBlock, fin)
+        recordSetStateOffending(fin, bursts)
+        if (!t.terminated) {
+            seg.byTarget = fin.byTarget
+            seg.terminated = fin.terminated
+        }
+        else {
+            seg.terminated = true
+        }
+    }
+    else if (!t.terminated) {
+        seg.byTarget = t.byTarget
+    }
+}
+
 function analyzeSetStateCallsInBody(
     body: ts.Block | ts.Expression,
     sf: ts.SourceFile,
@@ -2254,13 +2503,7 @@ function analyzeSetStateCallsInBody(
             }
             return
         }
-        if (ts.isReturnStatement(stmt)) {
-            if (stmt.expression) walkExpr(stmt.expression, seg)
-            flushSetStateSeg(seg, bursts)
-            seg.terminated = true
-            return
-        }
-        if (ts.isThrowStatement(stmt)) {
+        if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) {
             if (stmt.expression) walkExpr(stmt.expression, seg)
             flushSetStateSeg(seg, bursts)
             seg.terminated = true
@@ -2272,54 +2515,11 @@ function analyzeSetStateCallsInBody(
             return
         }
         if (ts.isIfStatement(stmt)) {
-            walkExpr(stmt.expression, seg)
-            const t = cloneSetStateSeg(seg)
-            walkStmt(stmt.thenStatement, t)
-            recordSetStateOffending(t, bursts)
-            if (stmt.elseStatement) {
-                const e = cloneSetStateSeg(seg)
-                walkStmt(stmt.elseStatement, e)
-                recordSetStateOffending(e, bursts)
-                if (t.terminated && e.terminated) {
-                    seg.byTarget.clear()
-                    seg.terminated = true
-                }
-                else if (t.terminated) {
-                    seg.byTarget = e.byTarget
-                }
-                else if (e.terminated) {
-                    seg.byTarget = t.byTarget
-                }
-                else if (t.byTarget.size === 0 || e.byTarget.size === 0) {
-                    seg.byTarget.clear()
-                }
-            }
+            handleSetStateIfStmt(stmt, seg, bursts, callbacks)
             return
         }
         if (ts.isTryStatement(stmt)) {
-            const t = cloneSetStateSeg(seg)
-            walkBlock(stmt.tryBlock, t)
-            recordSetStateOffending(t, bursts)
-            if (stmt.catchClause) {
-                const c = createSetStateSeg()
-                walkBlock(stmt.catchClause.block, c)
-                recordSetStateOffending(c, bursts)
-            }
-            if (stmt.finallyBlock) {
-                const fin = t.terminated ? createSetStateSeg() : cloneSetStateSeg(t)
-                walkBlock(stmt.finallyBlock, fin)
-                recordSetStateOffending(fin, bursts)
-                if (!t.terminated) {
-                    seg.byTarget = fin.byTarget
-                    seg.terminated = fin.terminated
-                }
-                else {
-                    seg.terminated = true
-                }
-            }
-            else if (!t.terminated) {
-                seg.byTarget = t.byTarget
-            }
+            handleSetStateTryStmt(stmt, seg, bursts, callbacks)
             return
         }
         if (ts.isForStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)
@@ -2336,7 +2536,6 @@ function analyzeSetStateCallsInBody(
                 for (const s of clause.statements) walkStmt(s, c)
                 recordSetStateOffending(c, bursts)
             }
-            return
         }
     }
 
@@ -2346,6 +2545,8 @@ function analyzeSetStateCallsInBody(
             if (seg.terminated) break
         }
     }
+
+    const callbacks: SetStateWalkCallbacks = { walkExpr, walkStmt, walkBlock }
 
     const root = createSetStateSeg()
     if (ts.isBlock(body)) walkBlock(body, root)
@@ -2363,6 +2564,121 @@ function analyzeSetStateCallsInBody(
     return [...bestByTarget.values()]
 }
 
+function extractClassMethodBody(
+    member: ts.ClassElement,
+): { methodName: string, body: ts.Block | ts.Expression, isAsync: boolean } | null {
+    if (ts.isConstructorDeclaration(member)) return null
+    if (ts.isMethodDeclaration(member) && member.body && member.name) {
+        const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
+        if (mods?.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) return null
+        const methodName = getPropertyNameText(member.name)
+        if (!methodName) return null
+        const isAsync = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
+        return { methodName, body: member.body, isAsync }
+    }
+    if (ts.isPropertyDeclaration(member) && member.initializer && member.name) {
+        const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
+        if (mods?.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) return null
+        const init = unwrapExpr(member.initializer)
+        if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) return null
+        const methodName = getPropertyNameText(member.name)
+        if (!methodName) return null
+        return { methodName, body: init.body, isAsync: isAsyncFunctionLike(init) }
+    }
+    return null
+}
+
+function collectClassStoreUnbatchedWrites(
+    store: DetectedStoreInternal,
+    idx: FileIndex,
+    issues: UnbatchedWriteIssue[],
+): void {
+    if (!store.classNode) return
+    for (const member of store.classNode.members) {
+        const info = extractClassMethodBody(member)
+        if (!info || store.batchMethodNames.has(info.methodName)) continue
+
+        // In MobX, synchronous methods on `makeAutoObservable` classes (unless overridden to `false`)
+        // and methods marked `@action` / `action` / `action.bound` / `flow` are already wrapped in a
+        // MobX transaction. Async MobX action methods are batched only before their first `await`.
+        const isMobxActionMethod = Boolean(
+            store.mobx
+            && (store.mobx.explicitActions.has(info.methodName)
+                || (store.mobx.isAutoObservable && !store.mobx.disabledAutoActions.has(info.methodName))),
+        )
+        if (isMobxActionMethod && !info.isAsync) continue
+
+        const burst = analyzeThisWritesInBody(
+            info.body,
+            idx.sf,
+            store.fieldSet,
+            store.batchMethodNames,
+            idx.imports,
+            isMobxActionMethod && info.isAsync,
+        )
+        if (!burst) continue
+
+        const amplification = burst.writeCount * Math.max(1, store.subscriberCount)
+        const fix = store.mobx
+            ? (isMobxActionMethod && info.isAsync
+                ? `Wrap the post-await writes (${burst.fields.join(', ')}) in runInAction(() => { ... }) so MobX batches them into a single transaction.`
+                : `Wrap the synchronous writes (${burst.fields.join(', ')}) in runInAction(() => { ... }) or mark ${store.name}.${info.methodName} as a MobX action.`)
+            : `Wrap the synchronous writes (${burst.fields.join(', ')}) in this.batch(() => { ... }) or a single batched transaction.`
+        issues.push({
+            kind: 'unbatched-multi-write',
+            file: store.file,
+            container: store.name,
+            method: info.methodName,
+            line: burst.line,
+            fields: burst.fields,
+            writeCount: burst.writeCount,
+            subscriberCount: store.subscriberCount,
+            amplification,
+            detail: `${store.name}.${info.methodName} performs ${burst.writeCount} unbatched synchronous reactive writes (${burst.fields.join(', ')}), notifying ${store.subscriberCount} subscriber(s) ${burst.writeCount}x (amplification ${amplification}).`,
+            fix,
+        })
+    }
+}
+
+function collectFunctionSetStateUnbatchedWrites(
+    idx: FileIndex,
+    reactiveFactories: ReadonlySet<string>,
+    batchWrappers: ReadonlySet<string>,
+    storeByInstanceName: ReadonlyMap<string, DetectedStoreInternal>,
+    issues: UnbatchedWriteIssue[],
+): void {
+    for (const fn of idx.functions.values()) {
+        // Skip reactive factory definitions themselves
+        if (reactiveFactories.has(fn.name) || !fn.node.body) continue
+
+        const bursts = analyzeSetStateCallsInBody(fn.node.body, idx.sf, batchWrappers, idx.imports)
+        for (const burst of bursts) {
+            const rootId = burst.storeTarget.split('.')[0]
+            const matchedStore = storeByInstanceName.get(rootId)
+            const subscriberCount = matchedStore?.subscriberCount ?? 0
+            const amplification = burst.writeCount * Math.max(1, subscriberCount)
+            const fieldSummary = burst.fields.length > 0 ? ` (${burst.fields.join(', ')})` : ''
+            const isMobxTarget = matchedStore ? Boolean(matchedStore.mobx) : hasValueMobxImport(idx.imports)
+            const fix = isMobxTarget
+                ? `Merge the consecutive ${burst.storeTarget}.setState calls into a single update or wrap them in runInAction(() => { ... }).`
+                : `Merge the consecutive ${burst.storeTarget}.setState calls into a single setState update or wrap them in batch(() => { ... }).`
+            issues.push({
+                kind: 'unbatched-multi-write',
+                file: idx.file,
+                container: burst.storeTarget,
+                method: fn.name,
+                line: burst.line,
+                fields: burst.fields,
+                writeCount: burst.writeCount,
+                subscriberCount,
+                amplification,
+                detail: `${fn.name} calls ${burst.storeTarget}.setState ${burst.writeCount} times synchronously without batching${fieldSummary} (amplification ${amplification}).`,
+                fix,
+            })
+        }
+    }
+}
+
 function detectUnbatchedWrites(
     indices: ReadonlyMap<string, FileIndex>,
     stores: readonly DetectedStoreInternal[],
@@ -2372,120 +2688,20 @@ function detectUnbatchedWrites(
     const issues: UnbatchedWriteIssue[] = []
     const storeByInstanceName = new Map<string, DetectedStoreInternal>()
     for (const s of stores) {
-        for (const inst of s.instanceNames) {
-            storeByInstanceName.set(inst, s)
-        }
+        for (const inst of s.instanceNames) storeByInstanceName.set(inst, s)
     }
 
     // 1. Reactive class methods
     for (const store of stores) {
         if (store.kind !== 'class' || !store.classNode || store.fieldSet.size === 0) continue
         const idx = indices.get(store.file)
-        if (!idx) continue
-
-        for (const member of store.classNode.members) {
-            if (ts.isConstructorDeclaration(member)) continue
-
-            let methodName: string | null = null
-            let body: ts.Block | ts.Expression | undefined
-            let isAsync = false
-            if (ts.isMethodDeclaration(member) && member.body && member.name) {
-                const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
-                if (mods?.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) continue
-                methodName = getPropertyNameText(member.name)
-                body = member.body
-                isAsync = Boolean(mods?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
-            }
-            else if (ts.isPropertyDeclaration(member) && member.initializer && member.name) {
-                const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
-                if (mods?.some(m => m.kind === ts.SyntaxKind.StaticKeyword)) continue
-                const init = unwrapExpr(member.initializer)
-                if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-                    methodName = getPropertyNameText(member.name)
-                    body = init.body
-                    isAsync = isAsyncFunctionLike(init)
-                }
-            }
-
-            if (!methodName || !body) continue
-            if (store.batchMethodNames.has(methodName)) continue
-
-            // In MobX, synchronous methods on `makeAutoObservable` classes (unless overridden to `false`)
-            // and methods marked `@action` / `action` / `action.bound` / `flow` are already wrapped in a
-            // MobX transaction. Async MobX action methods are batched only before their first `await`.
-            const isMobxActionMethod = Boolean(
-                store.mobx
-                && (store.mobx.explicitActions.has(methodName)
-                    || (store.mobx.isAutoObservable && !store.mobx.disabledAutoActions.has(methodName))),
-            )
-            if (isMobxActionMethod && !isAsync) continue
-
-            const burst = analyzeThisWritesInBody(
-                body,
-                idx.sf,
-                store.fieldSet,
-                store.batchMethodNames,
-                idx.imports,
-                isMobxActionMethod && isAsync,
-            )
-            if (!burst) continue
-
-            const amplification = burst.writeCount * Math.max(1, store.subscriberCount)
-            const fix = store.mobx
-                ? (isMobxActionMethod && isAsync
-                    ? `Wrap the post-await writes (${burst.fields.join(', ')}) in runInAction(() => { ... }) so MobX batches them into a single transaction.`
-                    : `Wrap the synchronous writes (${burst.fields.join(', ')}) in runInAction(() => { ... }) or mark ${store.name}.${methodName} as a MobX action.`)
-                : `Wrap the synchronous writes (${burst.fields.join(', ')}) in this.batch(() => { ... }) or a single batched transaction.`
-            issues.push({
-                kind: 'unbatched-multi-write',
-                file: store.file,
-                container: store.name,
-                method: methodName,
-                line: burst.line,
-                fields: burst.fields,
-                writeCount: burst.writeCount,
-                subscriberCount: store.subscriberCount,
-                amplification,
-                detail: `${store.name}.${methodName} performs ${burst.writeCount} unbatched synchronous reactive writes (${burst.fields.join(', ')}), notifying ${store.subscriberCount} subscriber(s) ${burst.writeCount}x (amplification ${amplification}).`,
-                fix,
-            })
-        }
+        if (idx) collectClassStoreUnbatchedWrites(store, idx, issues)
     }
 
     // 2. Non-class functions calling `someStore.setState(...)` >= 2 times in the same sync segment
     for (const idx of indices.values()) {
-        if (isTestFile(idx.file)) continue
-        for (const fn of idx.functions.values()) {
-            // Skip reactive factory definitions themselves
-            if (reactiveFactories.has(fn.name)) continue
-            if (!fn.node.body) continue
-
-            const bursts = analyzeSetStateCallsInBody(fn.node.body, idx.sf, batchWrappers, idx.imports)
-            for (const burst of bursts) {
-                const rootId = burst.storeTarget.split('.')[0]
-                const matchedStore = storeByInstanceName.get(rootId)
-                const subscriberCount = matchedStore?.subscriberCount ?? 0
-                const amplification = burst.writeCount * Math.max(1, subscriberCount)
-                const fieldSummary = burst.fields.length > 0 ? ` (${burst.fields.join(', ')})` : ''
-                const isMobxTarget = matchedStore ? Boolean(matchedStore.mobx) : hasValueMobxImport(idx.imports)
-                const fix = isMobxTarget
-                    ? `Merge the consecutive ${burst.storeTarget}.setState calls into a single update or wrap them in runInAction(() => { ... }).`
-                    : `Merge the consecutive ${burst.storeTarget}.setState calls into a single setState update or wrap them in batch(() => { ... }).`
-                issues.push({
-                    kind: 'unbatched-multi-write',
-                    file: idx.file,
-                    container: burst.storeTarget,
-                    method: fn.name,
-                    line: burst.line,
-                    fields: burst.fields,
-                    writeCount: burst.writeCount,
-                    subscriberCount,
-                    amplification,
-                    detail: `${fn.name} calls ${burst.storeTarget}.setState ${burst.writeCount} times synchronously without batching${fieldSummary} (amplification ${amplification}).`,
-                    fix,
-                })
-            }
-        }
+        if (isTestFilePath(idx.file)) continue
+        collectFunctionSetStateUnbatchedWrites(idx, reactiveFactories, batchWrappers, storeByInstanceName, issues)
     }
 
     issues.sort((a, b) =>
@@ -2518,7 +2734,7 @@ function detectBroadcastInList(
     const componentsById = new Map<string, TopLevelFnInfo>()
     const componentsByName = new Map<string, TopLevelFnInfo[]>()
     for (const idx of indices.values()) {
-        if (isTestFile(idx.file)) continue
+        if (isTestFilePath(idx.file)) continue
         for (const fn of idx.functions.values()) {
             if (!fn.isComponent) continue
             const id = `${idx.file}::${fn.name}`
@@ -2837,6 +3053,61 @@ function classifyNestedFreshExpr(expr: ts.Expression, locals: ReadonlyMap<string
     return null
 }
 
+function checkObjectLiteralSelectorLeak(
+    obj: ts.ObjectLiteralExpression,
+    locals: ReadonlyMap<string, ts.Expression>,
+): FreshAllocReason | null {
+    for (const prop of obj.properties) {
+        if (ts.isPropertyAssignment(prop)) {
+            const propName = getPropertyNameText(prop.name) ?? '<prop>'
+            const nested = classifyNestedFreshExpr(prop.initializer, locals)
+            if (nested) return { kind: 'nested-in-object', propName, exprDesc: nested }
+        }
+        else if (ts.isShorthandPropertyAssignment(prop)) {
+            const bound = locals.get(prop.name.text)
+            if (!bound) continue
+            const nested = classifyNestedFreshExpr(bound, locals)
+            if (nested) return { kind: 'nested-in-object', propName: prop.name.text, exprDesc: nested }
+        }
+    }
+    return null
+}
+
+function checkArrayLiteralSelectorLeak(
+    arr: ts.ArrayLiteralExpression,
+    locals: ReadonlyMap<string, ts.Expression>,
+    usesShallow: boolean,
+): FreshAllocReason | null {
+    for (const el of arr.elements) {
+        if (ts.isSpreadElement(el)) continue
+        const nested = classifyNestedFreshExpr(el, locals)
+        if (nested) return { kind: 'nested-in-array', exprDesc: nested }
+    }
+    if (!usesShallow) {
+        if (arr.elements.some(el => ts.isSpreadElement(el))) {
+            return { kind: 'direct-collection', exprDesc: '[...x]' }
+        }
+        if (arr.elements.length > 0) {
+            return { kind: 'direct-collection', exprDesc: '[...]' }
+        }
+    }
+    return null
+}
+
+function checkNonShallowDirectCollectionLeak(
+    ret: ts.Expression,
+    locals: ReadonlyMap<string, ts.Expression>,
+): FreshAllocReason | null {
+    const directCall = isFreshCollectionCall(ret)
+    if (directCall) return { kind: 'direct-collection', exprDesc: directCall }
+    if (ts.isConditionalExpression(ret)) {
+        const t = isFreshCollectionCall(resolveLocal(ret.whenTrue, locals))
+        const f = isFreshCollectionCall(resolveLocal(ret.whenFalse, locals))
+        if (t || f) return { kind: 'direct-collection', exprDesc: (t ?? f)! }
+    }
+    return null
+}
+
 function checkSelectorForCollectionLeak(
     selectorFn: ts.ArrowFunction | ts.FunctionExpression,
     usesShallow: boolean,
@@ -2848,64 +3119,26 @@ function checkSelectorForCollectionLeak(
 
         // 1. Object literal containing a fresh collection or nested object — breaks BOTH shallow and Object.is!
         if (ts.isObjectLiteralExpression(ret)) {
-            for (const prop of ret.properties) {
-                if (ts.isPropertyAssignment(prop)) {
-                    const propName = getPropertyNameText(prop.name) ?? '<prop>'
-                    const nested = classifyNestedFreshExpr(prop.initializer, locals)
-                    if (nested) {
-                        return { kind: 'nested-in-object', propName, exprDesc: nested }
-                    }
-                }
-                else if (ts.isShorthandPropertyAssignment(prop)) {
-                    const bound = locals.get(prop.name.text)
-                    if (bound) {
-                        const nested = classifyNestedFreshExpr(bound, locals)
-                        if (nested) {
-                            return { kind: 'nested-in-object', propName: prop.name.text, exprDesc: nested }
-                        }
-                    }
-                }
-            }
+            const reason = checkObjectLiteralSelectorLeak(ret, locals)
+            if (reason) return reason
             continue
         }
 
         // 2. Array of freshly created objects (`.map(x => ({ ... }))`) — breaks BOTH shallow and Object.is!
         const freshObjArray = isArrayOfFreshObjects(ret, locals)
-        if (freshObjArray) {
-            return { kind: 'array-of-fresh-objects', exprDesc: freshObjArray }
-        }
+        if (freshObjArray) return { kind: 'array-of-fresh-objects', exprDesc: freshObjArray }
 
         // 3. Array literal with nested fresh elements (e.g. `[s.items.filter(...), s.count]` or `[{ a: s.a }]`)
         if (ts.isArrayLiteralExpression(ret)) {
-            for (const el of ret.elements) {
-                if (ts.isSpreadElement(el)) continue
-                const nested = classifyNestedFreshExpr(el, locals)
-                if (nested) {
-                    return { kind: 'nested-in-array', exprDesc: nested }
-                }
-            }
-            if (!usesShallow) {
-                if (ret.elements.some(el => ts.isSpreadElement(el))) {
-                    return { kind: 'direct-collection', exprDesc: '[...x]' }
-                }
-                if (ret.elements.length > 0) {
-                    return { kind: 'direct-collection', exprDesc: '[...]' }
-                }
-            }
+            const reason = checkArrayLiteralSelectorLeak(ret, locals, usesShallow)
+            if (reason) return reason
             continue
         }
 
         // 4. Non-shallow hook directly returning a fresh collection (`.filter()`, `.map()`, `.slice()`, `Object.keys()`, etc.)
         if (!usesShallow) {
-            const directCall = isFreshCollectionCall(ret)
-            if (directCall) {
-                return { kind: 'direct-collection', exprDesc: directCall }
-            }
-            if (ts.isConditionalExpression(ret)) {
-                const t = isFreshCollectionCall(resolveLocal(ret.whenTrue, locals))
-                const f = isFreshCollectionCall(resolveLocal(ret.whenFalse, locals))
-                if (t || f) return { kind: 'direct-collection', exprDesc: (t ?? f)! }
-            }
+            const reason = checkNonShallowDirectCollectionLeak(ret, locals)
+            if (reason) return reason
         }
     }
 
@@ -2954,6 +3187,87 @@ function isKnownExternalSelectorHook(localName: string, imports: ReadonlyMap<str
     return false
 }
 
+function hookDirectlyCallsUseSyncExternalStore(body: ts.ConciseBody): boolean {
+    let callsUseSyncDirectly = false
+    const check = (n: ts.Node) => {
+        if (callsUseSyncDirectly) return
+        if (ts.isCallExpression(n)) {
+            const c = unwrapExpr(n.expression)
+            if (ts.isIdentifier(c) && c.text === 'useSyncExternalStore') callsUseSyncDirectly = true
+        }
+        ts.forEachChild(n, check)
+    }
+    check(body)
+    return callsUseSyncDirectly
+}
+
+function formatSelectorLeakMessage(
+    componentName: string,
+    localName: string,
+    usesShallow: boolean,
+    reason: FreshAllocReason,
+): { detail: string, fix: string } {
+    const eqKind = usesShallow ? 'shallow' : 'Object.is'
+    if (reason.kind === 'nested-in-object') {
+        return {
+            detail: `${componentName} passes a selector to ${localName}() returning an object with fresh property "${reason.propName}" (${reason.exprDesc}), which defeats ${eqKind} equality on every store update.`,
+            fix: `Select the raw stable field(s) inside ${localName}() and derive "${reason.propName}" outside in useMemo, or select the flat primitive/array directly.`,
+        }
+    }
+    if (reason.kind === 'array-of-fresh-objects') {
+        return {
+            detail: `${componentName} passes a selector to ${localName}() returning an array of newly allocated objects (${reason.exprDesc}), which fails ${eqKind} equality on every store tick.`,
+            fix: `Select stable IDs/raw fields in ${localName}() and map to display objects inside useMemo.`,
+        }
+    }
+    if (reason.kind === 'nested-in-array') {
+        return {
+            detail: `${componentName} passes a selector to ${localName}() returning an array containing fresh allocations (${reason.exprDesc}), breaking ${eqKind} equality.`,
+            fix: `Select raw store references in ${localName}() and compute derived collections with useMemo.`,
+        }
+    }
+    return {
+        detail: `${componentName} passes a selector to non-shallow hook ${localName}() returning a fresh collection (${reason.exprDesc}) on every store tick.`,
+        fix: `Wrap the selector with useShallow(...) (if returning a flat primitive/ref array) or select the raw array and derive with useMemo.`,
+    }
+}
+
+function inspectSelectorHookCallExpr(
+    n: ts.CallExpression,
+    idx: FileIndex,
+    fn: TopLevelFnInfo,
+    indices: ReadonlyMap<string, FileIndex>,
+    hookMetaById: ReadonlyMap<string, HookMeta>,
+    hookMetaByName: ReadonlyMap<string, HookMeta[]>,
+    leaks: SelectorCollectionLeak[],
+): void {
+    const callee = unwrapExpr(n.expression)
+    if (!ts.isIdentifier(callee)) return
+    const localName = callee.text
+    if (BUILTIN_REACT_HOOKS.has(localName) || !HOOK_NAME_RE.test(localName)) return
+
+    const meta = resolveHookMetaForCall(idx.file, localName, indices, hookMetaById, hookMetaByName)
+    if (!meta?.isStoreHook && !isKnownExternalSelectorHook(localName, idx.imports)) return
+
+    const sel = extractSelectorFromHookCall(n, idx.imports)
+    if (!sel) return
+
+    const usesShallow = Boolean(meta?.usesShallow) || sel.externalShallow
+    const reason = checkSelectorForCollectionLeak(sel.selectorFn, usesShallow)
+    if (!reason) return
+
+    const { detail, fix } = formatSelectorLeakMessage(fn.name, localName, usesShallow, reason)
+    leaks.push({
+        kind: 'selector-collection-alloc',
+        file: idx.file,
+        component: fn.name,
+        hookName: meta?.name ?? localName,
+        line: lineOf(idx.sf, n),
+        detail,
+        fix,
+    })
+}
+
 function detectSelectorCollectionLeaks(
     indices: ReadonlyMap<string, FileIndex>,
     hookMetaById: ReadonlyMap<string, HookMeta>,
@@ -2962,81 +3276,23 @@ function detectSelectorCollectionLeaks(
     const leaks: SelectorCollectionLeak[] = []
 
     for (const idx of indices.values()) {
-        if (isTestFile(idx.file)) continue
+        if (isTestFilePath(idx.file)) continue
 
         for (const fn of idx.functions.values()) {
-            if (!fn.isComponent && !fn.isHook) continue
-            if (!fn.node.body) continue
+            if ((!fn.isComponent && !fn.isHook) || !fn.node.body) continue
 
             // Skip store-hook implementation primitives themselves (like `useSelected`)
             const selfMeta = hookMetaById.get(`${idx.file}::${fn.name}`)
-            if (selfMeta && fn.isHook && !fn.isComponent) {
-                // Only inspect hooks that don't directly wrap useSyncExternalStore as a generic helper
-                let callsUseSyncDirectly = false
-                const check = (n: ts.Node) => {
-                    if (callsUseSyncDirectly) return
-                    if (ts.isCallExpression(n)) {
-                        const c = unwrapExpr(n.expression)
-                        if (ts.isIdentifier(c) && c.text === 'useSyncExternalStore') callsUseSyncDirectly = true
-                    }
-                    ts.forEachChild(n, check)
-                }
-                check(fn.node.body)
-                if (callsUseSyncDirectly) continue
+            if (selfMeta && fn.isHook && !fn.isComponent && hookDirectlyCallsUseSyncExternalStore(fn.node.body)) {
+                continue
             }
 
             const walk = (n: ts.Node) => {
                 if (ts.isTypeNode(n)) return
                 if (n !== fn.node && isFunctionLikeNode(n)) return
-
                 if (ts.isCallExpression(n)) {
-                    const callee = unwrapExpr(n.expression)
-                    if (ts.isIdentifier(callee)) {
-                        const localName = callee.text
-                        if (!BUILTIN_REACT_HOOKS.has(localName) && HOOK_NAME_RE.test(localName)) {
-                            const meta = resolveHookMetaForCall(idx.file, localName, indices, hookMetaById, hookMetaByName)
-                            const isSelectorHook = Boolean(meta?.isStoreHook) || isKnownExternalSelectorHook(localName, idx.imports)
-                            if (isSelectorHook) {
-                                const sel = extractSelectorFromHookCall(n, idx.imports)
-                                if (sel) {
-                                    const usesShallow = Boolean(meta?.usesShallow) || sel.externalShallow
-                                    const reason = checkSelectorForCollectionLeak(sel.selectorFn, usesShallow)
-                                    if (reason) {
-                                        const line = lineOf(idx.sf, n)
-                                        let detail: string
-                                        let fix: string
-                                        if (reason.kind === 'nested-in-object') {
-                                            detail = `${fn.name} passes a selector to ${localName}() returning an object with fresh property "${reason.propName}" (${reason.exprDesc}), which defeats ${usesShallow ? 'shallow' : 'Object.is'} equality on every store update.`
-                                            fix = `Select the raw stable field(s) inside ${localName}() and derive "${reason.propName}" outside in useMemo, or select the flat primitive/array directly.`
-                                        }
-                                        else if (reason.kind === 'array-of-fresh-objects') {
-                                            detail = `${fn.name} passes a selector to ${localName}() returning an array of newly allocated objects (${reason.exprDesc}), which fails ${usesShallow ? 'shallow' : 'Object.is'} equality on every store tick.`
-                                            fix = `Select stable IDs/raw fields in ${localName}() and map to display objects inside useMemo.`
-                                        }
-                                        else if (reason.kind === 'nested-in-array') {
-                                            detail = `${fn.name} passes a selector to ${localName}() returning an array containing fresh allocations (${reason.exprDesc}), breaking ${usesShallow ? 'shallow' : 'Object.is'} equality.`
-                                            fix = `Select raw store references in ${localName}() and compute derived collections with useMemo.`
-                                        }
-                                        else {
-                                            detail = `${fn.name} passes a selector to non-shallow hook ${localName}() returning a fresh collection (${reason.exprDesc}) on every store tick.`
-                                            fix = `Wrap the selector with useShallow(...) (if returning a flat primitive/ref array) or select the raw array and derive with useMemo.`
-                                        }
-                                        leaks.push({
-                                            kind: 'selector-collection-alloc',
-                                            file: idx.file,
-                                            component: fn.name,
-                                            hookName: meta?.name ?? localName,
-                                            line,
-                                            detail,
-                                            fix,
-                                        })
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    inspectSelectorHookCallExpr(n, idx, fn, indices, hookMetaById, hookMetaByName, leaks)
                 }
-
                 ts.forEachChild(n, walk)
             }
             walk(fn.node.body)
@@ -3066,7 +3322,7 @@ function detectStoreSliceHints(
     }
 
     for (const idx of indices.values()) {
-        if (isTestFile(idx.file)) continue
+        if (isTestFilePath(idx.file)) continue
         const reads = new Set<string>()
         const walk = (n: ts.Node) => {
             if (ts.isTypeNode(n) || ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return
@@ -3162,14 +3418,17 @@ function detectStoreSliceHints(
 
 // ─── Main Entry Point ────────────────────────────────────────────────────────
 
-export function analyzeReactiveStorm(params: {
+export interface ReactiveStormOptions {
     files: readonly string[]
     fileContents: ReadonlyMap<string, string>
     edges: readonly DepEdge[]
     classifyModule?: (file: string) => string
     config?: ReactiveStormConfig
-}): ReactiveStormReport {
-    const { files, fileContents, edges, config } = params
+    facts?: SemanticFacts
+}
+
+export function analyzeReactiveStorm(params: ReactiveStormOptions): ReactiveStormReport {
+    const { files, fileContents, edges, config, facts } = params
     const classifyModule = params.classifyModule ?? defaultClassifyModule
     const sliceMinFields = config?.sliceMinFields ?? DEFAULT_SLICE_MIN_FIELDS
 
@@ -3187,7 +3446,7 @@ export function analyzeReactiveStorm(params: {
         const content = fileContents.get(file)
         if (content === undefined) continue
         const sf = parseSourceFile(file, content)
-        indices.set(file, indexFile(file, sf, edgeByFromSpec, fileSet))
+        indices.set(file, indexFile(file, sf, edgeByFromSpec, fileSet, facts))
     }
 
     // Pass 2: Auto-detect reactive factories & broadcast subscribe helpers

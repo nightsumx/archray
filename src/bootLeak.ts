@@ -16,7 +16,9 @@ import { builtinModules } from 'node:module'
 import * as path from 'node:path'
 import ts from 'typescript'
 import { getParsedSourceFile } from './astPool'
+import { getFileImports, lineOf, unwrapExpr } from './astUtils'
 import type { DepEdge } from './graph'
+import type { SemanticFacts } from './semanticFacts'
 
 export const DEFAULT_HEAVY_VENDOR_BYTES = 200_000
 export const DEFAULT_LAZY_BARREL_PATTERN = /(?:^|\/)lazy\.[cm]?tsx?$/
@@ -868,31 +870,39 @@ function parseStaticExternalImports(
     filePath: string,
     sourceText: string,
     internalSpecs?: ReadonlySet<string>,
+    facts?: SemanticFacts,
 ): ExternalImportSite[] {
     const sf = getParsedSourceFile(filePath, sourceText)
     const sites: ExternalImportSite[] = []
 
-    for (const stmt of sf.statements) {
-        let spec: string | undefined
-        let namedOnly = false
+    const pushSite = (spec: string, line: number, namedOnly: boolean): void => {
+        if (!spec || internalSpecs?.has(spec) || STATIC_ASSET_IMPORT_RE.test(spec)) return
+        const pkg = normalizeExternalPackage(spec)
+        if (!pkg) return
+        sites.push({ pkg, spec, line, namedOnly })
+    }
 
+    for (const imp of getFileImports(filePath, sf, facts).values()) {
+        if (imp.isTypeOnly) continue
+        const namedOnly = imp.imported !== '*' && imp.imported !== 'default'
+        pushSite(imp.source, imp.line, namedOnly)
+    }
+
+    for (const stmt of sf.statements) {
         if (ts.isImportDeclaration(stmt)) {
             if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
-            if (stmt.importClause) {
-                if (stmt.importClause.isTypeOnly) continue
-                const { name, namedBindings } = stmt.importClause
-                if (
-                    !name
-                    && namedBindings
-                    && ts.isNamedImports(namedBindings)
-                    && namedBindings.elements.length > 0
-                    && namedBindings.elements.every(el => el.isTypeOnly)
-                ) {
-                    continue
-                }
-                namedOnly = Boolean(!name && namedBindings && ts.isNamedImports(namedBindings))
+            if (!stmt.importClause) {
+                pushSite(stmt.moduleSpecifier.text, lineOf(sf, stmt), false)
             }
-            spec = stmt.moduleSpecifier.text
+            else if (
+                !stmt.importClause.isTypeOnly
+                && !stmt.importClause.name
+                && stmt.importClause.namedBindings
+                && ts.isNamedImports(stmt.importClause.namedBindings)
+                && stmt.importClause.namedBindings.elements.length === 0
+            ) {
+                pushSite(stmt.moduleSpecifier.text, lineOf(sf, stmt), true)
+            }
         }
         else if (ts.isExportDeclaration(stmt)) {
             if (stmt.isTypeOnly) continue
@@ -905,18 +915,9 @@ function parseStaticExternalImports(
             ) {
                 continue
             }
-            namedOnly = Boolean(stmt.exportClause && ts.isNamedExports(stmt.exportClause))
-            spec = stmt.moduleSpecifier.text
+            const namedOnly = Boolean(stmt.exportClause && ts.isNamedExports(stmt.exportClause))
+            pushSite(stmt.moduleSpecifier.text, lineOf(sf, stmt), namedOnly)
         }
-        else {
-            continue
-        }
-
-        if (!spec || internalSpecs?.has(spec) || STATIC_ASSET_IMPORT_RE.test(spec)) continue
-        const pkg = normalizeExternalPackage(spec)
-        if (!pkg) continue
-        const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1
-        sites.push({ pkg, spec, line, namedOnly })
     }
 
     return sites
@@ -932,7 +933,7 @@ function parseStaticReexports(filePath: string, sourceText: string): StaticReexp
         if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
 
         const spec = stmt.moduleSpecifier.text
-        const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1
+        const line = lineOf(sf, stmt)
 
         if (!stmt.exportClause) {
             decls.push({ spec, exportedNames: ['*'], line })
@@ -1104,19 +1105,6 @@ interface AwaitStmtInfo {
     referencedIds: Set<string>
     receivers: Set<string>
     isLifecycleGate: boolean
-}
-
-function unwrapExpr(expr: ts.Expression): ts.Expression {
-    let cur = expr
-    while (
-        ts.isParenthesizedExpression(cur)
-        || ts.isNonNullExpression(cur)
-        || ts.isAsExpression(cur)
-        || ts.isSatisfiesExpression(cur)
-    ) {
-        cur = cur.expression
-    }
-    return cur
 }
 
 function getCallNames(call: ts.CallExpression): { shortName: string | null, fullName: string | null } {
@@ -1396,7 +1384,7 @@ function inspectAwaitStatement(stmt: ts.Statement, sf: ts.SourceFile): AwaitStmt
         }
     }
 
-    const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1
+    const line = lineOf(sf, stmt)
     return { line, boundIds, referencedIds, receivers, isLifecycleGate }
 }
 
@@ -1414,7 +1402,7 @@ function findDirectReadyMarker(
             if ((shortName && markers.has(shortName)) || (fullName && markers.has(fullName))) {
                 found = {
                     name: fullName ?? shortName!,
-                    line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+                    line: lineOf(sf, node),
                 }
                 return
             }
@@ -1437,7 +1425,7 @@ function collectBlockingSyncIoCalls(
             if (shortName && BLOCKING_SYNC_IO_APIS.has(shortName)) {
                 out.push({
                     api: shortName,
-                    line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+                    line: lineOf(sf, node),
                 })
             }
         }
@@ -1546,6 +1534,99 @@ function setsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
     return false
 }
 
+function collectSerialAwaitFindings(
+    entry: string,
+    preReadyStmts: readonly ts.Statement[],
+    readyMarker: { name: string, line: number },
+    sf: ts.SourceFile,
+    findings: StartupWaterfallFinding[],
+): void {
+    let run: AwaitStmtInfo[] = []
+    let runBound = new Set<string>()
+    let runReceivers = new Set<string>()
+
+    const flushRun = () => {
+        if (run.length >= 2) {
+            const first = run[0]!
+            const last = run[run.length - 1]!
+            const lineSpan = first.line === last.line ? `line ${first.line}` : `lines ${first.line}-${last.line}`
+            findings.push({
+                kind: 'serial-await-waterfall',
+                file: entry,
+                line: first.line,
+                detail: `${run.length} consecutive independent awaits (${lineSpan}) run serially before startup ready marker "${readyMarker.name}()" (line ${readyMarker.line})`,
+                fix: `Run independent startup awaits (${lineSpan}) concurrently with Promise.all([...]) before "${readyMarker.name}()".`,
+            })
+        }
+        run = []
+        runBound = new Set()
+        runReceivers = new Set()
+    }
+
+    for (const stmt of preReadyStmts) {
+        const info = inspectAwaitStatement(stmt, sf)
+        if (!info || info.isLifecycleGate) {
+            flushRun()
+            continue
+        }
+
+        const dependsOnRun = run.length > 0 && (
+            setsOverlap(info.referencedIds, runBound)
+            || setsOverlap(info.receivers, runReceivers)
+        )
+        if (dependsOnRun) {
+            flushRun()
+        }
+
+        run.push(info)
+        for (const id of info.boundIds) runBound.add(id)
+        for (const recv of info.receivers) runReceivers.add(recv)
+    }
+    flushRun()
+}
+
+function analyzeStartupBlockWaterfalls(
+    entry: string,
+    block: StartupBlockCandidate,
+    markers: ReadonlySet<string>,
+    sf: ts.SourceFile,
+    findings: StartupWaterfallFinding[],
+): void {
+    let readyIdx = -1
+    let readyMarker: { name: string, line: number } | null = null
+    for (let i = 0; i < block.statements.length; i++) {
+        const hit = findDirectReadyMarker(block.statements[i]!, markers, sf)
+        if (hit) {
+            readyIdx = i
+            readyMarker = hit
+            break
+        }
+    }
+
+    // Skip blocks where no readyMarker was found rather than guessing.
+    if (readyIdx <= 0 || !readyMarker) return
+
+    const preReadyStmts = block.statements.slice(0, readyIdx)
+
+    // 1. Blocking sync I/O before ready marker.
+    const syncCalls: Array<{ api: string, line: number }> = []
+    for (const stmt of preReadyStmts) {
+        collectBlockingSyncIoCalls(stmt, sf, syncCalls)
+    }
+    for (const call of syncCalls) {
+        findings.push({
+            kind: 'sync-io-before-ready',
+            file: entry,
+            line: call.line,
+            detail: `Blocking synchronous API "${call.api}()" runs before startup ready marker "${readyMarker.name}()" (line ${readyMarker.line})`,
+            fix: `Replace "${call.api}()" with its async equivalent or defer it until after "${readyMarker.name}()".`,
+        })
+    }
+
+    // 2. Serial await waterfall before ready marker (>= 2 consecutive independent awaits).
+    collectSerialAwaitFindings(entry, preReadyStmts, readyMarker, sf, findings)
+}
+
 export function analyzeStartupWaterfalls(params: {
     repoRoot: string
     startupEntries: readonly StartupEntrySpec[]
@@ -1570,81 +1651,7 @@ export function analyzeStartupWaterfalls(params: {
         const blocks = collectStartupBlocks(sf)
 
         for (const block of blocks) {
-            let readyIdx = -1
-            let readyMarker: { name: string, line: number } | null = null
-            for (let i = 0; i < block.statements.length; i++) {
-                const hit = findDirectReadyMarker(block.statements[i]!, markers, sf)
-                if (hit) {
-                    readyIdx = i
-                    readyMarker = hit
-                    break
-                }
-            }
-
-            // Skip blocks where no readyMarker was found rather than guessing.
-            if (readyIdx <= 0 || !readyMarker) continue
-
-            const preReadyStmts = block.statements.slice(0, readyIdx)
-
-            // 1. Blocking sync I/O before ready marker.
-            const syncCalls: Array<{ api: string, line: number }> = []
-            for (const stmt of preReadyStmts) {
-                collectBlockingSyncIoCalls(stmt, sf, syncCalls)
-            }
-            for (const call of syncCalls) {
-                findings.push({
-                    kind: 'sync-io-before-ready',
-                    file: spec.entry,
-                    line: call.line,
-                    detail: `Blocking synchronous API "${call.api}()" runs before startup ready marker "${readyMarker.name}()" (line ${readyMarker.line})`,
-                    fix: `Replace "${call.api}()" with its async equivalent or defer it until after "${readyMarker.name}()".`,
-                })
-            }
-
-            // 2. Serial await waterfall before ready marker (>= 2 consecutive independent awaits).
-            let run: AwaitStmtInfo[] = []
-            let runBound = new Set<string>()
-            let runReceivers = new Set<string>()
-
-            const flushRun = () => {
-                if (run.length >= 2) {
-                    const first = run[0]!
-                    const last = run[run.length - 1]!
-                    const lineSpan = first.line === last.line ? `line ${first.line}` : `lines ${first.line}-${last.line}`
-                    findings.push({
-                        kind: 'serial-await-waterfall',
-                        file: spec.entry,
-                        line: first.line,
-                        detail: `${run.length} consecutive independent awaits (${lineSpan}) run serially before startup ready marker "${readyMarker!.name}()" (line ${readyMarker!.line})`,
-                        fix: `Run independent startup awaits (${lineSpan}) concurrently with Promise.all([...]) before "${readyMarker!.name}()".`,
-                    })
-                }
-                run = []
-                runBound = new Set()
-                runReceivers = new Set()
-            }
-
-            for (const stmt of preReadyStmts) {
-                const info = inspectAwaitStatement(stmt, sf)
-                if (!info || info.isLifecycleGate) {
-                    flushRun()
-                    continue
-                }
-
-                const dependsOnRun = run.length > 0 && (
-                    setsOverlap(info.referencedIds, runBound)
-                    || setsOverlap(info.receivers, runReceivers)
-                )
-
-                if (dependsOnRun) {
-                    flushRun()
-                }
-
-                run.push(info)
-                for (const id of info.boundIds) runBound.add(id)
-                for (const recv of info.receivers) runReceivers.add(recv)
-            }
-            flushRun()
+            analyzeStartupBlockWaterfalls(spec.entry, block, markers, sf, findings)
         }
     }
 
@@ -1657,50 +1664,33 @@ export function analyzeStartupWaterfalls(params: {
     return findings
 }
 
-export function analyzeBootLeaks(params: {
-    repoRoot: string
-    edges: readonly DepEdge[]
-    spaEntries: readonly string[]
-    fileContents?: ReadonlyMap<string, string>
-    config?: BootLeakConfig
-}): BootLeakReport {
-    const { repoRoot, edges, spaEntries, fileContents, config } = params
+interface BootGraphIndex {
+    internalEdgesByFile: Map<string, InternalEdgeTarget[]>
+    internalEdgeSpecsByFile: Map<string, Set<string>>
+    reexportEdgesByFile: Map<string, DepEdge[]>
+    externalByFile: Map<string, Map<string, ExternalImportSite>>
+}
 
-    const diskSourceCache = new Map<string, string | null>()
-    const startupWaterfalls = config?.startupEntries && config.startupEntries.length > 0
-        ? analyzeStartupWaterfalls({
-            repoRoot,
-            startupEntries: config.startupEntries,
-            fileContents,
-            diskSourceCache,
-        })
-        : []
-
-    const baseEntries = config?.bootEntries && config.bootEntries.length > 0
-        ? config.bootEntries
-        : spaEntries
-    const entryRuleMap = buildEntryRuleMap(config?.entryRules)
-    const bootEntries = [...new Set([...baseEntries, ...entryRuleMap.keys()])]
-
-    if (bootEntries.length === 0) {
-        return {
-            bootEntries: [],
-            bootFileCount: 0,
-            bootFiles: [],
-            vendorLeaks: [],
-            lazyBarrelLeaks: [],
-            startupWaterfalls,
-        }
+function recordExternalBootEdge(
+    edge: DepEdge,
+    externalByFile: Map<string, Map<string, ExternalImportSite>>,
+): void {
+    const rawSpec = edge.spec || edge.to
+    if (STATIC_ASSET_IMPORT_RE.test(rawSpec)) return
+    const pkg = normalizeExternalPackage(rawSpec)
+    if (!pkg) return
+    let perFile = externalByFile.get(edge.from)
+    if (!perFile) {
+        perFile = new Map()
+        externalByFile.set(edge.from, perFile)
     }
+    const existing = perFile.get(rawSpec)
+    if (!existing || edge.line < existing.line) {
+        perFile.set(rawSpec, { pkg, spec: rawSpec, line: edge.line })
+    }
+}
 
-    const threshold = config?.heavyVendorBytes ?? DEFAULT_HEAVY_VENDOR_BYTES
-    const lazyBarrelPattern = stripStatefulFlags(config?.lazyBarrelPattern ?? DEFAULT_LAZY_BARREL_PATTERN)
-    const userHeavyMatchers = parseVendorMatchers(config?.heavyVendors)
-    const allHeavyExact = new Set<string>([...DEFAULT_HEAVY_VENDORS, ...userHeavyMatchers.exact])
-    const allHeavyPrefixes = [...DEFAULT_HEAVY_VENDOR_PREFIXES, ...userHeavyMatchers.prefixes]
-    const globalForbiddenVendors = config?.forbiddenVendors ?? []
-
-    // 1. Build static runtime internal edge map, reexport index, and external import map (keyed by raw spec).
+function indexBootEdges(edges: readonly DepEdge[]): BootGraphIndex {
     const internalEdgeDedup = new Map<string, Map<string, InternalEdgeTarget>>()
     const internalEdgeSpecsByFile = new Map<string, Set<string>>()
     const reexportEdgesByFile = new Map<string, DepEdge[]>()
@@ -1719,19 +1709,7 @@ export function analyzeBootLeaks(params: {
         if (edge.kind !== 'value' && edge.kind !== 'reexport') continue
 
         if (edge.external) {
-            const rawSpec = edge.spec || edge.to
-            if (STATIC_ASSET_IMPORT_RE.test(rawSpec)) continue
-            const pkg = normalizeExternalPackage(rawSpec)
-            if (!pkg) continue
-            let perFile = externalByFile.get(edge.from)
-            if (!perFile) {
-                perFile = new Map()
-                externalByFile.set(edge.from, perFile)
-            }
-            const existing = perFile.get(rawSpec)
-            if (!existing || edge.line < existing.line) {
-                perFile.set(rawSpec, { pkg, spec: rawSpec, line: edge.line })
-            }
+            recordExternalBootEdge(edge, externalByFile)
             continue
         }
 
@@ -1765,127 +1743,473 @@ export function analyzeBootLeaks(params: {
         internalEdgesByFile.set(from, list)
     }
 
-    const vendorBytesCache = new Map<string, number>()
-    const sideEffectsCache = new Map<string, boolean>()
+    return { internalEdgesByFile, internalEdgeSpecsByFile, reexportEdgesByFile, externalByFile }
+}
 
-    const createVendorInspector = (entryRule?: MergedEntryRule) => {
-        const entryThreshold = entryRule?.heavyVendorBytes ?? threshold
-        const allowedMatchers = parseVendorMatchers([
-            ...(config?.allowedBootVendors ?? []),
-            ...(entryRule?.allowedBootVendors ?? []),
-        ])
-        const decisionCache = new Map<string, { heavy: boolean, estimatedBytes: number }>()
+type VendorInspectorFn = (pkg: string, spec?: string, namedOnly?: boolean) => { heavy: boolean, estimatedBytes: number }
 
-        return (pkg: string, spec = pkg, namedOnly = false): { heavy: boolean, estimatedBytes: number } => {
-            const cleanSpec = spec.split('?', 1)[0]!.trim() || pkg
-            const cacheKey = `${cleanSpec}\0${namedOnly ? '1' : '0'}`
-            const cached = decisionCache.get(cacheKey)
-            if (cached) return cached
+interface BootAnalysisSharedContext {
+    repoRoot: string
+    fileContents?: ReadonlyMap<string, string>
+    diskSourceCache: Map<string, string | null>
+    facts?: SemanticFacts
+    threshold: number
+    lazyBarrelPattern: RegExp
+    globalAllowedBootVendors: readonly string[]
+    globalForbiddenVendors: readonly string[]
+    userHeavyMatchers: { exact: Set<string>, prefixes: string[] }
+    allHeavyExact: ReadonlySet<string>
+    allHeavyPrefixes: readonly string[]
+    graph: BootGraphIndex
+    vendorBytesCache: Map<string, number>
+    sideEffectsCache: Map<string, boolean>
+    lineCountCache: Map<string, number>
+    parsedExternalFiles: Set<string>
+}
 
-            // Explicit user/entry allow-list overrides defaults and size thresholds.
-            if (
-                matchesPatternList(pkg, allowedMatchers.exact, allowedMatchers.prefixes)
-                || (cleanSpec !== pkg && matchesPatternList(cleanSpec, allowedMatchers.exact, allowedMatchers.prefixes))
-            ) {
-                const res = { heavy: false, estimatedBytes: 0 }
-                decisionCache.set(cacheKey, res)
-                return res
-            }
+function createBootVendorInspector(
+    shared: BootAnalysisSharedContext,
+    entryRule?: MergedEntryRule,
+): VendorInspectorFn {
+    const entryThreshold = entryRule?.heavyVendorBytes ?? shared.threshold
+    const allowedMatchers = parseVendorMatchers([
+        ...shared.globalAllowedBootVendors,
+        ...(entryRule?.allowedBootVendors ?? []),
+    ])
+    const decisionCache = new Map<string, { heavy: boolean, estimatedBytes: number }>()
 
-            const isUserHeavy = matchesPatternList(pkg, userHeavyMatchers.exact, userHeavyMatchers.prefixes)
-                || (cleanSpec !== pkg && matchesPatternList(cleanSpec, userHeavyMatchers.exact, userHeavyMatchers.prefixes))
+    return (pkg: string, spec = pkg, namedOnly = false): { heavy: boolean, estimatedBytes: number } => {
+        const cleanSpec = spec.split('?', 1)[0]!.trim() || pkg
+        const cacheKey = `${cleanSpec}\0${namedOnly ? '1' : '0'}`
+        const cached = decisionCache.get(cacheKey)
+        if (cached) return cached
 
-            // Default framework/runtime/utility allow-list unless user explicitly marked it as heavy.
-            if (
-                matchesPatternList(pkg, DEFAULT_ALLOWED_BOOT_VENDORS, DEFAULT_ALLOWED_BOOT_PREFIXES)
-                && !isUserHeavy
-            ) {
-                const res = { heavy: false, estimatedBytes: 0 }
-                decisionCache.set(cacheKey, res)
-                return res
-            }
-
-            // Known non-tree-shakeable / heavy runtimes are always flagged regardless of named import syntax.
-            const isKnownHeavy = matchesPatternList(pkg, allHeavyExact, allHeavyPrefixes) || isUserHeavy
-            if (isKnownHeavy) {
-                const estimatedBytes = estimateVendorBytes(repoRoot, cleanSpec, vendorBytesCache)
-                const res = { heavy: true, estimatedBytes }
-                decisionCache.set(cacheKey, res)
-                return res
-            }
-
-            // Tree-shakeable named-only imports from packages declaring `"sideEffects": false`
-            // do not pull the entire library into the boot bundle.
-            if (namedOnly && isPackageSideEffectsFalse(repoRoot, pkg, sideEffectsCache)) {
-                const res = { heavy: false, estimatedBytes: 0 }
-                decisionCache.set(cacheKey, res)
-                return res
-            }
-
-            const estimatedBytes = estimateVendorBytes(repoRoot, cleanSpec, vendorBytesCache)
-            const heavy = estimatedBytes >= entryThreshold
-            const res = { heavy, estimatedBytes }
+        // Explicit user/entry allow-list overrides defaults and size thresholds.
+        if (
+            matchesPatternList(pkg, allowedMatchers.exact, allowedMatchers.prefixes)
+            || (cleanSpec !== pkg && matchesPatternList(cleanSpec, allowedMatchers.exact, allowedMatchers.prefixes))
+        ) {
+            const res = { heavy: false, estimatedBytes: 0 }
             decisionCache.set(cacheKey, res)
             return res
         }
+
+        const isUserHeavy = matchesPatternList(pkg, shared.userHeavyMatchers.exact, shared.userHeavyMatchers.prefixes)
+            || (cleanSpec !== pkg && matchesPatternList(cleanSpec, shared.userHeavyMatchers.exact, shared.userHeavyMatchers.prefixes))
+
+        // Default framework/runtime/utility allow-list unless user explicitly marked it as heavy.
+        if (
+            matchesPatternList(pkg, DEFAULT_ALLOWED_BOOT_VENDORS, DEFAULT_ALLOWED_BOOT_PREFIXES)
+            && !isUserHeavy
+        ) {
+            const res = { heavy: false, estimatedBytes: 0 }
+            decisionCache.set(cacheKey, res)
+            return res
+        }
+
+        // Known non-tree-shakeable / heavy runtimes are always flagged regardless of named import syntax.
+        const isKnownHeavy = matchesPatternList(pkg, shared.allHeavyExact, shared.allHeavyPrefixes) || isUserHeavy
+        if (isKnownHeavy) {
+            const estimatedBytes = estimateVendorBytes(shared.repoRoot, cleanSpec, shared.vendorBytesCache)
+            const res = { heavy: true, estimatedBytes }
+            decisionCache.set(cacheKey, res)
+            return res
+        }
+
+        // Tree-shakeable named-only imports from packages declaring `"sideEffects": false`
+        // do not pull the entire library into the boot bundle.
+        if (namedOnly && isPackageSideEffectsFalse(shared.repoRoot, pkg, shared.sideEffectsCache)) {
+            const res = { heavy: false, estimatedBytes: 0 }
+            decisionCache.set(cacheKey, res)
+            return res
+        }
+
+        const estimatedBytes = estimateVendorBytes(shared.repoRoot, cleanSpec, shared.vendorBytesCache)
+        const heavy = estimatedBytes >= entryThreshold
+        const res = { heavy, estimatedBytes }
+        decisionCache.set(cacheKey, res)
+        return res
+    }
+}
+
+function getCachedLineCount(shared: BootAnalysisSharedContext, relFile: string): number {
+    const cached = shared.lineCountCache.get(relFile)
+    if (cached !== undefined) return cached
+    const text = readSourceText(shared.repoRoot, relFile, shared.fileContents, shared.diskSourceCache)
+    const count = !text || text.length === 0 ? 0 : text.split('\n').length
+    shared.lineCountCache.set(relFile, count)
+    return count
+}
+
+function aggregateAstExternalSites(sites: readonly ExternalImportSite[]): Map<string, ExternalImportSite> {
+    const astBySpec = new Map<string, ExternalImportSite>()
+    for (const site of sites) {
+        const prev = astBySpec.get(site.spec)
+        if (!prev) {
+            astBySpec.set(site.spec, { ...site })
+            continue
+        }
+        const combinedNamedOnly = Boolean(prev.namedOnly && site.namedOnly)
+        let chosenLine = Math.min(prev.line, site.line)
+        if (prev.namedOnly && !site.namedOnly) chosenLine = site.line
+        else if (!prev.namedOnly && site.namedOnly) chosenLine = prev.line
+        astBySpec.set(site.spec, {
+            pkg: prev.pkg,
+            spec: prev.spec,
+            line: chosenLine,
+            namedOnly: combinedNamedOnly,
+        })
+    }
+    return astBySpec
+}
+
+function loadExternalImportsForFile(
+    shared: BootAnalysisSharedContext,
+    file: string,
+): Map<string, ExternalImportSite> | undefined {
+    if (shared.parsedExternalFiles.has(file)) {
+        return shared.graph.externalByFile.get(file)
+    }
+    shared.parsedExternalFiles.add(file)
+
+    const sourceText = readSourceText(shared.repoRoot, file, shared.fileContents, shared.diskSourceCache)
+    if (sourceText === undefined) {
+        return shared.graph.externalByFile.get(file)
     }
 
-    const lineCountCache = new Map<string, number>()
-    const getLineCount = (relFile: string): number => {
-        const cached = lineCountCache.get(relFile)
-        if (cached !== undefined) return cached
-        const text = readSourceText(repoRoot, relFile, fileContents, diskSourceCache)
-        const count = !text || text.length === 0 ? 0 : text.split('\n').length
-        lineCountCache.set(relFile, count)
-        return count
+    const internalSpecs = shared.graph.internalEdgeSpecsByFile.get(file)
+    const sites = parseStaticExternalImports(file, sourceText, internalSpecs, shared.facts)
+    if (sites.length === 0) {
+        return shared.graph.externalByFile.get(file)
     }
 
-    const parsedExternalFiles = new Set<string>()
-    const getExternalImportsForFile = (file: string): Map<string, ExternalImportSite> | undefined => {
-        if (!parsedExternalFiles.has(file)) {
-            parsedExternalFiles.add(file)
-            const sourceText = readSourceText(repoRoot, file, fileContents, diskSourceCache)
-            if (sourceText !== undefined) {
-                const internalSpecs = internalEdgeSpecsByFile.get(file)
-                const sites = parseStaticExternalImports(file, sourceText, internalSpecs)
-                if (sites.length > 0) {
-                    let perFile = externalByFile.get(file)
-                    if (!perFile) {
-                        perFile = new Map()
-                        externalByFile.set(file, perFile)
-                    }
-                    const astBySpec = new Map<string, ExternalImportSite>()
-                    for (const site of sites) {
-                        const prev = astBySpec.get(site.spec)
-                        if (!prev) {
-                            astBySpec.set(site.spec, { ...site })
-                        }
-                        else {
-                            const combinedNamedOnly = Boolean(prev.namedOnly && site.namedOnly)
-                            const chosenLine = prev.namedOnly && !site.namedOnly
-                                ? site.line
-                                : (!prev.namedOnly && site.namedOnly ? prev.line : Math.min(prev.line, site.line))
-                            astBySpec.set(site.spec, {
-                                pkg: prev.pkg,
-                                spec: prev.spec,
-                                line: chosenLine,
-                                namedOnly: combinedNamedOnly,
-                            })
-                        }
-                    }
-                    for (const [spec, astSite] of astBySpec) {
-                        const existing = perFile.get(spec)
-                        if (!existing) {
-                            perFile.set(spec, astSite)
-                        }
-                        else if (existing.namedOnly === undefined) {
-                            existing.namedOnly = astSite.namedOnly
-                        }
-                    }
-                }
+    let perFile = shared.graph.externalByFile.get(file)
+    if (!perFile) {
+        perFile = new Map()
+        shared.graph.externalByFile.set(file, perFile)
+    }
+
+    const astBySpec = aggregateAstExternalSites(sites)
+    for (const [spec, astSite] of astBySpec) {
+        const existing = perFile.get(spec)
+        if (!existing) {
+            perFile.set(spec, astSite)
+        }
+        else if (existing.namedOnly === undefined) {
+            existing.namedOnly = astSite.namedOnly
+        }
+    }
+    return perFile
+}
+
+interface EntryBootContext {
+    shared: BootAnalysisSharedContext
+    entry: string
+    entryAliased: readonly string[]
+    entryForbiddenVendors: readonly string[]
+    entryForbiddenInternal: readonly string[]
+    inspectVendor: VendorInspectorFn
+    subtreeCache: Map<string, { subtreeFileCount: number, pulledHeavyVendors: string[] }>
+}
+
+function inspectEntrySubtree(
+    ctx: EntryBootContext,
+    targetFile: string,
+): { subtreeFileCount: number, pulledHeavyVendors: string[] } {
+    const cached = ctx.subtreeCache.get(targetFile)
+    if (cached) return cached
+
+    const { order: subOrder } = bfsReachableForEntry(
+        targetFile,
+        ctx.shared.graph.internalEdgesByFile,
+        ctx.entryAliased,
+    )
+    const heavySet = new Set<string>()
+    for (const subFile of subOrder) {
+        const extMap = loadExternalImportsForFile(ctx.shared, subFile)
+        if (!extMap) continue
+        for (const site of extMap.values()) {
+            if (ctx.entryAliased.length > 0 && findMatchingSpecifierPattern(site.spec, ctx.entryAliased)) continue
+            if (ctx.inspectVendor(site.pkg, site.spec, site.namedOnly).heavy) {
+                heavySet.add(site.pkg)
             }
         }
-        return externalByFile.get(file)
+    }
+
+    const result = {
+        subtreeFileCount: subOrder.length,
+        pulledHeavyVendors: [...heavySet].sort(),
+    }
+    ctx.subtreeCache.set(targetFile, result)
+    return result
+}
+
+function checkForbiddenInternalCrossing(
+    ctx: EntryBootContext,
+    file: string,
+    parent: ReadonlyMap<string, string | null>,
+    parentEdge: ReadonlyMap<string, InternalEdgeTarget | null>,
+    vendorLeaks: BootVendorLeak[],
+): void {
+    if (ctx.entryForbiddenInternal.length === 0) return
+    const prev = parent.get(file)
+    const edge = parentEdge.get(file)
+    if (!prev || !edge || findMatchingPathPrefix(prev, ctx.entryForbiddenInternal)) return
+    const matchedPrefix = findMatchingPathPrefix(file, ctx.entryForbiddenInternal)
+    if (!matchedPrefix) return
+
+    const chain = buildChain(file, parent)
+    vendorLeaks.push({
+        kind: 'forbidden-boot-import',
+        entry: ctx.entry,
+        vendor: file,
+        estimatedBytes: 0,
+        culpritFile: prev,
+        line: edge.line,
+        chain,
+        detail: `Forbidden internal import "${file}" (matches "${matchedPrefix}") is statically reachable from boot entry ${ctx.entry} via ${chain.join(' -> ')}`,
+        fix: `Remove static import of "${edge.spec || file}" in ${prev}, code-split behind dynamic import(), or alias it in bundler config for ${ctx.entry}.`,
+    })
+}
+
+function checkExternalSiteBootLeak(
+    ctx: EntryBootContext,
+    file: string,
+    site: ExternalImportSite,
+    parent: ReadonlyMap<string, string | null>,
+    reportedVendors: Set<string>,
+    reportedForbiddenVendors: Set<string>,
+    vendorLeaks: BootVendorLeak[],
+): void {
+    if (ctx.entryAliased.length > 0 && findMatchingSpecifierPattern(site.spec, ctx.entryAliased)) {
+        return
+    }
+
+    if (ctx.entryForbiddenVendors.length > 0) {
+        const matchedForbidden = findMatchingSpecifierPattern(site.spec, ctx.entryForbiddenVendors)
+        if (matchedForbidden !== undefined) {
+            if (!reportedForbiddenVendors.has(matchedForbidden)) {
+                reportedForbiddenVendors.add(matchedForbidden)
+                const chain = buildChain(file, parent)
+                const estimatedBytes = estimateVendorBytes(ctx.shared.repoRoot, site.spec, ctx.shared.vendorBytesCache)
+                vendorLeaks.push({
+                    kind: 'forbidden-boot-import',
+                    entry: ctx.entry,
+                    vendor: site.spec,
+                    estimatedBytes,
+                    culpritFile: file,
+                    line: site.line,
+                    chain,
+                    detail: `Forbidden vendor import "${site.spec}" (matches "${matchedForbidden}") is statically reachable from boot entry ${ctx.entry} via ${chain.join(' -> ')}`,
+                    fix: `Remove or code-split "${site.spec}" in ${file}, or add a bundler shim and list it in aliasedSpecifiers for ${ctx.entry}.`,
+                })
+            }
+            return
+        }
+    }
+
+    if (reportedVendors.has(site.pkg)) return
+    const verdict = ctx.inspectVendor(site.pkg, site.spec, site.namedOnly)
+    if (!verdict.heavy) return
+
+    reportedVendors.add(site.pkg)
+    const chain = buildChain(file, parent)
+    const sizeLabel = verdict.estimatedBytes > 0
+        ? `~${formatBytesKB(verdict.estimatedBytes)}`
+        : 'known heavy vendor'
+    vendorLeaks.push({
+        kind: 'heavy-vendor-boot-leak',
+        entry: ctx.entry,
+        vendor: site.pkg,
+        estimatedBytes: verdict.estimatedBytes,
+        culpritFile: file,
+        line: site.line,
+        chain,
+        detail: `Heavy vendor "${site.pkg}" (${sizeLabel}) is statically reachable from boot entry ${ctx.entry} via ${chain.join(' -> ')}`,
+        fix: `Code-split "${site.pkg}" behind a dynamic import() or React.lazy() boundary instead of statically importing it in ${file}.`,
+    })
+}
+
+function groupBarrelReexportsByTarget(
+    reexportDecls: readonly StaticReexportDecl[],
+    reexportEdges: readonly DepEdge[],
+    entryAliased: readonly string[],
+): Map<string, { spec: string, line: number, exportedNames: Set<string> }> {
+    const groupedByTarget = new Map<string, { spec: string, line: number, exportedNames: Set<string> }>()
+    for (const decl of reexportDecls) {
+        if (entryAliased.length > 0 && findMatchingSpecifierPattern(decl.spec, entryAliased)) continue
+        const matchedEdge = reexportEdges.find(e => e.spec === decl.spec && e.line === decl.line)
+            ?? reexportEdges.find(e => e.spec === decl.spec)
+        if (!matchedEdge) continue
+
+        let agg = groupedByTarget.get(matchedEdge.to)
+        if (!agg) {
+            agg = { spec: decl.spec, line: decl.line, exportedNames: new Set() }
+            groupedByTarget.set(matchedEdge.to, agg)
+        }
+        else if (decl.line < agg.line) {
+            agg.line = decl.line
+        }
+        for (const name of decl.exportedNames) {
+            agg.exportedNames.add(name)
+        }
+    }
+    return groupedByTarget
+}
+
+function checkLazyBarrelLeaksForFile(
+    ctx: EntryBootContext,
+    file: string,
+    lazyBarrelLeaks: LazyBarrelLeak[],
+): void {
+    const reexportEdges = ctx.shared.graph.reexportEdgesByFile.get(file)
+    if (!reexportEdges || reexportEdges.length === 0) return
+
+    const barrelText = readSourceText(ctx.shared.repoRoot, file, ctx.shared.fileContents, ctx.shared.diskSourceCache)
+    const reexportDecls: StaticReexportDecl[] = barrelText !== undefined
+        ? parseStaticReexports(file, barrelText)
+        : reexportEdges.map(e => ({ spec: e.spec, exportedNames: ['*'], line: e.line }))
+    if (reexportDecls.length === 0) return
+
+    const groupedByTarget = groupBarrelReexportsByTarget(reexportDecls, reexportEdges, ctx.entryAliased)
+    for (const [targetFile, agg] of groupedByTarget) {
+        const { subtreeFileCount, pulledHeavyVendors } = inspectEntrySubtree(ctx, targetFile)
+        const isLargeOverlay = OVERLAY_FILE_PATTERN.test(targetFile)
+            && getCachedLineCount(ctx.shared, targetFile) >= OVERLAY_MIN_LINES
+        if (pulledHeavyVendors.length === 0 && !isLargeOverlay) continue
+
+        const exportedNames = [...agg.exportedNames]
+        const detail = pulledHeavyVendors.length > 0
+            ? `Lazy barrel ${file} statically re-exports [${exportedNames.join(', ')}] from ${targetFile} (${subtreeFileCount} file${subtreeFileCount === 1 ? '' : 's'}), pulling heavy vendor(s) [${pulledHeavyVendors.join(', ')}] into the boot graph of ${ctx.entry}`
+            : `Lazy barrel ${file} statically re-exports [${exportedNames.join(', ')}] from large overlay component ${targetFile} (${getCachedLineCount(ctx.shared, targetFile)} lines, ${subtreeFileCount} file${subtreeFileCount === 1 ? '' : 's'}) into the boot graph of ${ctx.entry}`
+
+        lazyBarrelLeaks.push({
+            kind: 'lazy-barrel-static-leak',
+            entry: ctx.entry,
+            barrelFile: file,
+            targetFile,
+            exportedNames,
+            line: agg.line,
+            pulledHeavyVendors,
+            subtreeFileCount,
+            detail,
+            fix: `Replace static re-export of ${exportedNames.join(', ')} in ${file} with React.lazy(() => import('${agg.spec}')) so ${targetFile} is excluded from the initial bundle.`,
+        })
+    }
+}
+
+function analyzeSingleBootEntry(
+    shared: BootAnalysisSharedContext,
+    entry: string,
+    entryRule: MergedEntryRule | undefined,
+    allBootFiles: Set<string>,
+    vendorLeaks: BootVendorLeak[],
+    lazyBarrelLeaks: LazyBarrelLeak[],
+): void {
+    const ctx: EntryBootContext = {
+        shared,
+        entry,
+        entryAliased: entryRule?.aliasedSpecifiers ?? [],
+        entryForbiddenVendors: [
+            ...shared.globalForbiddenVendors,
+            ...(entryRule?.forbiddenVendors ?? []),
+        ],
+        entryForbiddenInternal: entryRule?.forbiddenInternalPrefixes ?? [],
+        inspectVendor: createBootVendorInspector(shared, entryRule),
+        subtreeCache: new Map(),
+    }
+
+    const { order, parent, parentEdge } = bfsReachableForEntry(
+        entry,
+        shared.graph.internalEdgesByFile,
+        ctx.entryAliased,
+    )
+    const reportedVendors = new Set<string>()
+    const reportedForbiddenVendors = new Set<string>()
+
+    for (const file of order) {
+        allBootFiles.add(file)
+        checkForbiddenInternalCrossing(ctx, file, parent, parentEdge, vendorLeaks)
+
+        const extMap = loadExternalImportsForFile(shared, file)
+        if (extMap) {
+            const sortedSites = [...extMap.values()].sort(
+                (a, b) => a.line - b.line || a.spec.localeCompare(b.spec),
+            )
+            for (const site of sortedSites) {
+                checkExternalSiteBootLeak(
+                    ctx,
+                    file,
+                    site,
+                    parent,
+                    reportedVendors,
+                    reportedForbiddenVendors,
+                    vendorLeaks,
+                )
+            }
+        }
+
+        if (shared.lazyBarrelPattern.test(file)) {
+            checkLazyBarrelLeaksForFile(ctx, file, lazyBarrelLeaks)
+        }
+    }
+}
+
+export function analyzeBootLeaks(params: {
+    repoRoot: string
+    edges: readonly DepEdge[]
+    spaEntries: readonly string[]
+    fileContents?: ReadonlyMap<string, string>
+    config?: BootLeakConfig
+    facts?: SemanticFacts
+}): BootLeakReport {
+    const { repoRoot, edges, spaEntries, fileContents, config, facts } = params
+
+    const diskSourceCache = new Map<string, string | null>()
+    const startupWaterfalls = config?.startupEntries && config.startupEntries.length > 0
+        ? analyzeStartupWaterfalls({
+            repoRoot,
+            startupEntries: config.startupEntries,
+            fileContents,
+            diskSourceCache,
+        })
+        : []
+
+    const baseEntries = config?.bootEntries && config.bootEntries.length > 0
+        ? config.bootEntries
+        : spaEntries
+    const entryRuleMap = buildEntryRuleMap(config?.entryRules)
+    const bootEntries = [...new Set([...baseEntries, ...entryRuleMap.keys()])]
+
+    if (bootEntries.length === 0) {
+        return {
+            bootEntries: [],
+            bootFileCount: 0,
+            bootFiles: [],
+            vendorLeaks: [],
+            lazyBarrelLeaks: [],
+            startupWaterfalls,
+        }
+    }
+
+    const userHeavyMatchers = parseVendorMatchers(config?.heavyVendors)
+    const shared: BootAnalysisSharedContext = {
+        repoRoot,
+        fileContents,
+        diskSourceCache,
+        facts,
+        threshold: config?.heavyVendorBytes ?? DEFAULT_HEAVY_VENDOR_BYTES,
+        lazyBarrelPattern: stripStatefulFlags(config?.lazyBarrelPattern ?? DEFAULT_LAZY_BARREL_PATTERN),
+        globalAllowedBootVendors: config?.allowedBootVendors ?? [],
+        globalForbiddenVendors: config?.forbiddenVendors ?? [],
+        userHeavyMatchers,
+        allHeavyExact: new Set<string>([...DEFAULT_HEAVY_VENDORS, ...userHeavyMatchers.exact]),
+        allHeavyPrefixes: [...DEFAULT_HEAVY_VENDOR_PREFIXES, ...userHeavyMatchers.prefixes],
+        graph: indexBootEdges(edges),
+        vendorBytesCache: new Map(),
+        sideEffectsCache: new Map(),
+        lineCountCache: new Map(),
+        parsedExternalFiles: new Set(),
     }
 
     const allBootFiles = new Set<string>()
@@ -1893,193 +2217,14 @@ export function analyzeBootLeaks(params: {
     const lazyBarrelLeaks: LazyBarrelLeak[] = []
 
     for (const entry of bootEntries) {
-        const entryRule = entryRuleMap.get(entry)
-        const entryAliased = entryRule?.aliasedSpecifiers ?? []
-        const entryForbiddenVendors = [
-            ...globalForbiddenVendors,
-            ...(entryRule?.forbiddenVendors ?? []),
-        ]
-        const entryForbiddenInternal = entryRule?.forbiddenInternalPrefixes ?? []
-        const inspectVendor = createVendorInspector(entryRule)
-
-        const subtreeCache = new Map<string, { subtreeFileCount: number, pulledHeavyVendors: string[] }>()
-        const inspectSubtree = (targetFile: string): { subtreeFileCount: number, pulledHeavyVendors: string[] } => {
-            const cached = subtreeCache.get(targetFile)
-            if (cached) return cached
-
-            const { order: subOrder } = bfsReachableForEntry(targetFile, internalEdgesByFile, entryAliased)
-            const heavySet = new Set<string>()
-            for (const subFile of subOrder) {
-                const extMap = getExternalImportsForFile(subFile)
-                if (!extMap) continue
-                for (const site of extMap.values()) {
-                    if (entryAliased.length > 0 && findMatchingSpecifierPattern(site.spec, entryAliased)) continue
-                    if (inspectVendor(site.pkg, site.spec, site.namedOnly).heavy) {
-                        heavySet.add(site.pkg)
-                    }
-                }
-            }
-
-            const result = {
-                subtreeFileCount: subOrder.length,
-                pulledHeavyVendors: [...heavySet].sort(),
-            }
-            subtreeCache.set(targetFile, result)
-            return result
-        }
-
-        const { order, parent, parentEdge } = bfsReachableForEntry(entry, internalEdgesByFile, entryAliased)
-        const reportedVendors = new Set<string>()
-        const reportedForbiddenVendors = new Set<string>()
-
-        for (const file of order) {
-            allBootFiles.add(file)
-
-            // 2a. Forbidden internal prefix check (report boundary crossings via shortest static chain).
-            if (entryForbiddenInternal.length > 0) {
-                const prev = parent.get(file)
-                const edge = parentEdge.get(file)
-                if (prev && edge && !findMatchingPathPrefix(prev, entryForbiddenInternal)) {
-                    const matchedPrefix = findMatchingPathPrefix(file, entryForbiddenInternal)
-                    if (matchedPrefix) {
-                        const chain = buildChain(file, parent)
-                        vendorLeaks.push({
-                            kind: 'forbidden-boot-import',
-                            entry,
-                            vendor: file,
-                            estimatedBytes: 0,
-                            culpritFile: prev,
-                            line: edge.line,
-                            chain,
-                            detail: `Forbidden internal import "${file}" (matches "${matchedPrefix}") is statically reachable from boot entry ${entry} via ${chain.join(' -> ')}`,
-                            fix: `Remove static import of "${edge.spec || file}" in ${prev}, code-split behind dynamic import(), or alias it in bundler config for ${entry}.`,
-                        })
-                    }
-                }
-            }
-
-            // 2b. Forbidden external specifier & heavy vendor boot leak detection (BFS order guarantees shortest chain).
-            const extMap = getExternalImportsForFile(file)
-            if (extMap) {
-                const sortedSites = [...extMap.values()].sort(
-                    (a, b) => a.line - b.line || a.spec.localeCompare(b.spec),
-                )
-                for (const site of sortedSites) {
-                    if (entryAliased.length > 0 && findMatchingSpecifierPattern(site.spec, entryAliased)) {
-                        continue
-                    }
-
-                    if (entryForbiddenVendors.length > 0) {
-                        const matchedForbidden = findMatchingSpecifierPattern(site.spec, entryForbiddenVendors)
-                        if (matchedForbidden !== undefined) {
-                            if (!reportedForbiddenVendors.has(matchedForbidden)) {
-                                reportedForbiddenVendors.add(matchedForbidden)
-                                const chain = buildChain(file, parent)
-                                const estimatedBytes = estimateVendorBytes(repoRoot, site.spec, vendorBytesCache)
-                                vendorLeaks.push({
-                                    kind: 'forbidden-boot-import',
-                                    entry,
-                                    vendor: site.spec,
-                                    estimatedBytes,
-                                    culpritFile: file,
-                                    line: site.line,
-                                    chain,
-                                    detail: `Forbidden vendor import "${site.spec}" (matches "${matchedForbidden}") is statically reachable from boot entry ${entry} via ${chain.join(' -> ')}`,
-                                    fix: `Remove or code-split "${site.spec}" in ${file}, or add a bundler shim and list it in aliasedSpecifiers for ${entry}.`,
-                                })
-                            }
-                            continue
-                        }
-                    }
-
-                    if (reportedVendors.has(site.pkg)) continue
-                    const verdict = inspectVendor(site.pkg, site.spec, site.namedOnly)
-                    if (!verdict.heavy) continue
-
-                    reportedVendors.add(site.pkg)
-                    const chain = buildChain(file, parent)
-                    const sizeLabel = verdict.estimatedBytes > 0
-                        ? `~${formatBytesKB(verdict.estimatedBytes)}`
-                        : 'known heavy vendor'
-                    vendorLeaks.push({
-                        kind: 'heavy-vendor-boot-leak',
-                        entry,
-                        vendor: site.pkg,
-                        estimatedBytes: verdict.estimatedBytes,
-                        culpritFile: file,
-                        line: site.line,
-                        chain,
-                        detail: `Heavy vendor "${site.pkg}" (${sizeLabel}) is statically reachable from boot entry ${entry} via ${chain.join(' -> ')}`,
-                        fix: `Code-split "${site.pkg}" behind a dynamic import() or React.lazy() boundary instead of statically importing it in ${file}.`,
-                    })
-                }
-            }
-
-            // 3. Lazy barrel static re-export leak detection.
-            if (!lazyBarrelPattern.test(file)) continue
-
-            const reexportEdges = reexportEdgesByFile.get(file)
-            if (!reexportEdges || reexportEdges.length === 0) continue
-
-            const barrelText = readSourceText(repoRoot, file, fileContents, diskSourceCache)
-            const reexportDecls: StaticReexportDecl[] = barrelText !== undefined
-                ? parseStaticReexports(file, barrelText)
-                : reexportEdges.map(e => ({ spec: e.spec, exportedNames: ['*'], line: e.line }))
-
-            if (reexportDecls.length === 0) continue
-
-            // Aggregate per target file in this barrel so duplicate re-export lines merge cleanly.
-            const groupedByTarget = new Map<string, {
-                spec: string
-                line: number
-                exportedNames: Set<string>
-            }>()
-
-            for (const decl of reexportDecls) {
-                if (entryAliased.length > 0 && findMatchingSpecifierPattern(decl.spec, entryAliased)) continue
-                const matchedEdge = reexportEdges.find(e => e.spec === decl.spec && e.line === decl.line)
-                    ?? reexportEdges.find(e => e.spec === decl.spec)
-                if (!matchedEdge) continue
-
-                let agg = groupedByTarget.get(matchedEdge.to)
-                if (!agg) {
-                    agg = { spec: decl.spec, line: decl.line, exportedNames: new Set() }
-                    groupedByTarget.set(matchedEdge.to, agg)
-                }
-                else if (decl.line < agg.line) {
-                    agg.line = decl.line
-                }
-                for (const name of decl.exportedNames) {
-                    agg.exportedNames.add(name)
-                }
-            }
-
-            for (const [targetFile, agg] of groupedByTarget) {
-                const { subtreeFileCount, pulledHeavyVendors } = inspectSubtree(targetFile)
-                const isLargeOverlay = OVERLAY_FILE_PATTERN.test(targetFile)
-                    && getLineCount(targetFile) >= OVERLAY_MIN_LINES
-
-                if (pulledHeavyVendors.length === 0 && !isLargeOverlay) continue
-
-                const exportedNames = [...agg.exportedNames]
-                const detail = pulledHeavyVendors.length > 0
-                    ? `Lazy barrel ${file} statically re-exports [${exportedNames.join(', ')}] from ${targetFile} (${subtreeFileCount} file${subtreeFileCount === 1 ? '' : 's'}), pulling heavy vendor(s) [${pulledHeavyVendors.join(', ')}] into the boot graph of ${entry}`
-                    : `Lazy barrel ${file} statically re-exports [${exportedNames.join(', ')}] from large overlay component ${targetFile} (${getLineCount(targetFile)} lines, ${subtreeFileCount} file${subtreeFileCount === 1 ? '' : 's'}) into the boot graph of ${entry}`
-
-                lazyBarrelLeaks.push({
-                    kind: 'lazy-barrel-static-leak',
-                    entry,
-                    barrelFile: file,
-                    targetFile,
-                    exportedNames,
-                    line: agg.line,
-                    pulledHeavyVendors,
-                    subtreeFileCount,
-                    detail,
-                    fix: `Replace static re-export of ${exportedNames.join(', ')} in ${file} with React.lazy(() => import('${agg.spec}')) so ${targetFile} is excluded from the initial bundle.`,
-                })
-            }
-        }
+        analyzeSingleBootEntry(
+            shared,
+            entry,
+            entryRuleMap.get(entry),
+            allBootFiles,
+            vendorLeaks,
+            lazyBarrelLeaks,
+        )
     }
 
     const bootFiles = [...allBootFiles].sort()

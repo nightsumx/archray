@@ -10,12 +10,15 @@ import type { DeadCodeReport } from './dead'
 import type { KillSignalEntry } from './distill'
 import type { DupeReport } from './dupes'
 import type { FrontendGrandmasterReport } from './frontendRules'
+import type { GateEvaluation } from './gates'
 import type { GitHistoryReport } from './gitHistory'
 import type { GravityReport } from './gravity'
 import type { IoResilienceReport } from './ioResilience'
 import type { KeepAliveLeakReport } from './keepAliveLeak'
 import type { LifecycleLeakReport } from './lifecycleLeak'
 import type { PlatformHygieneReport } from './platformHygiene'
+import type { PoiSemanticReport } from './poiSemantic'
+import type { ScarReport, ScarSummary, SemanticFacts } from './semanticFacts'
 import type {
     BuildGraphOptions,
     ContainerCohesion,
@@ -43,31 +46,21 @@ import {
     resolveConfig,
 } from './config'
 import { detectConstantParameters, detectTestOnlyExports, scanTestImportedSymbols } from './apiHygiene'
-import { withAstPool } from './astPool'
-import { analyzeAsyncRaces } from './asyncRace'
-import { analyzeBootLeaks } from './bootLeak'
 import { REACT_HOOK_WARN, REACT_PROP_WARN } from './complexity'
-import { analyzeContracts } from './contractGraph'
 import { EMPTY_DEAD_REPORT, runKnip } from './dead'
 import { detectKillSignals } from './distill'
 import { detectLogicClones } from './dupes'
-import { analyzeAtomEcosystem } from './ecosystemAtoms'
-import { analyzeMobxReduxEcosystem } from './ecosystemMobxRedux'
-import { analyzeNextRscEcosystem } from './ecosystemNextRsc'
-import { analyzeStateIr } from './stateIr'
-import { analyzeQueryEcosystem } from './ecosystemQuery'
+import { evaluateGates } from './gates'
 import { analyzeGitHistory, EMPTY_GIT_HISTORY } from './gitHistory'
 import { buildFunctionStateGraph, findSCCs, listProdFiles, scanTestImpact } from './graph'
 import { analyzeGravityAndDrift } from './gravity'
-import { analyzeIoResilienceSources } from './ioResilience'
-import { analyzeKeepAliveLeaks } from './keepAliveLeak'
-import { analyzeLifecycleLeaks } from './lifecycleLeak'
 import { analyzeLowSignalTests, EMPTY_LOW_SIGNAL_REPORT, listTestFiles } from './lowSignalTests'
-import { analyzePlatformHygiene } from './platformHygiene'
-import { analyzeReactiveStorm } from './reactiveStorm'
+import { rerunPoiSemantics, runPass2Analyzers } from './pass2'
+import { compareScars, reconcileUnusedIgnores } from './semanticFacts'
 import { detectShallowDirectories } from './shallowDirs'
 import { analyzeTestHygiene, EMPTY_TEST_HYGIENE_REPORT } from './testHygiene'
 import { analyzeTestPortability, EMPTY_TEST_PORTABILITY_REPORT } from './testPortability'
+import { enrichWithTypeChecker } from './typedFacts'
 import { detectUntestedHotspots } from './untested'
 
 export type { FileClassification } from './config'
@@ -192,6 +185,8 @@ export interface ArchSummary {
     keepAliveLeak?: number
     ioResilience?: number
     testHygiene?: number
+    poiSemantic?: number
+    unusedIgnore?: number
 }
 
 export const FILE_RULES = [
@@ -230,6 +225,8 @@ export interface ArchBaseline {
     keepAliveLeak?: Record<string, number>
     ioResilience?: Record<string, number>
     testHygiene?: Record<string, number>
+    poiSemantic?: Record<string, number>
+    scars?: ScarSummary
 }
 
 export interface ArchReport {
@@ -272,6 +269,10 @@ export interface ArchReport {
     keepAliveLeak: KeepAliveLeakReport
     ioResilience: IoResilienceReport
     testHygiene: TestHygieneReport
+    semanticFacts: SemanticFacts
+    poiSemantic: PoiSemanticReport
+    scars: ScarReport
+    gates: GateEvaluation
     apiHygiene: ApiHygieneReport
     testPortability: TestPortabilityReport
     killSignals: KillSignalEntry[]
@@ -330,6 +331,630 @@ function checkBoundaryViolation(
     return null
 }
 
+interface FileEdgeIndices {
+    violations: Violation[]
+    staticAdj: Map<string, Set<string>>
+    runtimeAdj: Map<string, Set<string>>
+    localRuntimeDeps: Map<string, Set<string>>
+    modAdj: Map<string, Set<string>>
+    modPairEdges: Map<string, DepEdge[]>
+    modFiles: Map<string, number>
+    modInternal: Map<string, number>
+    modEfferent: Map<string, number>
+    modAfferent: Map<string, number>
+}
+
+function checkExternalImportBans(
+    e: DepEdge,
+    config: ResolvedArchrayConfig,
+    violations: Violation[],
+) {
+    for (const ban of config.forbiddenExternalImports) {
+        if (!e.from.startsWith(ban.fromPrefix)) continue
+        if (!ban.packages.some(pkg => matchesExternalPackage(e.spec, pkg))) continue
+        const detail = typeof ban.detail === 'function'
+            ? ban.detail(e.spec, e.from)
+            : (ban.detail ?? `${ban.fromPrefix}** cannot import external package '${e.spec}'`)
+        violations.push({
+            rule: 'boundaryViolation',
+            from: e.from,
+            to: e.to,
+            spec: e.spec,
+            kind: e.kind,
+            line: e.line,
+            detail,
+            fix: ban.fix ?? `Move dependency on '${e.spec}' behind an injected interface or boundary adapter.`,
+        })
+        return
+    }
+}
+
+function recordLocalEdgeTopology(e: DepEdge, fc: FileClassification, tc: FileClassification, idx: FileEdgeIndices) {
+    if (e.kind === 'value' || e.kind === 'reexport') {
+        idx.staticAdj.get(e.from)!.add(e.to)
+        idx.runtimeAdj.get(e.from)!.add(e.to)
+        idx.localRuntimeDeps.get(e.from)!.add(e.to)
+    }
+    else if (e.kind === 'dynamic') {
+        idx.runtimeAdj.get(e.from)!.add(e.to)
+        idx.localRuntimeDeps.get(e.from)!.add(e.to)
+    }
+
+    if (e.kind === 'type') return
+    if (fc.module === tc.module) {
+        idx.modInternal.set(fc.module, (idx.modInternal.get(fc.module) ?? 0) + 1)
+        return
+    }
+    idx.modAdj.get(fc.module)!.add(tc.module)
+    const pairKey = `${fc.module}=>${tc.module}`
+    const list = idx.modPairEdges.get(pairKey) ?? []
+    list.push(e)
+    idx.modPairEdges.set(pairKey, list)
+    idx.modEfferent.set(fc.module, (idx.modEfferent.get(fc.module) ?? 0) + 1)
+    idx.modAfferent.set(tc.module, (idx.modAfferent.get(tc.module) ?? 0) + 1)
+}
+
+function checkLocalEdgeViolations(
+    e: DepEdge,
+    fc: FileClassification,
+    tc: FileClassification,
+    config: ResolvedArchrayConfig,
+    violations: Violation[],
+) {
+    // 1. Cross-process / package boundaries
+    const boundaryErr = checkBoundaryViolation(fc, tc, e.to, config)
+    if (boundaryErr) {
+        violations.push({
+            rule: 'boundaryViolation',
+            from: e.from,
+            to: e.to,
+            spec: e.spec,
+            kind: e.kind,
+            line: e.line,
+            detail: boundaryErr.detail,
+            fix: boundaryErr.fix,
+        })
+        return
+    }
+
+    // 2. Unidirectional layers
+    if (fc.process === tc.process && fc.layer < tc.layer) {
+        violations.push({
+            rule: 'layerViolation',
+            from: e.from,
+            to: e.to,
+            spec: e.spec,
+            kind: e.kind,
+            line: e.line,
+            detail: `upward import ${fc.layerName}[${fc.layer}] -> ${tc.layerName}[${tc.layer}] (${e.kind})`,
+            fix: config.suggestLayerFix(fc, tc),
+        })
+    }
+
+    // 3. Feature capsule encapsulation
+    if (fc.feature && tc.feature && fc.feature !== tc.feature) {
+        violations.push({
+            rule: 'crossFeatureImport',
+            from: e.from,
+            to: e.to,
+            spec: e.spec,
+            kind: e.kind,
+            line: e.line,
+            detail: `feature:${fc.feature} imports sibling feature:${tc.feature} (${e.kind})`,
+            fix: config.crossFeatureFix,
+        })
+    }
+
+    // 4. Anti-gaming: cross-module re-export barrel laundering
+    if (e.kind === 'reexport' && fc.module !== tc.module) {
+        violations.push({
+            rule: 'crossModuleReexport',
+            from: e.from,
+            to: e.to,
+            spec: e.spec,
+            kind: e.kind,
+            line: e.line,
+            detail: `barrel re-export crosses module boundary (${fc.module} re-exports ${tc.module})`,
+            fix: `Import directly from ${tc.module} (if layer allows) instead of laundering through a cross-module barrel.`,
+        })
+    }
+}
+
+function buildFileEdgeIndices(
+    files: readonly string[],
+    fileEdges: readonly DepEdge[],
+    classes: ReadonlyMap<string, FileClassification>,
+    config: ResolvedArchrayConfig,
+): FileEdgeIndices {
+    const idx: FileEdgeIndices = {
+        violations: [],
+        staticAdj: new Map(),
+        runtimeAdj: new Map(),
+        localRuntimeDeps: new Map(),
+        modAdj: new Map(),
+        modPairEdges: new Map(),
+        modFiles: new Map(),
+        modInternal: new Map(),
+        modEfferent: new Map(),
+        modAfferent: new Map(),
+    }
+
+    for (const f of files) {
+        idx.staticAdj.set(f, new Set())
+        idx.runtimeAdj.set(f, new Set())
+        idx.localRuntimeDeps.set(f, new Set())
+        const m = classes.get(f)!.module
+        idx.modFiles.set(m, (idx.modFiles.get(m) ?? 0) + 1)
+        if (!idx.modAdj.has(m)) idx.modAdj.set(m, new Set())
+    }
+
+    for (const e of fileEdges) {
+        if (e.external) {
+            checkExternalImportBans(e, config, idx.violations)
+            continue
+        }
+        const fc = classes.get(e.from)!
+        const tc = classes.get(e.to)!
+        recordLocalEdgeTopology(e, fc, tc, idx)
+        checkLocalEdgeViolations(e, fc, tc, config, idx.violations)
+    }
+
+    return idx
+}
+
+function classifySymbolCycles(
+    graph: FunctionStateGraph,
+    classes: ReadonlyMap<string, FileClassification>,
+    minInternalSize: number,
+) {
+    const { symbols, symAdj } = graph
+    let symbolEdgeCount = 0
+    for (const s of symAdj.values()) symbolEdgeCount += s.size
+
+    const allSymSCCs = findSCCs([...symbols.keys()], symAdj)
+    const crossFileSymbolCycles: SymbolCycleInfo[] = []
+    const internalSymbolCycles: SymbolCycleInfo[] = []
+    const realCycleModules = new Set<string>()
+
+    for (const comp of allSymSCCs) {
+        const compFiles = new Set(comp.map(id => id.split('::')[0]))
+        if (compFiles.size > 1) {
+            for (const f of compFiles) realCycleModules.add(classes.get(f)!.module)
+            crossFileSymbolCycles.push({
+                kind: 'crossFile',
+                symbols: comp,
+                fix: `Real cross-file function cycle (${comp.length} symbols). Break mutual call via callback/event or extract shared leaf function.`,
+            })
+        }
+        else if (comp.length >= minInternalSize) {
+            const file = [...compFiles][0]
+            const hasModuleState = comp.some((id) => {
+                const sym = symbols.get(id)
+                return sym?.kind === 'state' || sym?.kind === 'const' || graph.stateAccess.has(id)
+            })
+            internalSymbolCycles.push({
+                kind: 'intraFile',
+                file,
+                symbols: comp.map(id => id.split('::')[1]).sort(),
+                fix: hasModuleState
+                    ? `File-internal tangle (${comp.length} mutually coupled symbols in ${file}). Untangle shared module state into explicit state/service modules with one-way calls.`
+                    : `Mutual call cycle (${comp.length} symbols in ${file}). Break cycle via callback/data-driven dispatch or extract a shared leaf helper.`,
+            })
+        }
+    }
+
+    return { symbolEdgeCount, crossFileSymbolCycles, internalSymbolCycles, realCycleModules }
+}
+
+function buildFilePairSymLinks(symAdj: ReadonlyMap<string, ReadonlySet<string>>): Map<string, string[]> {
+    const filePairSymLinks = new Map<string, string[]>()
+    for (const [fromId, targets] of symAdj) {
+        const [fromFile, fromSym] = fromId.split('::')
+        for (const toId of targets) {
+            const [toFile, toSym] = toId.split('::')
+            if (fromFile === toFile) continue
+            const k = `${fromFile}=>${toFile}`
+            const list = filePairSymLinks.get(k) ?? []
+            list.push(`${fromSym} -> ${toFile}::${toSym}`)
+            filePairSymLinks.set(k, list)
+        }
+    }
+    return filePairSymLinks
+}
+
+function buildSingleModuleCycle(
+    mods: string[],
+    modAdj: ReadonlyMap<string, ReadonlySet<string>>,
+    modPairEdges: ReadonlyMap<string, DepEdge[]>,
+    illegalPairs: ReadonlySet<string>,
+    realCycleModules: ReadonlySet<string>,
+    filePairSymLinks: ReadonlyMap<string, string[]>,
+): ModuleCycleInfo {
+    const modSet = new Set(mods)
+    let totalEdges = 0
+    let bestCut: { fromModule: string, toModule: string, edges: DepEdge[], score: number } | null = null
+    const pairs: ModuleCyclePair[] = []
+
+    for (const a of mods) {
+        for (const b of modAdj.get(a) ?? []) {
+            if (!modSet.has(b)) continue
+            const pairKey = `${a}=>${b}`
+            const pairEdges = (modPairEdges.get(pairKey) ?? []).slice().sort((x, y) => x.from.localeCompare(y.from) || x.line - y.line)
+            totalEdges += pairEdges.length
+            const illegal = illegalPairs.has(pairKey)
+            pairs.push({ fromModule: a, toModule: b, count: pairEdges.length, illegal, edges: pairEdges })
+            const score = (illegal ? 0 : 1000) + pairEdges.length
+            const isBetter = !bestCut
+                || score < bestCut.score
+                || (score === bestCut.score && pairKey < `${bestCut.fromModule}=>${bestCut.toModule}`)
+            if (isBetter) {
+                bestCut = { fromModule: a, toModule: b, edges: pairEdges, score }
+            }
+        }
+    }
+    pairs.sort((x, y) => Number(y.illegal) - Number(x.illegal) || x.count - y.count || x.fromModule.localeCompare(y.fromModule) || x.toModule.localeCompare(y.toModule))
+
+    const cut = bestCut!
+    const hasRealFunctionCycle = mods.some(m => realCycleModules.has(m))
+    const sortedEdges = cut.edges.slice().sort((a, b) => a.from.localeCompare(b.from) || a.line - b.line)
+    const symbolLinks: string[] = []
+    for (const e of sortedEdges) {
+        const links = filePairSymLinks.get(`${e.from}=>${e.to}`) ?? []
+        for (const l of links.slice(0, 3)) symbolLinks.push(`${e.from}::${l}`)
+    }
+
+    return {
+        modules: mods,
+        edgeCount: totalEdges,
+        hasRealFunctionCycle,
+        pairs,
+        minCut: {
+            fromModule: cut.fromModule,
+            toModule: cut.toModule,
+            edges: sortedEdges,
+            symbolLinks: symbolLinks.slice(0, 6),
+        },
+        fix: hasRealFunctionCycle
+            ? `Real function cycle spans ${cut.fromModule} -> ${cut.toModule}; break via callback/event inversion.`
+            : `0 cross-file function cycles (pure placement cycle): move shared symbol(s) across ${cut.fromModule} -> ${cut.toModule} down to a lower layer.`,
+    }
+}
+
+function computeFanOutEntries(
+    files: readonly string[],
+    localRuntimeDeps: ReadonlyMap<string, ReadonlySet<string>>,
+    config: ResolvedArchrayConfig,
+): FanOutEntry[] {
+    const fanOut: FanOutEntry[] = []
+    for (const f of files) {
+        const count = localRuntimeDeps.get(f)!.size
+        const limit = fanOutLimitFor(f, config)
+        if (count > limit) {
+            fanOut.push({ file: f, count, limit, excess: count - limit })
+        }
+    }
+    return fanOut.sort((a, b) => b.excess - a.excess || b.count - a.count || a.file.localeCompare(b.file))
+}
+
+function computeComplexitySlices(functionComplexities: readonly FunctionComplexity[], cogLimit: number) {
+    const hotFunctions = functionComplexities
+        .filter(fn => fn.cognitive > cogLimit)
+        .sort((a, b) => b.cognitive - a.cognitive || a.file.localeCompare(b.file) || a.line - b.line)
+
+    const reactHotComponents = functionComplexities
+        .filter(fn =>
+            fn.react !== undefined
+            && (fn.react.reactCognitive > cogLimit || fn.react.hooks >= REACT_HOOK_WARN || fn.react.props >= REACT_PROP_WARN),
+        )
+        .sort((a, b) =>
+            (b.react!.reactCognitive - a.react!.reactCognitive)
+            || (b.react!.hooks - a.react!.hooks)
+            || a.file.localeCompare(b.file)
+            || a.line - b.line,
+        )
+
+    const expandedHotFunctions = functionComplexities
+        .filter(fn =>
+            fn.expandedCognitive !== undefined
+            && fn.expandedCognitive > cogLimit
+            && (fn.cognitive <= cogLimit || fn.expandedCognitive - fn.cognitive >= 10),
+        )
+        .sort((a, b) => {
+            const aMasked = a.cognitive <= cogLimit ? 1 : 0
+            const bMasked = b.cognitive <= cogLimit ? 1 : 0
+            return (
+                (bMasked - aMasked)
+                || (b.expandedCognitive! - a.expandedCognitive!)
+                || a.file.localeCompare(b.file)
+                || a.line - b.line
+            )
+        })
+
+    return { hotFunctions, reactHotComponents, expandedHotFunctions }
+}
+
+function computeModuleCohesion(idx: FileEdgeIndices): ModuleCohesion[] {
+    return [...idx.modFiles.entries()]
+        .filter(([, count]) => count >= 2)
+        .map(([mod, count]) => {
+            const internalEdges = idx.modInternal.get(mod) ?? 0
+            const efferentEdges = idx.modEfferent.get(mod) ?? 0
+            const afferentEdges = idx.modAfferent.get(mod) ?? 0
+            const totalOut = internalEdges + efferentEdges
+            const totalCoupling = afferentEdges + efferentEdges
+            return {
+                module: mod,
+                files: count,
+                internalEdges,
+                efferentEdges,
+                afferentEdges,
+                cohesion: totalOut === 0 ? 1 : Number((internalEdges / totalOut).toFixed(3)),
+                instability: totalCoupling === 0 ? 0 : Number((efferentEdges / totalCoupling).toFixed(3)),
+            }
+        })
+        .sort((a, b) => a.cohesion - b.cohesion || a.module.localeCompare(b.module))
+}
+
+function buildMaxReactHookCountByFile(functionComplexities: readonly FunctionComplexity[]): Map<string, number> {
+    const map = new Map<string, number>()
+    for (const fn of functionComplexities) {
+        if (!fn.react) continue
+        const prev = map.get(fn.file) ?? 0
+        if (fn.react.hooks > prev) map.set(fn.file, fn.react.hooks)
+    }
+    return map
+}
+
+function sortRecord(rec: Record<string, number>): Record<string, number> {
+    return Object.fromEntries(Object.keys(rec).sort().map(k => [k, rec[k]]))
+}
+
+function tallyBy<T>(items: readonly T[], keyOf: (item: T) => string | null, weightOf?: (item: T) => number): Record<string, number> {
+    const rec: Record<string, number> = {}
+    for (const item of items) {
+        const key = keyOf(item)
+        if (key === null) continue
+        rec[key] = (rec[key] ?? 0) + (weightOf ? weightOf(item) : 1)
+    }
+    return sortRecord(rec)
+}
+
+function mapBy<T>(items: readonly T[], keyOf: (item: T) => string, valueOf: (item: T) => number): Record<string, number> {
+    const rec: Record<string, number> = {}
+    for (const item of items) {
+        rec[keyOf(item)] = valueOf(item)
+    }
+    return sortRecord(rec)
+}
+
+function optionalBaselineEntry<K extends keyof ArchBaseline>(
+    key: K,
+    rec: Record<string, number>,
+): Partial<ArchBaseline> {
+    return Object.keys(rec).length > 0 ? { [key]: rec } : {}
+}
+
+function collectFindingsForIgnoreReconcile(params: {
+    violations: readonly Violation[]
+    frontend: FrontendGrandmasterReport
+    lifecycleLeak: LifecycleLeakReport
+    platformHygiene: PlatformHygieneReport
+    asyncRace: AsyncRaceReport
+    keepAliveLeak: KeepAliveLeakReport
+    ioResilience: IoResilienceReport
+    poiSemantic: PoiSemanticReport
+    testHygieneFindings?: ReadonlyArray<{ file: string, line: number, kind: string }>
+}): Array<{ file: string, line: number, rule: string }> {
+    const {
+        violations,
+        frontend,
+        lifecycleLeak,
+        platformHygiene,
+        asyncRace,
+        keepAliveLeak,
+        ioResilience,
+        poiSemantic,
+        testHygieneFindings = [],
+    } = params
+    return [
+        ...violations.map(v => ({ file: v.from, line: v.line, rule: v.rule })),
+        ...frontend.renderBugs.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...frontend.memoLeaks.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...frontend.effectHazards.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...frontend.perfBugs.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...lifecycleLeak.findings.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...platformHygiene.findings.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...asyncRace.findings.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...keepAliveLeak.findings.map(f => ({ file: f.file, line: f.line, rule: f.resource })),
+        ...ioResilience.findings.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...poiSemantic.findings.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+        ...testHygieneFindings.map(f => ({ file: f.file, line: f.line, rule: f.kind })),
+    ]
+}
+
+interface SummaryInputs {
+    violations: readonly Violation[]
+    staticFileCycles: readonly string[][]
+    dynamicFileCycles: readonly string[][]
+    crossFileSymbolCycles: readonly SymbolCycleInfo[]
+    internalSymbolCycles: readonly SymbolCycleInfo[]
+    moduleCycles: readonly ModuleCycleInfo[]
+    fanOut: readonly FanOutEntry[]
+    hotFunctions: readonly FunctionComplexity[]
+    multiWriters: readonly SharedStateWriters[]
+    splitContainers: readonly ContainerCohesion[]
+    splitExports: readonly ExportCallerCluster[]
+    dead: DeadCodeReport
+    reactGraph: ReactGraphReport
+    frontend: FrontendGrandmasterReport
+    bootLeak: BootLeakReport
+    reactiveStorm: ReactiveStormReport
+    contracts: ContractGraphReport
+    lifecycleLeak: LifecycleLeakReport
+    platformHygiene: PlatformHygieneReport
+    asyncRace: AsyncRaceReport
+    keepAliveLeak: KeepAliveLeakReport
+    ioResilience: IoResilienceReport
+    poiSemantic: PoiSemanticReport
+    scars: ScarReport
+}
+
+function buildSummaryMetrics(inp: SummaryInputs): ArchSummary {
+    const {
+        violations,
+        staticFileCycles,
+        dynamicFileCycles,
+        crossFileSymbolCycles,
+        internalSymbolCycles,
+        moduleCycles,
+        fanOut,
+        hotFunctions,
+        multiWriters,
+        splitContainers,
+        splitExports,
+        dead,
+        reactGraph,
+        frontend,
+        bootLeak,
+        reactiveStorm,
+        contracts,
+        lifecycleLeak,
+        platformHygiene,
+        asyncRace,
+        keepAliveLeak,
+        ioResilience,
+        poiSemantic,
+        scars,
+    } = inp
+    return {
+        boundaryViolation: violations.filter(v => v.rule === 'boundaryViolation').length,
+        staticFileCycle: staticFileCycles.length,
+        dynamicFileCycle: dynamicFileCycles.length,
+        crossFileSymbolCycle: crossFileSymbolCycles.length,
+        internalSymbolCycle: internalSymbolCycles.length,
+        layerViolation: violations.filter(v => v.rule === 'layerViolation').length,
+        crossFeatureImport: violations.filter(v => v.rule === 'crossFeatureImport').length,
+        crossModuleReexport: violations.filter(v => v.rule === 'crossModuleReexport').length,
+        moduleCycleCount: moduleCycles.length,
+        moduleCycleNodes: moduleCycles.reduce((s, c) => s + c.modules.length, 0),
+        fanOutExcess: fanOut.reduce((s, e) => s + e.excess, 0),
+        cognitiveExcess: hotFunctions.reduce((s, fn) => s + (fn.cognitive - COGNITIVE_LIMIT), 0),
+        multiWriterState: multiWriters.length,
+        containerSplit: splitContainers.length,
+        exportSplit: splitExports.length,
+        deadFiles: dead.unusedFiles.length,
+        deadDeps: dead.unusedDeps.length,
+        deadExports: dead.unusedExports.length,
+        deadTypes: dead.unusedTypes.length,
+        duplicateExports: dead.duplicateExports.length,
+        reactComponentSplit: reactGraph.componentSplits.length,
+        reactEffectCycle: reactGraph.effectCycles.length,
+        reactDerivedEffect: reactGraph.derivedStateEffects.length,
+        reactStateMultiWriter: reactGraph.stateMultiWriters.length,
+        reactWideSubscription: reactGraph.wideSubscriptions.length,
+        reactRenderBug: frontend.renderBugs.length,
+        reactMemoLeak: frontend.memoLeaks.length,
+        reactEffectHazard: frontend.effectHazards.length,
+        frontendPerfBug: frontend.perfBugs.length,
+        bootLeak: bootLeak.vendorLeaks.length + bootLeak.lazyBarrelLeaks.length + bootLeak.startupWaterfalls.length,
+        reactiveWriteBurst: reactiveStorm.unbatchedWrites.length,
+        reactiveBroadcastStorm: reactiveStorm.broadcastInList.length + reactiveStorm.selectorCollectionLeaks.length,
+        deadContract: contracts.deadEndpoints.length,
+        lifecycleLeak: lifecycleLeak.findings.length,
+        platformHygiene: platformHygiene.findings.length,
+        asyncRace: asyncRace.staleWrites + asyncRace.wallClockRaces,
+        keepAliveLeak: keepAliveLeak.unguardedEffects,
+        ioResilience: ioResilience.errorCount,
+        testHygiene: 0,
+        poiSemantic: poiSemantic.errorCount,
+        unusedIgnore: scars.summary.unusedIgnores,
+    }
+}
+
+function buildSortedViolationFiles(violations: readonly Violation[]): Record<string, Partial<Record<FileRule, number>>> {
+    const fileCounts: Record<string, Partial<Record<FileRule, number>>> = {}
+    for (const v of violations) {
+        const entry = fileCounts[v.from] ?? {}
+        entry[v.rule] = (entry[v.rule] ?? 0) + 1
+        fileCounts[v.from] = entry
+    }
+    const sortedFiles: Record<string, Partial<Record<FileRule, number>>> = {}
+    for (const f of Object.keys(fileCounts).sort()) {
+        const c = fileCounts[f]
+        sortedFiles[f] = Object.fromEntries(FILE_RULES.filter(r => c[r]).map(r => [r, c[r]]))
+    }
+    return sortedFiles
+}
+
+function buildBaselineSnapshot(inp: SummaryInputs, summary: ArchSummary): ArchBaseline {
+    const {
+        violations,
+        fanOut,
+        hotFunctions,
+        multiWriters,
+        splitContainers,
+        splitExports,
+        dead,
+        reactGraph,
+        frontend,
+        bootLeak,
+        reactiveStorm,
+        contracts,
+        lifecycleLeak,
+        platformHygiene,
+        asyncRace,
+        keepAliveLeak,
+        ioResilience,
+        poiSemantic,
+        scars,
+    } = inp
+
+    const bootKeys = [
+        ...bootLeak.vendorLeaks.map(vl => `${vl.culpritFile}::vendor:${vl.vendor}`),
+        ...bootLeak.lazyBarrelLeaks.map(ll => `${ll.barrelFile}::lazy:${ll.targetFile}`),
+        ...bootLeak.startupWaterfalls.map(sw => `${sw.file}::${sw.kind}`),
+    ]
+    const broadcastKeys = [
+        ...reactiveStorm.broadcastInList.map(bl => `${bl.file}::broadcast:${bl.component}.${bl.hookName}`),
+        ...reactiveStorm.selectorCollectionLeaks.map(sl => `${sl.file}::selector:${sl.component}.${sl.hookName}`),
+    ]
+
+    return {
+        summary,
+        files: buildSortedViolationFiles(violations),
+        fanOut: mapBy(fanOut, e => e.file, e => e.count),
+        cognitive: tallyBy(hotFunctions, fn => fn.file, fn => fn.cognitive - COGNITIVE_LIMIT),
+        multiWriter: mapBy(
+            multiWriters,
+            mw => (mw.container ? `${mw.file}::${mw.container}.${mw.stateName}` : `${mw.file}::${mw.stateName}`),
+            mw => mw.writers.length,
+        ),
+        containerSplit: mapBy(splitContainers, c => `${c.file}::${c.name}`, c => c.lcom4),
+        exportSplit: mapBy(splitExports, e => e.file, e => e.clusterCount),
+        dead: dead.perFile,
+        ...optionalBaselineEntry('reactSplit', mapBy(reactGraph.componentSplits, rc => `${rc.file}::${rc.component}`, rc => rc.lcom4)),
+        ...optionalBaselineEntry('reactStateMultiWriter', mapBy(reactGraph.stateMultiWriters, rm => `${rm.file}::${rm.component}.${rm.state}`, rm => rm.writerCount)),
+        ...optionalBaselineEntry('reactWideSubscription', tallyBy(reactGraph.wideSubscriptions, rw => `${rw.file}::${rw.component}.${rw.hookName}`)),
+        ...optionalBaselineEntry('reactEffectCycle', tallyBy(reactGraph.effectCycles, ec => `${ec.file}::${ec.component}`)),
+        ...optionalBaselineEntry('reactDerivedEffect', tallyBy(reactGraph.derivedStateEffects, de => `${de.file}::${de.component}`)),
+        ...optionalBaselineEntry('reactRenderBug', tallyBy(frontend.renderBugs, rb => `${rb.file}::${rb.kind}:${rb.component}:${rb.symbol}`)),
+        ...optionalBaselineEntry('reactMemoLeak', tallyBy(frontend.memoLeaks, ml => `${ml.file}::${ml.kind}:${ml.component}:${ml.symbol}`)),
+        ...optionalBaselineEntry('reactEffectHazard', tallyBy(frontend.effectHazards, eh => `${eh.file}::${eh.kind}:${eh.component}`)),
+        ...optionalBaselineEntry('frontendPerfBug', tallyBy(frontend.perfBugs, pb => `${pb.file}::${pb.kind}:${pb.symbol}`)),
+        ...optionalBaselineEntry('bootLeak', tallyBy(bootKeys, k => k)),
+        ...optionalBaselineEntry('reactiveWriteBurst', mapBy(reactiveStorm.unbatchedWrites, uw => `${uw.file}::${uw.container}.${uw.method}`, uw => uw.writeCount)),
+        ...optionalBaselineEntry('reactiveBroadcastStorm', tallyBy(broadcastKeys, k => k)),
+        ...optionalBaselineEntry('deadContract', mapBy(contracts.deadEndpoints, dc => `${dc.contractName}::${dc.kind}:${dc.endpoint}`, () => 1)),
+        ...optionalBaselineEntry('lifecycleLeak', tallyBy(lifecycleLeak.findings, lf => `${lf.file}::${lf.kind}:${lf.owner}.${lf.resource}`)),
+        ...optionalBaselineEntry('platformHygiene', tallyBy(platformHygiene.findings, pf => `${pf.file}::${pf.kind}:${pf.symbol}`)),
+        ...optionalBaselineEntry('asyncRace', tallyBy(asyncRace.findings, af => (af.severity === 'error' ? `${af.file}::${af.kind}:${af.owner}.${af.method}` : null))),
+        ...optionalBaselineEntry('keepAliveLeak', tallyBy(keepAliveLeak.findings, kf => (kf.severity === 'error' ? `${kf.file}::${kf.component}:${kf.resource}` : null))),
+        ...optionalBaselineEntry('ioResilience', tallyBy(ioResilience.findings, ir => (ir.severity === 'error' ? `${ir.file}::${ir.kind}:${ir.symbol}` : null))),
+        ...optionalBaselineEntry('poiSemantic', tallyBy(poiSemantic.findings, pf => (pf.severity === 'error' ? `${pf.file}::${pf.kind}:${pf.symbol}` : null))),
+        ...(scars.summary.total > 0 ? { scars: scars.summary } : {}),
+    }
+}
+
 export function analyzeSources(
     sources: ReadonlyMap<string, string>,
     dead: DeadCodeReport = EMPTY_DEAD_REPORT,
@@ -351,300 +976,41 @@ export function analyzeSources(
     const classes = new Map<string, FileClassification>()
     for (const f of files) classes.set(f, config.classifyFile(f))
 
-    const violations: Violation[] = []
-    const staticAdj = new Map<string, Set<string>>()
-    const runtimeAdj = new Map<string, Set<string>>()
-    const localRuntimeDeps = new Map<string, Set<string>>()
-
-    const modAdj = new Map<string, Set<string>>()
-    const modPairEdges = new Map<string, DepEdge[]>()
-    const modFiles = new Map<string, number>()
-    const modInternal = new Map<string, number>()
-    const modEfferent = new Map<string, number>()
-    const modAfferent = new Map<string, number>()
-
-    for (const f of files) {
-        staticAdj.set(f, new Set())
-        runtimeAdj.set(f, new Set())
-        localRuntimeDeps.set(f, new Set())
-        const m = classes.get(f)!.module
-        modFiles.set(m, (modFiles.get(m) ?? 0) + 1)
-        if (!modAdj.has(m)) modAdj.set(m, new Set())
-    }
-
-    for (const e of fileEdges) {
-        const fc = classes.get(e.from)!
-
-        if (e.external) {
-            for (const ban of config.forbiddenExternalImports) {
-                if (!e.from.startsWith(ban.fromPrefix)) continue
-                if (!ban.packages.some(pkg => matchesExternalPackage(e.spec, pkg))) continue
-                const detail = typeof ban.detail === 'function'
-                    ? ban.detail(e.spec, e.from)
-                    : (ban.detail ?? `${ban.fromPrefix}** cannot import external package '${e.spec}'`)
-                violations.push({
-                    rule: 'boundaryViolation',
-                    from: e.from,
-                    to: e.to,
-                    spec: e.spec,
-                    kind: e.kind,
-                    line: e.line,
-                    detail,
-                    fix: ban.fix ?? `Move dependency on '${e.spec}' behind an injected interface or boundary adapter.`,
-                })
-                break
-            }
-            continue
-        }
-
-        const tc = classes.get(e.to)!
-
-        if (e.kind === 'value' || e.kind === 'reexport') {
-            staticAdj.get(e.from)!.add(e.to)
-            runtimeAdj.get(e.from)!.add(e.to)
-            localRuntimeDeps.get(e.from)!.add(e.to)
-        }
-        else if (e.kind === 'dynamic') {
-            runtimeAdj.get(e.from)!.add(e.to)
-            localRuntimeDeps.get(e.from)!.add(e.to)
-        }
-
-        if (e.kind !== 'type') {
-            if (fc.module === tc.module) {
-                modInternal.set(fc.module, (modInternal.get(fc.module) ?? 0) + 1)
-            }
-            else {
-                modAdj.get(fc.module)!.add(tc.module)
-                const pairKey = `${fc.module}=>${tc.module}`
-                const list = modPairEdges.get(pairKey) ?? []
-                list.push(e)
-                modPairEdges.set(pairKey, list)
-                modEfferent.set(fc.module, (modEfferent.get(fc.module) ?? 0) + 1)
-                modAfferent.set(tc.module, (modAfferent.get(tc.module) ?? 0) + 1)
-            }
-        }
-
-        // 1. Cross-process / package boundaries
-        const boundaryErr = checkBoundaryViolation(fc, tc, e.to, config)
-        if (boundaryErr) {
-            violations.push({
-                rule: 'boundaryViolation',
-                from: e.from,
-                to: e.to,
-                spec: e.spec,
-                kind: e.kind,
-                line: e.line,
-                detail: boundaryErr.detail,
-                fix: boundaryErr.fix,
-            })
-            continue
-        }
-
-        // 2. Unidirectional layers
-        if (fc.process === tc.process && fc.layer < tc.layer) {
-            violations.push({
-                rule: 'layerViolation',
-                from: e.from,
-                to: e.to,
-                spec: e.spec,
-                kind: e.kind,
-                line: e.line,
-                detail: `upward import ${fc.layerName}[${fc.layer}] -> ${tc.layerName}[${tc.layer}] (${e.kind})`,
-                fix: config.suggestLayerFix(fc, tc),
-            })
-        }
-
-        // 3. Feature capsule encapsulation
-        if (fc.feature && tc.feature && fc.feature !== tc.feature) {
-            violations.push({
-                rule: 'crossFeatureImport',
-                from: e.from,
-                to: e.to,
-                spec: e.spec,
-                kind: e.kind,
-                line: e.line,
-                detail: `feature:${fc.feature} imports sibling feature:${tc.feature} (${e.kind})`,
-                fix: config.crossFeatureFix,
-            })
-        }
-
-        // 4. Anti-gaming: cross-module re-export barrel laundering
-        if (e.kind === 'reexport' && fc.module !== tc.module) {
-            violations.push({
-                rule: 'crossModuleReexport',
-                from: e.from,
-                to: e.to,
-                spec: e.spec,
-                kind: e.kind,
-                line: e.line,
-                detail: `barrel re-export crosses module boundary (${fc.module} re-exports ${tc.module})`,
-                fix: `Import directly from ${tc.module} (if layer allows) instead of laundering through a cross-module barrel.`,
-            })
-        }
-    }
+    const idx = buildFileEdgeIndices(files, fileEdges, classes, config)
+    const { violations } = idx
 
     // 5. File-level cycles
-    const staticFileCycles = findSCCs(files, staticAdj)
-    const allRuntimeFileCycles = findSCCs(files, runtimeAdj)
+    const staticFileCycles = findSCCs(files, idx.staticAdj)
+    const allRuntimeFileCycles = findSCCs(files, idx.runtimeAdj)
     const staticKeySet = new Set(staticFileCycles.map(c => c.join('|')))
     const dynamicFileCycles = allRuntimeFileCycles.filter(c => !staticKeySet.has(c.join('|')))
 
     // 6. Function/Symbol-level SCCs (cross-file + intra-file >= 3)
-    let symbolEdgeCount = 0
-    for (const s of symAdj.values()) symbolEdgeCount += s.size
-
-    const allSymSCCs = findSCCs([...symbols.keys()], symAdj)
-    const crossFileSymbolCycles: SymbolCycleInfo[] = []
-    const internalSymbolCycles: SymbolCycleInfo[] = []
-    const realCycleModules = new Set<string>()
-
-    for (const comp of allSymSCCs) {
-        const compFiles = new Set(comp.map(id => id.split('::')[0]))
-        if (compFiles.size > 1) {
-            for (const f of compFiles) realCycleModules.add(classes.get(f)!.module)
-            crossFileSymbolCycles.push({
-                kind: 'crossFile',
-                symbols: comp,
-                fix: `Real cross-file function cycle (${comp.length} symbols). Break mutual call via callback/event or extract shared leaf function.`,
-            })
-        }
-        else if (comp.length >= config.limits.internalSymbolCycleMin) {
-            const file = [...compFiles][0]
-            const hasModuleState = comp.some((id) => {
-                const sym = symbols.get(id)
-                return sym?.kind === 'state' || sym?.kind === 'const' || graph.stateAccess.has(id)
-            })
-            internalSymbolCycles.push({
-                kind: 'intraFile',
-                file,
-                symbols: comp.map(id => id.split('::')[1]).sort(),
-                fix: hasModuleState
-                    ? `File-internal tangle (${comp.length} mutually coupled symbols in ${file}). Untangle shared module state into explicit state/service modules with one-way calls.`
-                    : `Mutual call cycle (${comp.length} symbols in ${file}). Break cycle via callback/data-driven dispatch or extract a shared leaf helper.`,
-            })
-        }
-    }
-
-    // Index symbol-level links per (fromFile=>toFile) so module min-cuts name the exact functions
-    const filePairSymLinks = new Map<string, string[]>()
-    for (const [fromId, targets] of symAdj) {
-        const [fromFile, fromSym] = fromId.split('::')
-        for (const toId of targets) {
-            const [toFile, toSym] = toId.split('::')
-            if (fromFile === toFile) continue
-            const k = `${fromFile}=>${toFile}`
-            const list = filePairSymLinks.get(k) ?? []
-            list.push(`${fromSym} -> ${toFile}::${toSym}`)
-            filePairSymLinks.set(k, list)
-        }
-    }
+    const {
+        symbolEdgeCount,
+        crossFileSymbolCycles,
+        internalSymbolCycles,
+        realCycleModules,
+    } = classifySymbolCycles(graph, classes, config.limits.internalSymbolCycleMin)
 
     // 7. Module-level SCCs with Function-Graph diagnosis
-    const modSCCs = findSCCs([...modAdj.keys()], modAdj)
+    const filePairSymLinks = buildFilePairSymLinks(symAdj)
+    const modSCCs = findSCCs([...idx.modAdj.keys()], idx.modAdj)
     const illegalPairs = new Set(
         violations
             .filter(v => v.rule === 'layerViolation' || v.rule === 'crossFeatureImport')
             .map(v => `${classes.get(v.from)!.module}=>${classes.get(v.to)!.module}`),
     )
+    const moduleCycles = modSCCs.map(mods =>
+        buildSingleModuleCycle(mods, idx.modAdj, idx.modPairEdges, illegalPairs, realCycleModules, filePairSymLinks),
+    )
 
-    const moduleCycles: ModuleCycleInfo[] = modSCCs.map((mods) => {
-        const modSet = new Set(mods)
-        let totalEdges = 0
-        let bestCut: { fromModule: string, toModule: string, edges: DepEdge[], score: number } | null = null
-        const pairs: ModuleCyclePair[] = []
-
-        for (const a of mods) {
-            for (const b of modAdj.get(a) ?? []) {
-                if (!modSet.has(b)) continue
-                const pairKey = `${a}=>${b}`
-                const pairEdges = (modPairEdges.get(pairKey) ?? []).slice().sort((x, y) => x.from.localeCompare(y.from) || x.line - y.line)
-                totalEdges += pairEdges.length
-                const illegal = illegalPairs.has(pairKey)
-                pairs.push({ fromModule: a, toModule: b, count: pairEdges.length, illegal, edges: pairEdges })
-                const score = (illegal ? 0 : 1000) + pairEdges.length
-                if (
-                    !bestCut
-                    || score < bestCut.score
-                    || (score === bestCut.score && pairKey < `${bestCut.fromModule}=>${bestCut.toModule}`)
-                ) {
-                    bestCut = { fromModule: a, toModule: b, edges: pairEdges, score }
-                }
-            }
-        }
-        pairs.sort((x, y) => Number(y.illegal) - Number(x.illegal) || x.count - y.count || x.fromModule.localeCompare(y.fromModule) || x.toModule.localeCompare(y.toModule))
-
-        const cut = bestCut!
-        const hasRealFunctionCycle = mods.some(m => realCycleModules.has(m))
-        const sortedEdges = cut.edges.slice().sort((a, b) => a.from.localeCompare(b.from) || a.line - b.line)
-        const symbolLinks: string[] = []
-        for (const e of sortedEdges) {
-            const links = filePairSymLinks.get(`${e.from}=>${e.to}`) ?? []
-            for (const l of links.slice(0, 3)) symbolLinks.push(`${e.from}::${l}`)
-        }
-
-        return {
-            modules: mods,
-            edgeCount: totalEdges,
-            hasRealFunctionCycle,
-            pairs,
-            minCut: {
-                fromModule: cut.fromModule,
-                toModule: cut.toModule,
-                edges: sortedEdges,
-                symbolLinks: symbolLinks.slice(0, 6),
-            },
-            fix: hasRealFunctionCycle
-                ? `Real function cycle spans ${cut.fromModule} -> ${cut.toModule}; break via callback/event inversion.`
-                : `0 cross-file function cycles (pure placement cycle): move shared symbol(s) across ${cut.fromModule} -> ${cut.toModule} down to a lower layer.`,
-        }
-    })
-
-    // 8. Fan-out budget
-    const fanOut: FanOutEntry[] = []
-    for (const f of files) {
-        const count = localRuntimeDeps.get(f)!.size
-        const limit = fanOutLimitFor(f, config)
-        if (count > limit) {
-            fanOut.push({ file: f, count, limit, excess: count - limit })
-        }
-    }
-    fanOut.sort((a, b) => b.excess - a.excess || b.count - a.count || a.file.localeCompare(b.file))
-
-    // 9. Function cognitive complexity over budget
-    const cogLimit = config.limits.cognitive
-    const hotFunctions = graph.functionComplexities
-        .filter(fn => fn.cognitive > cogLimit)
-        .sort((a, b) => b.cognitive - a.cognitive || a.file.localeCompare(b.file) || a.line - b.line)
-
-    const reactHotComponents = graph.functionComplexities
-        .filter(fn =>
-            fn.react !== undefined
-            && (fn.react.reactCognitive > cogLimit || fn.react.hooks >= REACT_HOOK_WARN || fn.react.props >= REACT_PROP_WARN),
-        )
-        .sort((a, b) =>
-            (b.react!.reactCognitive - a.react!.reactCognitive)
-            || (b.react!.hooks - a.react!.hooks)
-            || a.file.localeCompare(b.file)
-            || a.line - b.line,
-        )
-
-    const expandedHotFunctions = graph.functionComplexities
-        .filter(fn =>
-            fn.expandedCognitive !== undefined
-            && fn.expandedCognitive > cogLimit
-            && (fn.cognitive <= cogLimit || fn.expandedCognitive - fn.cognitive >= 10),
-        )
-        .sort((a, b) => {
-            const aMasked = a.cognitive <= cogLimit ? 1 : 0
-            const bMasked = b.cognitive <= cogLimit ? 1 : 0
-            return (
-                (bMasked - aMasked)
-                || (b.expandedCognitive! - a.expandedCognitive!)
-                || a.file.localeCompare(b.file)
-                || a.line - b.line
-            )
-        })
-
+    // 8–13. Fan-out, complexity, cohesion, clones, and shallow dirs
+    const fanOut = computeFanOutEntries(files, idx.localRuntimeDeps, config)
+    const { hotFunctions, reactHotComponents, expandedHotFunctions } = computeComplexitySlices(
+        graph.functionComplexities,
+        config.limits.cognitive,
+    )
     const dupes = detectLogicClones(sources, { skipSpansByFile: graph.nonLogicSpans })
     const shallowDirs = detectShallowDirectories(graph, config.roots)
     const untestedHotspots = detectUntestedHotspots(graph.functionComplexities, testImpact)
@@ -653,121 +1019,20 @@ export function analyzeSources(
         constantParams: detectConstantParameters(graph.callContractFiles, graph.resolveSymbolTarget, emptyTestSyms, config.entrypoints),
         testOnlyExports: [],
     }
-
-    // 10. Multi-writer shared mutable state (Single Writer Principle)
     const multiWriters = graph.sharedStateWriters
         .filter(sw => sw.writers.length > (sw.scope === 'module' ? config.limits.moduleStateWriters : config.limits.containerStateWriters))
         .sort((a, b) => b.writers.length - a.writers.length || a.file.localeCompare(b.file) || a.stateName.localeCompare(b.stateName))
-
-    // 11. Low-cohesion containers (LCOM4 > limit)
     const splitContainers = graph.containers
         .filter(c => c.lcom4 > config.limits.containerLcom4)
         .sort((a, b) => b.lcom4 - a.lcom4 || (b.fields + b.methods) - (a.fields + a.methods) || a.file.localeCompare(b.file))
-
-    // 12. External caller-export split (domain junk-drawer files)
     const splitExports = graph.exportCallerSplits
         .filter(e => !isExportSplitExempt(e.file, config) && e.clusterCount > config.limits.exportSplit)
         .sort((a, b) => b.clusterCount - a.clusterCount || a.file.localeCompare(b.file))
+    const cohesion = computeModuleCohesion(idx)
 
-    // 13. Module cohesion telemetry
-    const cohesion: ModuleCohesion[] = [...modFiles.entries()]
-        .filter(([, count]) => count >= 2)
-        .map(([mod, count]) => {
-            const internalEdges = modInternal.get(mod) ?? 0
-            const efferentEdges = modEfferent.get(mod) ?? 0
-            const afferentEdges = modAfferent.get(mod) ?? 0
-            const totalOut = internalEdges + efferentEdges
-            const totalCoupling = afferentEdges + efferentEdges
-            return {
-                module: mod,
-                files: count,
-                internalEdges,
-                efferentEdges,
-                afferentEdges,
-                cohesion: totalOut === 0 ? 1 : Number((internalEdges / totalOut).toFixed(3)),
-                instability: totalCoupling === 0 ? 0 : Number((efferentEdges / totalCoupling).toFixed(3)),
-            }
-        })
-        .sort((a, b) => a.cohesion - b.cohesion || a.module.localeCompare(b.module))
-
-    // Build baseline snapshot
-    const fileCounts: Record<string, Partial<Record<FileRule, number>>> = {}
-    for (const v of violations) {
-        const entry = fileCounts[v.from] ?? {}
-        entry[v.rule] = (entry[v.rule] ?? 0) + 1
-        fileCounts[v.from] = entry
-    }
-    const sortedFiles: Record<string, Partial<Record<FileRule, number>>> = {}
-    for (const f of Object.keys(fileCounts).sort()) {
-        const c = fileCounts[f]
-        sortedFiles[f] = Object.fromEntries(FILE_RULES.filter(r => c[r]).map(r => [r, c[r]]))
-    }
-
-    const sortedFanOut: Record<string, number> = {}
-    for (const entry of [...fanOut].sort((a, b) => a.file.localeCompare(b.file))) {
-        sortedFanOut[entry.file] = entry.count
-    }
-
-    const cognitiveByFile: Record<string, number> = {}
-    for (const fn of hotFunctions) {
-        cognitiveByFile[fn.file] = (cognitiveByFile[fn.file] ?? 0) + (fn.cognitive - COGNITIVE_LIMIT)
-    }
-    const sortedCognitive = Object.fromEntries(Object.keys(cognitiveByFile).sort().map(k => [k, cognitiveByFile[k]]))
-
-    const multiWriterMap: Record<string, number> = {}
-    for (const mw of multiWriters) {
-        const key = mw.container ? `${mw.file}::${mw.container}.${mw.stateName}` : `${mw.file}::${mw.stateName}`
-        multiWriterMap[key] = mw.writers.length
-    }
-    const sortedMultiWriter = Object.fromEntries(Object.keys(multiWriterMap).sort().map(k => [k, multiWriterMap[k]]))
-
-    const containerSplitMap: Record<string, number> = {}
-    for (const c of splitContainers) {
-        containerSplitMap[`${c.file}::${c.name}`] = c.lcom4
-    }
-    const sortedContainerSplit = Object.fromEntries(Object.keys(containerSplitMap).sort().map(k => [k, containerSplitMap[k]]))
-
-    const exportSplitMap: Record<string, number> = {}
-    for (const e of splitExports) {
-        exportSplitMap[e.file] = e.clusterCount
-    }
-    const sortedExportSplit = Object.fromEntries(Object.keys(exportSplitMap).sort().map(k => [k, exportSplitMap[k]]))
-
-    const reactSplitMap: Record<string, number> = {}
-    for (const rc of graph.reactGraph.componentSplits) {
-        reactSplitMap[`${rc.file}::${rc.component}`] = rc.lcom4
-    }
-    const sortedReactSplit = Object.fromEntries(Object.keys(reactSplitMap).sort().map(k => [k, reactSplitMap[k]]))
-
-    const reactMwMap: Record<string, number> = {}
-    for (const rm of graph.reactGraph.stateMultiWriters) {
-        reactMwMap[`${rm.file}::${rm.component}.${rm.state}`] = rm.writerCount
-    }
-    const sortedReactMw = Object.fromEntries(Object.keys(reactMwMap).sort().map(k => [k, reactMwMap[k]]))
-
-    const reactWideMap: Record<string, number> = {}
-    for (const rw of graph.reactGraph.wideSubscriptions) {
-        const key = `${rw.file}::${rw.component}.${rw.hookName}`
-        reactWideMap[key] = (reactWideMap[key] ?? 0) + 1
-    }
-    const sortedReactWide = Object.fromEntries(Object.keys(reactWideMap).sort().map(k => [k, reactWideMap[k]]))
-
-    const reactEffCycleMap: Record<string, number> = {}
-    for (const ec of graph.reactGraph.effectCycles) {
-        const key = `${ec.file}::${ec.component}`
-        reactEffCycleMap[key] = (reactEffCycleMap[key] ?? 0) + 1
-    }
-    const sortedReactEffCycle = Object.fromEntries(Object.keys(reactEffCycleMap).sort().map(k => [k, reactEffCycleMap[k]]))
-
-    const reactDerivedMap: Record<string, number> = {}
-    for (const de of graph.reactGraph.derivedStateEffects) {
-        const key = `${de.file}::${de.component}`
-        reactDerivedMap[key] = (reactDerivedMap[key] ?? 0) + 1
-    }
-    const sortedReactDerived = Object.fromEntries(Object.keys(reactDerivedMap).sort().map(k => [k, reactDerivedMap[k]]))
-
-    // Global topology & ecosystem analyzers (single shared AST parse pool)
+    // Global Pass 1 + Pass 2 topology & ecosystem analyzers (single shared AST parse pool)
     const {
+        semanticFacts,
         bootLeak,
         reactiveStorm,
         contracts,
@@ -776,292 +1041,78 @@ export function analyzeSources(
         asyncRace,
         keepAliveLeak,
         ioResilience,
-        atomEcosystem,
-        queryEcosystem,
-        mobxReduxEcosystem,
-        nextRscEcosystem,
         stateIr,
-    } = withAstPool(() => {
-        const bootLeak = analyzeBootLeaks({
-            repoRoot: graphOpts?.cacheRoot ?? '',
-            edges: fileEdges,
-            spaEntries: graph.frontend.eagerEntryFiles,
-            fileContents: sources,
-            config: config.boot,
-        })
-        const reactiveStorm = analyzeReactiveStorm({
-            files,
-            fileContents: sources,
-            edges: fileEdges,
-            classifyModule: f => classes.get(f)?.module ?? config.classifyFile(f).module,
-            config: config.reactive,
-        })
-        const contracts = analyzeContracts({
-            files,
-            fileContents: sources,
-            config: config.contracts,
-        })
-        const lifecycleLeak = analyzeLifecycleLeaks(sources, config.lifecycle)
-        const platformHygiene = analyzePlatformHygiene(sources, config.hygiene)
-        const asyncRace = analyzeAsyncRaces(sources, config.asyncRace)
-        const keepAliveLeak = analyzeKeepAliveLeaks(sources, fileEdges, graph.reactGraph, config.keepAlive)
-        const ioResilience = analyzeIoResilienceSources(sources, config.ioResilience)
-        const atomEcosystem = analyzeAtomEcosystem(sources)
-        const queryEcosystem = analyzeQueryEcosystem(sources)
-        const stateIr = analyzeStateIr(sources)
-        const mobxReduxEcosystem = analyzeMobxReduxEcosystem(sources, {
-            repoRoot: graphOpts?.cacheRoot ?? '',
-            stateIr,
-        })
-        const nextRscEcosystem = analyzeNextRscEcosystem(sources)
-        return {
-            bootLeak,
-            reactiveStorm,
-            contracts,
-            lifecycleLeak,
-            platformHygiene,
-            asyncRace,
-            keepAliveLeak,
-            ioResilience,
-            atomEcosystem,
-            queryEcosystem,
-            mobxReduxEcosystem,
-            nextRscEcosystem,
-            stateIr,
-        }
+        poiSemantic,
+        frontend,
+    } = runPass2Analyzers({
+        sources,
+        files,
+        fileEdges,
+        classes,
+        graphFrontend: graph.frontend,
+        reactGraph: graph.reactGraph,
+        config,
+        repoRoot: graphOpts?.cacheRoot ?? '',
     })
 
-    // Merge ecosystem findings into FrontendGrandmasterReport with deduplication on overlapping selector sites
-    const existingSelectorSites = new Set<string>()
-    for (const rb of graph.frontend.renderBugs) {
-        if (rb.kind === 'unstable-store-selector') existingSelectorSites.add(`${rb.file}:${rb.line}`)
-    }
-    for (const ml of graph.frontend.memoLeaks) {
-        if (ml.kind === 'unstable-selector') existingSelectorSites.add(`${ml.file}:${ml.line}`)
-    }
-    const mergedRenderBugs = [
-        ...graph.frontend.renderBugs,
-        ...atomEcosystem.renderBugs,
-        ...queryEcosystem.renderBugs,
-        ...mobxReduxEcosystem.renderBugs,
-        ...nextRscEcosystem.renderBugs,
-    ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
-    const mergedMemoLeaks = [
-        ...graph.frontend.memoLeaks,
-        ...atomEcosystem.memoLeaks,
-        ...queryEcosystem.memoLeaks,
-        ...mobxReduxEcosystem.memoLeaks.filter(m =>
-            m.kind !== 'redux-unstable-selector' || !existingSelectorSites.has(`${m.file}:${m.line}`),
-        ),
-        ...nextRscEcosystem.memoLeaks,
-    ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
-    const existingCycleSites = new Set<string>([
-        ...graph.reactGraph.effectCycles.map(c => `${c.file}:${c.line}`),
-        ...atomEcosystem.renderBugs.filter(b => b.kind === 'atom-derived-cycle').map(b => `${b.file}:${b.line}`),
-    ])
-    const crossLibCycleHazards = stateIr.crossLibraryCycles
-        .filter(c => !existingCycleSites.has(`${c.file}:${c.line}`))
-        .map(c => ({
-            kind: 'cross-library-state-cycle' as const,
-            file: c.file,
-            component: c.libraries.join(' <-> '),
-            symbol: c.names.join(' -> '),
-            line: c.line,
-            detail: c.detail,
-            fix: c.fix,
-        }))
-    const mergedEffectHazards = [
-        ...graph.frontend.effectHazards,
-        ...atomEcosystem.effectHazards,
-        ...queryEcosystem.effectHazards,
-        ...mobxReduxEcosystem.effectHazards,
-        ...nextRscEcosystem.effectHazards,
-        ...crossLibCycleHazards,
-    ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
-    const mergedPerfBugs = [
-        ...graph.frontend.perfBugs,
-        ...atomEcosystem.perfBugs,
-        ...queryEcosystem.perfBugs,
-        ...mobxReduxEcosystem.perfBugs,
-        ...nextRscEcosystem.perfBugs,
-    ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind))
-    const frontend: FrontendGrandmasterReport = {
-        renderBugs: mergedRenderBugs,
-        memoLeaks: mergedMemoLeaks,
-        effectHazards: mergedEffectHazards,
-        perfBugs: mergedPerfBugs,
-        eagerEntryFiles: graph.frontend.eagerEntryFiles,
-    }
-
-    const feRenderMap: Record<string, number> = {}
-    for (const rb of frontend.renderBugs) {
-        const key = `${rb.file}::${rb.kind}:${rb.component}:${rb.symbol}`
-        feRenderMap[key] = (feRenderMap[key] ?? 0) + 1
-    }
-    const sortedFeRender = Object.fromEntries(Object.keys(feRenderMap).sort().map(k => [k, feRenderMap[k]]))
-
-    const feMemoMap: Record<string, number> = {}
-    for (const ml of frontend.memoLeaks) {
-        const key = `${ml.file}::${ml.kind}:${ml.component}:${ml.symbol}`
-        feMemoMap[key] = (feMemoMap[key] ?? 0) + 1
-    }
-    const sortedFeMemo = Object.fromEntries(Object.keys(feMemoMap).sort().map(k => [k, feMemoMap[k]]))
-
-    const feEffectMap: Record<string, number> = {}
-    for (const eh of frontend.effectHazards) {
-        const key = `${eh.file}::${eh.kind}:${eh.component}`
-        feEffectMap[key] = (feEffectMap[key] ?? 0) + 1
-    }
-    const sortedFeEffect = Object.fromEntries(Object.keys(feEffectMap).sort().map(k => [k, feEffectMap[k]]))
-
-    const fePerfMap: Record<string, number> = {}
-    for (const pb of frontend.perfBugs) {
-        const key = `${pb.file}::${pb.kind}:${pb.symbol}`
-        fePerfMap[key] = (fePerfMap[key] ?? 0) + 1
-    }
-    const sortedFePerf = Object.fromEntries(Object.keys(fePerfMap).sort().map(k => [k, fePerfMap[k]]))
-    const reactHookCountByFile = new Map<string, number>()
-    for (const fn of graph.functionComplexities) {
-        if (fn.react) {
-            const prev = reactHookCountByFile.get(fn.file) ?? 0
-            if (fn.react.hooks > prev) reactHookCountByFile.set(fn.file, fn.react.hooks)
-        }
-    }
-    const listHotFiles = new Set<string>(reactiveStorm.broadcastInList.map(b => b.file))
     const gravity = analyzeGravityAndDrift({
         repoRoot: graphOpts?.cacheRoot,
         files,
         fileContents: sources,
         edges: fileEdges,
         bootFiles: new Set(bootLeak.bootFiles),
-        listHotFiles,
-        reactHookCountByFile,
+        listHotFiles: new Set(reactiveStorm.broadcastInList.map(b => b.file)),
+        reactHookCountByFile: buildMaxReactHookCountByFile(graph.functionComplexities),
         dupes,
         skipGit: true,
         config: config.gravity,
     })
 
-    const bootLeakMap: Record<string, number> = {}
-    for (const vl of bootLeak.vendorLeaks) {
-        const key = `${vl.culpritFile}::vendor:${vl.vendor}`
-        bootLeakMap[key] = (bootLeakMap[key] ?? 0) + 1
-    }
-    for (const ll of bootLeak.lazyBarrelLeaks) {
-        const key = `${ll.barrelFile}::lazy:${ll.targetFile}`
-        bootLeakMap[key] = (bootLeakMap[key] ?? 0) + 1
-    }
-    for (const sw of bootLeak.startupWaterfalls) {
-        const key = `${sw.file}::${sw.kind}`
-        bootLeakMap[key] = (bootLeakMap[key] ?? 0) + 1
-    }
-    const sortedBootLeak = Object.fromEntries(Object.keys(bootLeakMap).sort().map(k => [k, bootLeakMap[k]]))
+    const scars = reconcileUnusedIgnores(
+        semanticFacts.scars,
+        collectFindingsForIgnoreReconcile({
+            violations,
+            frontend,
+            lifecycleLeak,
+            platformHygiene,
+            asyncRace,
+            keepAliveLeak,
+            ioResilience,
+            poiSemantic,
+        }),
+    )
+    semanticFacts.scars = scars
 
-    const reactiveWriteMap: Record<string, number> = {}
-    for (const uw of reactiveStorm.unbatchedWrites) {
-        const key = `${uw.file}::${uw.container}.${uw.method}`
-        reactiveWriteMap[key] = uw.writeCount
+    const summaryInputs: SummaryInputs = {
+        violations,
+        staticFileCycles,
+        dynamicFileCycles,
+        crossFileSymbolCycles,
+        internalSymbolCycles,
+        moduleCycles,
+        fanOut,
+        hotFunctions,
+        multiWriters,
+        splitContainers,
+        splitExports,
+        dead,
+        reactGraph: graph.reactGraph,
+        frontend,
+        bootLeak,
+        reactiveStorm,
+        contracts,
+        lifecycleLeak,
+        platformHygiene,
+        asyncRace,
+        keepAliveLeak,
+        ioResilience,
+        poiSemantic,
+        scars,
     }
-    const sortedReactiveWrite = Object.fromEntries(Object.keys(reactiveWriteMap).sort().map(k => [k, reactiveWriteMap[k]]))
+    const summary = buildSummaryMetrics(summaryInputs)
+    const baseline = buildBaselineSnapshot(summaryInputs, summary)
 
-    const reactiveBroadcastMap: Record<string, number> = {}
-    for (const bl of reactiveStorm.broadcastInList) {
-        const key = `${bl.file}::broadcast:${bl.component}.${bl.hookName}`
-        reactiveBroadcastMap[key] = (reactiveBroadcastMap[key] ?? 0) + 1
-    }
-    for (const sl of reactiveStorm.selectorCollectionLeaks) {
-        const key = `${sl.file}::selector:${sl.component}.${sl.hookName}`
-        reactiveBroadcastMap[key] = (reactiveBroadcastMap[key] ?? 0) + 1
-    }
-    const sortedReactiveBroadcast = Object.fromEntries(Object.keys(reactiveBroadcastMap).sort().map(k => [k, reactiveBroadcastMap[k]]))
-
-    const deadContractMap: Record<string, number> = {}
-    for (const dc of contracts.deadEndpoints) {
-        const key = `${dc.contractName}::${dc.kind}:${dc.endpoint}`
-        deadContractMap[key] = 1
-    }
-    const sortedDeadContract = Object.fromEntries(Object.keys(deadContractMap).sort().map(k => [k, deadContractMap[k]]))
-
-    const lifecycleLeakMap: Record<string, number> = {}
-    for (const lf of lifecycleLeak.findings) {
-        const key = `${lf.file}::${lf.kind}:${lf.owner}.${lf.resource}`
-        lifecycleLeakMap[key] = (lifecycleLeakMap[key] ?? 0) + 1
-    }
-    const sortedLifecycleLeak = Object.fromEntries(Object.keys(lifecycleLeakMap).sort().map(k => [k, lifecycleLeakMap[k]]))
-
-    const platformHygieneMap: Record<string, number> = {}
-    for (const pf of platformHygiene.findings) {
-        const key = `${pf.file}::${pf.kind}:${pf.symbol}`
-        platformHygieneMap[key] = (platformHygieneMap[key] ?? 0) + 1
-    }
-    const sortedPlatformHygiene = Object.fromEntries(Object.keys(platformHygieneMap).sort().map(k => [k, platformHygieneMap[k]]))
-
-    const asyncRaceMap: Record<string, number> = {}
-    for (const af of asyncRace.findings) {
-        if (af.severity !== 'error') continue
-        const key = `${af.file}::${af.kind}:${af.owner}.${af.method}`
-        asyncRaceMap[key] = (asyncRaceMap[key] ?? 0) + 1
-    }
-    const sortedAsyncRace = Object.fromEntries(Object.keys(asyncRaceMap).sort().map(k => [k, asyncRaceMap[k]]))
-
-    const keepAliveLeakMap: Record<string, number> = {}
-    for (const kf of keepAliveLeak.findings) {
-        if (kf.severity !== 'error') continue
-        const key = `${kf.file}::${kf.component}:${kf.resource}`
-        keepAliveLeakMap[key] = (keepAliveLeakMap[key] ?? 0) + 1
-    }
-    const sortedKeepAliveLeak = Object.fromEntries(Object.keys(keepAliveLeakMap).sort().map(k => [k, keepAliveLeakMap[k]]))
-
-    const ioResilienceMap: Record<string, number> = {}
-    for (const ir of ioResilience.findings) {
-        if (ir.severity !== 'error') continue
-        const key = `${ir.file}::${ir.kind}:${ir.symbol}`
-        ioResilienceMap[key] = (ioResilienceMap[key] ?? 0) + 1
-    }
-    const sortedIoResilience = Object.fromEntries(Object.keys(ioResilienceMap).sort().map(k => [k, ioResilienceMap[k]]))
-
-    const summary: ArchSummary = {
-        boundaryViolation: violations.filter(v => v.rule === 'boundaryViolation').length,
-        staticFileCycle: staticFileCycles.length,
-        dynamicFileCycle: dynamicFileCycles.length,
-        crossFileSymbolCycle: crossFileSymbolCycles.length,
-        internalSymbolCycle: internalSymbolCycles.length,
-        layerViolation: violations.filter(v => v.rule === 'layerViolation').length,
-        crossFeatureImport: violations.filter(v => v.rule === 'crossFeatureImport').length,
-        crossModuleReexport: violations.filter(v => v.rule === 'crossModuleReexport').length,
-        moduleCycleCount: moduleCycles.length,
-        moduleCycleNodes: moduleCycles.reduce((s, c) => s + c.modules.length, 0),
-        fanOutExcess: fanOut.reduce((s, e) => s + e.excess, 0),
-        cognitiveExcess: hotFunctions.reduce((s, fn) => s + (fn.cognitive - COGNITIVE_LIMIT), 0),
-        multiWriterState: multiWriters.length,
-        containerSplit: splitContainers.length,
-        exportSplit: splitExports.length,
-        deadFiles: dead.unusedFiles.length,
-        deadDeps: dead.unusedDeps.length,
-        deadExports: dead.unusedExports.length,
-        deadTypes: dead.unusedTypes.length,
-        duplicateExports: dead.duplicateExports.length,
-        reactComponentSplit: graph.reactGraph.componentSplits.length,
-        reactEffectCycle: graph.reactGraph.effectCycles.length,
-        reactDerivedEffect: graph.reactGraph.derivedStateEffects.length,
-        reactStateMultiWriter: graph.reactGraph.stateMultiWriters.length,
-        reactWideSubscription: graph.reactGraph.wideSubscriptions.length,
-        reactRenderBug: frontend.renderBugs.length,
-        reactMemoLeak: frontend.memoLeaks.length,
-        reactEffectHazard: frontend.effectHazards.length,
-        frontendPerfBug: frontend.perfBugs.length,
-        bootLeak: bootLeak.vendorLeaks.length + bootLeak.lazyBarrelLeaks.length + bootLeak.startupWaterfalls.length,
-        reactiveWriteBurst: reactiveStorm.unbatchedWrites.length,
-        reactiveBroadcastStorm: reactiveStorm.broadcastInList.length + reactiveStorm.selectorCollectionLeaks.length,
-        deadContract: contracts.deadEndpoints.length,
-        lifecycleLeak: lifecycleLeak.findings.length,
-        platformHygiene: platformHygiene.findings.length,
-        asyncRace: asyncRace.staleWrites + asyncRace.wallClockRaces,
-        keepAliveLeak: keepAliveLeak.unguardedEffects,
-        ioResilience: ioResilience.errorCount,
-        testHygiene: 0,
-    }
-
-    return {
+    const report: ArchReport = {
         fileCount: files.length,
         edgeCount: fileEdges.length,
         symbolCount: symbols.size,
@@ -1101,48 +1152,89 @@ export function analyzeSources(
         keepAliveLeak,
         ioResilience,
         testHygiene: EMPTY_TEST_HYGIENE_REPORT,
+        semanticFacts,
+        poiSemantic,
+        scars,
+        gates: null as unknown as GateEvaluation,
         apiHygiene,
         testPortability: EMPTY_TEST_PORTABILITY_REPORT,
         killSignals: [],
         cohesion,
-        baseline: {
-            summary,
-            files: sortedFiles,
-            fanOut: sortedFanOut,
-            cognitive: sortedCognitive,
-            multiWriter: sortedMultiWriter,
-            containerSplit: sortedContainerSplit,
-            exportSplit: sortedExportSplit,
-            dead: dead.perFile,
-            ...(Object.keys(sortedReactSplit).length > 0 ? { reactSplit: sortedReactSplit } : {}),
-            ...(Object.keys(sortedReactMw).length > 0 ? { reactStateMultiWriter: sortedReactMw } : {}),
-            ...(Object.keys(sortedReactWide).length > 0 ? { reactWideSubscription: sortedReactWide } : {}),
-            ...(Object.keys(sortedReactEffCycle).length > 0 ? { reactEffectCycle: sortedReactEffCycle } : {}),
-            ...(Object.keys(sortedReactDerived).length > 0 ? { reactDerivedEffect: sortedReactDerived } : {}),
-            ...(Object.keys(sortedFeRender).length > 0 ? { reactRenderBug: sortedFeRender } : {}),
-            ...(Object.keys(sortedFeMemo).length > 0 ? { reactMemoLeak: sortedFeMemo } : {}),
-            ...(Object.keys(sortedFeEffect).length > 0 ? { reactEffectHazard: sortedFeEffect } : {}),
-            ...(Object.keys(sortedFePerf).length > 0 ? { frontendPerfBug: sortedFePerf } : {}),
-            ...(Object.keys(sortedBootLeak).length > 0 ? { bootLeak: sortedBootLeak } : {}),
-            ...(Object.keys(sortedReactiveWrite).length > 0 ? { reactiveWriteBurst: sortedReactiveWrite } : {}),
-            ...(Object.keys(sortedReactiveBroadcast).length > 0 ? { reactiveBroadcastStorm: sortedReactiveBroadcast } : {}),
-            ...(Object.keys(sortedDeadContract).length > 0 ? { deadContract: sortedDeadContract } : {}),
-            ...(Object.keys(sortedLifecycleLeak).length > 0 ? { lifecycleLeak: sortedLifecycleLeak } : {}),
-            ...(Object.keys(sortedPlatformHygiene).length > 0 ? { platformHygiene: sortedPlatformHygiene } : {}),
-            ...(Object.keys(sortedAsyncRace).length > 0 ? { asyncRace: sortedAsyncRace } : {}),
-            ...(Object.keys(sortedKeepAliveLeak).length > 0 ? { keepAliveLeak: sortedKeepAliveLeak } : {}),
-            ...(Object.keys(sortedIoResilience).length > 0 ? { ioResilience: sortedIoResilience } : {}),
-        },
+        baseline,
         graph,
         testImpact,
         config,
     }
+    report.gates = evaluateGates(report)
+    return report
 }
 
 export interface AnalyzeRepoOptions {
     includeDead?: boolean
     useCache?: boolean
+    typed?: boolean
     config?: ArchrayConfig | ResolvedArchrayConfig
+}
+
+function applyTestHygieneToReport(report: ArchReport) {
+    report.summary.testHygiene = report.testHygiene.errorCount
+    if (report.testHygiene.errorCount > 0) {
+        report.baseline.testHygiene = tallyBy(
+            report.testHygiene.findings,
+            tf => (tf.severity === 'error' ? `${tf.file}::${tf.kind}` : null),
+        )
+    }
+    report.baseline.summary.testHygiene = report.testHygiene.errorCount
+}
+
+function applyTypedEnrichmentToReport(
+    root: string,
+    sources: ReadonlyMap<string, string>,
+    report: ArchReport,
+    config: ResolvedArchrayConfig,
+) {
+    const typedStats = enrichWithTypeChecker(root, sources, report.semanticFacts)
+    if (typedStats.addedEscapes <= 0) return
+
+    report.poiSemantic = rerunPoiSemantics(
+        sources,
+        report.semanticFacts,
+        report.stateIr,
+        report.reactGraph,
+        config.poiSemantic,
+    )
+    report.summary.poiSemantic = report.poiSemantic.errorCount
+    report.baseline.summary.poiSemantic = report.poiSemantic.errorCount
+    const sortedPoi = tallyBy(
+        report.poiSemantic.findings,
+        pf => (pf.severity === 'error' ? `${pf.file}::${pf.kind}:${pf.symbol}` : null),
+    )
+    if (Object.keys(sortedPoi).length > 0) {
+        report.baseline.poiSemantic = sortedPoi
+    }
+    else {
+        delete report.baseline.poiSemantic
+    }
+}
+
+function reconcileRepoScars(report: ArchReport) {
+    if (report.testHygiene.findings.length === 0 && !report.semanticFacts.typedEnriched) return
+    const allSites = collectFindingsForIgnoreReconcile({
+        violations: report.violations,
+        frontend: report.frontend,
+        lifecycleLeak: report.lifecycleLeak,
+        platformHygiene: report.platformHygiene,
+        asyncRace: report.asyncRace,
+        keepAliveLeak: report.keepAliveLeak,
+        ioResilience: report.ioResilience,
+        poiSemantic: report.poiSemantic,
+        testHygieneFindings: report.testHygiene.findings,
+    })
+    report.scars = reconcileUnusedIgnores(report.semanticFacts.scars, allSites)
+    report.semanticFacts.scars = report.scars
+    report.summary.unusedIgnore = report.scars.summary.unusedIgnores
+    report.baseline.summary.unusedIgnore = report.scars.summary.unusedIgnores
+    if (report.scars.summary.total > 0) report.baseline.scars = report.scars.summary
 }
 
 export function analyzeRepo(root: string, opts: AnalyzeRepoOptions = {}): ArchReport {
@@ -1169,13 +1261,6 @@ export function analyzeRepo(root: string, opts: AnalyzeRepoOptions = {}): ArchRe
     }
     report.testImpact = scanTestImpact(root, report.graph.files, report.graph.fileEdges, testScanOpts)
     report.git = analyzeGitHistory(root, new Set(report.graph.files), report.graph.fileEdges, config.roots)
-    const hookCountByFile = new Map<string, number>()
-    for (const fn of report.graph.functionComplexities) {
-        if (fn.react) {
-            const prev = hookCountByFile.get(fn.file) ?? 0
-            if (fn.react.hooks > prev) hookCountByFile.set(fn.file, fn.react.hooks)
-        }
-    }
     report.gravity = analyzeGravityAndDrift({
         repoRoot: root,
         files: report.graph.files,
@@ -1183,7 +1268,7 @@ export function analyzeRepo(root: string, opts: AnalyzeRepoOptions = {}): ArchRe
         edges: report.graph.fileEdges,
         bootFiles: new Set(report.bootLeak.bootFiles),
         listHotFiles: new Set(report.reactiveStorm.broadcastInList.map(b => b.file)),
-        reactHookCountByFile: hookCountByFile,
+        reactHookCountByFile: buildMaxReactHookCountByFile(report.graph.functionComplexities),
         gitHistory: report.git,
         dupes: report.dupes,
         skipGit: false,
@@ -1193,17 +1278,7 @@ export function analyzeRepo(root: string, opts: AnalyzeRepoOptions = {}): ArchRe
     report.lowSignalTests = analyzeLowSignalTests(root, { useCache: opts.useCache, ...testScanOpts })
     const repoTestFiles = listTestFiles(root, testScanOpts)
     report.testHygiene = analyzeTestHygiene(root, repoTestFiles, config.testHygiene)
-    report.summary.testHygiene = report.testHygiene.errorCount
-    if (report.testHygiene.errorCount > 0) {
-        const thMap: Record<string, number> = {}
-        for (const tf of report.testHygiene.findings) {
-            if (tf.severity !== 'error') continue
-            const key = `${tf.file}::${tf.kind}`
-            thMap[key] = (thMap[key] ?? 0) + 1
-        }
-        report.baseline.testHygiene = Object.fromEntries(Object.keys(thMap).sort().map(k => [k, thMap[k]]))
-    }
-    report.baseline.summary.testHygiene = report.testHygiene.errorCount
+    applyTestHygieneToReport(report)
     const testImported = scanTestImportedSymbols(root, report.graph.files, { useCache: opts.useCache, ...testScanOpts })
     report.apiHygiene = {
         constantParams: detectConstantParameters(report.graph.callContractFiles, report.graph.resolveSymbolTarget, testImported, config.entrypoints),
@@ -1216,6 +1291,11 @@ export function analyzeRepo(root: string, opts: AnalyzeRepoOptions = {}): ArchRe
         report.lowSignalTests,
         { useCache: opts.useCache, ...testScanOpts },
     )
+    if (opts.typed ?? config.typed) {
+        applyTypedEnrichmentToReport(root, sources, report, config)
+    }
+    reconcileRepoScars(report)
+    report.gates = evaluateGates(report)
     report.killSignals = detectKillSignals(report, report.testPortability)
     return report
 }
@@ -1281,6 +1361,8 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
         'keepAliveLeak',
         'ioResilience',
         'testHygiene',
+        'poiSemantic',
+        'unusedIgnore',
     ]
     for (const key of summaryKeys) {
         const was = baseline.summary[key] ?? 0
@@ -1324,23 +1406,104 @@ export function compareBaselines(baseline: ArchBaseline, current: ArchBaseline):
     compareCountMap('keepAliveLeak', baseline.keepAliveLeak, current.keepAliveLeak, regressions, improvements)
     compareCountMap('ioResilience', baseline.ioResilience, current.ioResilience, regressions, improvements)
     compareCountMap('testHygiene', baseline.testHygiene, current.testHygiene, regressions, improvements)
+    compareCountMap('poiSemantic', baseline.poiSemantic, current.poiSemantic, regressions, improvements)
+    if (baseline.scars && current.scars) {
+        const scarCmp = compareScars(baseline.scars, current.scars)
+        regressions.push(...scarCmp.regressions)
+        improvements.push(...scarCmp.improvements)
+    }
 
     return { regressions, improvements }
+}
+
+interface HubAccumulator {
+    asSource: number
+    asTarget: number
+    rules: Set<string>
+    callers: Set<string>
+    targetHints: Set<string>
+}
+
+function addSourceHub(
+    get: (file: string) => HubAccumulator,
+    file: string,
+    weight: number,
+    rule: string,
+    hint?: string,
+) {
+    const s = get(file)
+    s.asSource += weight
+    s.rules.add(rule)
+    if (hint) s.targetHints.add(hint)
+}
+
+function accumulateStructuralHubs(report: ArchReport, get: (file: string) => HubAccumulator) {
+    for (const v of report.violations) {
+        addSourceHub(get, v.from, 1, v.rule, v.fix)
+        const t = get(v.to)
+        t.asTarget++
+        t.rules.add(v.rule)
+        t.callers.add(v.from)
+    }
+    for (const c of report.internalSymbolCycles) {
+        if (c.file) addSourceHub(get, c.file, c.symbols.length, `internalSymbolCycle(${c.symbols.length})`, c.fix)
+    }
+    for (const mw of report.multiWriters) {
+        addSourceHub(get, mw.file, mw.writers.length, `multiWriter(${mw.stateName}:${mw.writers.length}w)`)
+    }
+    for (const sc of report.splitContainers) {
+        addSourceHub(get, sc.file, sc.lcom4 * 2, `LCOM4=${sc.lcom4}(${sc.name})`)
+    }
+}
+
+function accumulateReactAndFrontendHubs(report: ArchReport, get: (file: string) => HubAccumulator) {
+    for (const rc of report.reactGraph.componentSplits) {
+        addSourceHub(get, rc.file, rc.lcom4 * 2, `reactLCOM4=${rc.lcom4}(${rc.component})`, rc.fix)
+    }
+    for (const rm of report.reactGraph.stateMultiWriters) {
+        addSourceHub(get, rm.file, rm.writerCount, `reactMultiWriter(${rm.component}.${rm.state}:${rm.writerCount}w)`, rm.fix)
+    }
+    for (const ec of report.reactGraph.effectCycles) {
+        addSourceHub(get, ec.file, ec.effects.length * 2, `reactEffectCycle(${ec.component})`, ec.fix)
+    }
+    for (const rb of report.frontend.renderBugs) {
+        addSourceHub(get, rb.file, 3, `fe:${rb.kind}(${rb.component})`, rb.fix)
+    }
+    for (const ml of report.frontend.memoLeaks) {
+        addSourceHub(get, ml.file, 2, `fe:${ml.kind}(${ml.symbol})`, ml.fix)
+    }
+    for (const eh of report.frontend.effectHazards) {
+        addSourceHub(get, eh.file, 2, `fe:${eh.kind}(${eh.component})`, eh.fix)
+    }
+    for (const pb of report.frontend.perfBugs) {
+        addSourceHub(get, pb.file, 3, `fe:${pb.kind}(${pb.symbol})`, pb.fix)
+    }
+}
+
+function accumulateBootAndReactiveHubs(report: ArchReport, get: (file: string) => HubAccumulator) {
+    for (const vl of report.bootLeak.vendorLeaks) {
+        addSourceHub(get, vl.culpritFile, 4, `boot:vendor(${vl.vendor})`, vl.fix)
+    }
+    for (const ll of report.bootLeak.lazyBarrelLeaks) {
+        addSourceHub(get, ll.barrelFile, 4, `boot:lazy-barrel(${ll.targetFile})`, ll.fix)
+    }
+    for (const uw of report.reactiveStorm.unbatchedWrites) {
+        addSourceHub(get, uw.file, 3, `reactive:unbatched(${uw.container}.${uw.method}:${uw.writeCount}w)`, uw.fix)
+    }
+    for (const bl of report.reactiveStorm.broadcastInList) {
+        addSourceHub(get, bl.file, 3, `reactive:broadcast-in-list(${bl.component})`, bl.fix)
+    }
+    for (const sl of report.reactiveStorm.selectorCollectionLeaks) {
+        addSourceHub(get, sl.file, 3, `reactive:selector-alloc(${sl.component})`, sl.fix)
+    }
 }
 
 export function computeRootCauseHubs(report: ArchReport): RootCauseHub[] {
     // Aggregate violations by BOTH source file (e.g. src/lib/lazyViews.ts causing 21 upward edges)
     // and target file (e.g. Toolbar/ProjectBadge.tsx pulled by 4 sibling features) so an AI sees
     // the highest-leverage architectural design moves across the entire codebase at once.
-    interface Acc {
-        asSource: number
-        asTarget: number
-        rules: Set<string>
-        callers: Set<string>
-        targetHints: Set<string>
-    }
-    const map = new Map<string, Acc>()
-    const get = (file: string): Acc => {
+    const map = new Map<string, HubAccumulator>()
+    const get = (file: string): HubAccumulator => {
         let a = map.get(file)
         if (!a) {
             a = { asSource: 0, asTarget: 0, rules: new Set(), callers: new Set(), targetHints: new Set() }
@@ -1349,117 +1512,9 @@ export function computeRootCauseHubs(report: ArchReport): RootCauseHub[] {
         return a
     }
 
-    for (const v of report.violations) {
-        const s = get(v.from)
-        s.asSource++
-        s.rules.add(v.rule)
-        s.targetHints.add(v.fix)
-
-        const t = get(v.to)
-        t.asTarget++
-        t.rules.add(v.rule)
-        t.callers.add(v.from)
-    }
-
-    for (const c of report.internalSymbolCycles) {
-        if (!c.file) continue
-        const s = get(c.file)
-        s.asSource += c.symbols.length
-        s.rules.add(`internalSymbolCycle(${c.symbols.length})`)
-        s.targetHints.add(c.fix)
-    }
-
-    for (const mw of report.multiWriters) {
-        const s = get(mw.file)
-        s.asSource += mw.writers.length
-        s.rules.add(`multiWriter(${mw.stateName}:${mw.writers.length}w)`)
-    }
-
-    for (const sc of report.splitContainers) {
-        const s = get(sc.file)
-        s.asSource += sc.lcom4 * 2
-        s.rules.add(`LCOM4=${sc.lcom4}(${sc.name})`)
-    }
-
-    for (const rc of report.reactGraph.componentSplits) {
-        const s = get(rc.file)
-        s.asSource += rc.lcom4 * 2
-        s.rules.add(`reactLCOM4=${rc.lcom4}(${rc.component})`)
-        s.targetHints.add(rc.fix)
-    }
-
-    for (const rm of report.reactGraph.stateMultiWriters) {
-        const s = get(rm.file)
-        s.asSource += rm.writerCount
-        s.rules.add(`reactMultiWriter(${rm.component}.${rm.state}:${rm.writerCount}w)`)
-        s.targetHints.add(rm.fix)
-    }
-
-    for (const ec of report.reactGraph.effectCycles) {
-        const s = get(ec.file)
-        s.asSource += ec.effects.length * 2
-        s.rules.add(`reactEffectCycle(${ec.component})`)
-        s.targetHints.add(ec.fix)
-    }
-
-    for (const rb of report.frontend.renderBugs) {
-        const s = get(rb.file)
-        s.asSource += 3
-        s.rules.add(`fe:${rb.kind}(${rb.component})`)
-        s.targetHints.add(rb.fix)
-    }
-
-    for (const ml of report.frontend.memoLeaks) {
-        const s = get(ml.file)
-        s.asSource += 2
-        s.rules.add(`fe:${ml.kind}(${ml.symbol})`)
-        s.targetHints.add(ml.fix)
-    }
-
-    for (const eh of report.frontend.effectHazards) {
-        const s = get(eh.file)
-        s.asSource += 2
-        s.rules.add(`fe:${eh.kind}(${eh.component})`)
-        s.targetHints.add(eh.fix)
-    }
-
-    for (const pb of report.frontend.perfBugs) {
-        const s = get(pb.file)
-        s.asSource += 3
-        s.rules.add(`fe:${pb.kind}(${pb.symbol})`)
-        s.targetHints.add(pb.fix)
-    }
-
-    for (const vl of report.bootLeak.vendorLeaks) {
-        const s = get(vl.culpritFile)
-        s.asSource += 4
-        s.rules.add(`boot:vendor(${vl.vendor})`)
-        s.targetHints.add(vl.fix)
-    }
-    for (const ll of report.bootLeak.lazyBarrelLeaks) {
-        const s = get(ll.barrelFile)
-        s.asSource += 4
-        s.rules.add(`boot:lazy-barrel(${ll.targetFile})`)
-        s.targetHints.add(ll.fix)
-    }
-    for (const uw of report.reactiveStorm.unbatchedWrites) {
-        const s = get(uw.file)
-        s.asSource += 3
-        s.rules.add(`reactive:unbatched(${uw.container}.${uw.method}:${uw.writeCount}w)`)
-        s.targetHints.add(uw.fix)
-    }
-    for (const bl of report.reactiveStorm.broadcastInList) {
-        const s = get(bl.file)
-        s.asSource += 3
-        s.rules.add(`reactive:broadcast-in-list(${bl.component})`)
-        s.targetHints.add(bl.fix)
-    }
-    for (const sl of report.reactiveStorm.selectorCollectionLeaks) {
-        const s = get(sl.file)
-        s.asSource += 3
-        s.rules.add(`reactive:selector-alloc(${sl.component})`)
-        s.targetHints.add(sl.fix)
-    }
+    accumulateStructuralHubs(report, get)
+    accumulateReactAndFrontendHubs(report, get)
+    accumulateBootAndReactiveHubs(report, get)
 
     const hubs: RootCauseHub[] = []
     for (const [file, acc] of map) {
